@@ -16,9 +16,14 @@ import {
 } from '@babylonjs/core';
 import { GunshotAudioSynth } from '../audio/gunshotAudio';
 import { CHARACTER_PROFILES } from '../config/characters';
+import {
+  analyzeCumulativeTrauma,
+  type CumulativeTraumaReport,
+} from '../cumulativeTraumaAnalyzer';
 import { getDefaultAmmoForWeapon, resolveWeaponSpec } from '../data/ammoTypes';
 import { WEAPONS } from '../data/weapons';
 import { CumulativeVitalsSimulator } from '../medical/vitalsSimulator';
+import { OrganPhysicsController } from '../organPhysics';
 import type {
   AmmoTypeId,
   BackgroundPreset,
@@ -133,6 +138,7 @@ export interface BallisticsSceneCallbacks {
   onSlashCompleted?: (report: SlashTraumaReport) => void;
   onSlashAnimatingChanged?: (isAnimating: boolean) => void;
   onSlashMessage?: (message: string) => void;
+  onCumulativeTraumaUpdated?: (report: CumulativeTraumaReport) => void;
   onDebugUpdated?: (telemetry: DebugTelemetry) => void;
 }
 
@@ -155,6 +161,7 @@ export class BallisticsSceneManager {
   private ballistics: BallisticsEngine | null = null;
   private bloodSystem: BloodSimulationSystem | null = null;
   private livingAnatomy: LivingAnatomyController | null = null;
+  private organPhysics: OrganPhysicsController | null = null;
   private landmarksRig: AnatomicalLandmarksRig | null = null;
   private weaponRig: WeaponRigController | null = null;
   private stabController: StabController | null = null;
@@ -187,6 +194,27 @@ export class BallisticsSceneManager {
   private shudderTimer = 0;
   private shudderAmp = 0;
   private pendingImpactRecoil: { report: ShotReport; dir: Vector3; fired: boolean } | null = null;
+
+  // Organ physics physiological trauma tracking across Firearm, Stab & Slash
+  private leftLungTrauma = false;
+  private rightLungTrauma = false;
+  private heartFatalTrauma = false;
+  private heartTamponadeLevel = 0;
+  private readonly stabImpulseMap = new Map<string, { point: Vector3; dir: Vector3 }>();
+
+  // Pre-allocated scratch vectors for zero per-frame allocations in the render loop
+  private readonly prevRigPos = Vector3.Zero();
+  private readonly prevRigRot = Vector3.Zero();
+  private readonly scratchRigPosDelta = Vector3.Zero();
+  private readonly scratchRigRotDelta = Vector3.Zero();
+  private readonly scratchImpactPoint = Vector3.Zero();
+  private readonly scratchImpactDir = Vector3.Zero();
+
+  // Cached cumulative trauma report & throttle stamp
+  private latestCumulativeReport: CumulativeTraumaReport = analyzeCumulativeTrauma([]);
+  private lastCumulativeBloodLossMl = -1;
+  private lastCumulativeWoundCount = -1;
+  private lastCumulativeEmitTimeSec = -1;
 
   private camLerpTarget: { alpha: number; beta: number; radius: number; target: Vector3 } | null = null;
   private elapsedTotalSec = 0;
@@ -493,6 +521,11 @@ export class BallisticsSceneManager {
       this.organsRig,
       this.subjectRig
     );
+    this.organPhysics = new OrganPhysicsController(this.organsRig.organRoot, {
+      worldUnitsPerCm: 0.01,
+      maxDisplacementCm: 1.1,
+      includeAuxiliarySoftOrgans: true,
+    });
     this.landmarksRig = new AnatomicalLandmarksRig(
       this.scene,
       this.calibration.landmarksNormalizedY,
@@ -525,10 +558,68 @@ export class BallisticsSceneManager {
             hiltBruise: ev.result.hiltBruise,
             zOffsetSlot: ev.zOffsetSlot,
           });
+
+          // Organ soft-body shockwave impulse + physiological state flags for stab trauma
+          const stabEnergy = Math.max(
+            45,
+            ev.result.report.thrustForceN * 0.55 + ev.result.actualDepthCm * 8
+          );
+          this.organPhysics?.applyImpactImpulse(
+            ev.result.entryPoint,
+            ev.result.basis.forward,
+            stabEnergy,
+            14
+          );
+          this.stabImpulseMap.set(ev.woundId, {
+            point: ev.result.entryPoint.clone(),
+            dir: ev.result.basis.forward.clone(),
+          });
+
+          let stabRightLung = false;
+          let stabLeftLung = false;
+          let stabHeartHit = false;
+          let stabAbdHit = false;
+          for (const s of ev.result.report.penetratedStructures) {
+            if (s.isBoneStopImpact) continue;
+            const lower = s.meshName.toLowerCase();
+            if (s.organId === 'lungs' || s.tissueClass === 'lung') {
+              if (lower.includes('left')) stabLeftLung = true;
+              else if (lower.includes('right')) stabRightLung = true;
+              else if (ev.result.entryPoint.x >= 0) stabRightLung = true;
+              else stabLeftLung = true;
+            } else if (s.organId === 'heart') {
+              stabHeartHit = true;
+            } else if (
+              s.organId === 'liver' ||
+              s.organId === 'spleen' ||
+              s.organId === 'stomach' ||
+              s.organId === 'smallIntestine' ||
+              s.organId === 'largeIntestine' ||
+              s.organId === 'kidneys'
+            ) {
+              stabAbdHit = true;
+            }
+          }
+          if (stabRightLung) this.rightLungTrauma = true;
+          if (stabLeftLung) this.leftLungTrauma = true;
+          if (stabHeartHit) {
+            this.heartFatalTrauma = true;
+            this.heartTamponadeLevel = Math.min(1, this.heartTamponadeLevel + 0.85);
+          }
+          if (stabRightLung || stabLeftLung || stabHeartHit || stabAbdHit) {
+            this.livingAnatomy?.recordExternalOrganTrauma({
+              rightLungInjured: stabRightLung,
+              leftLungInjured: stabLeftLung,
+              heartTamponadeBoost: stabHeartHit ? 0.85 : 0,
+              hemoperitoneumBoost: stabAbdHit ? 0.55 : 0,
+            });
+          }
+
           this.debugState.totalShots = this.vitals.getTotalWounds();
           this.debugState.lastHitSummary = `แทง: ${ev.result.preset.shortNameTh} ลึก ${ev.result.actualDepthCm.toFixed(1)} ซม.`;
           this.callbacks.onDebugUpdated?.({ ...this.debugState });
           this.emitTimeLapseState();
+          this.emitCumulativeTraumaReport(true);
         },
         onStabExitPuncture: (ev) => {
           if (!ev.result.exitPoint || !ev.result.exitNormal) return;
@@ -545,11 +636,24 @@ export class BallisticsSceneManager {
         },
         onStabEmbeddedChanged: (woundId, isEmbedded) => {
           this.vitals.setStabEmbedded(woundId, isEmbedded);
+          this.traumaRegistry.setWoundEmbedded(woundId, isEmbedded);
           this.bloodSystem?.setStabEmbedded(woundId, isEmbedded);
+
+          // Apply subtle yank recoil to surrounding organs when an embedded blade is pulled out
+          if (!isEmbedded) {
+            const saved = this.stabImpulseMap.get(woundId);
+            if (saved) {
+              this.scratchImpactDir.copyFrom(saved.dir).scaleInPlace(-1);
+              this.organPhysics?.applyImpactImpulse(saved.point, this.scratchImpactDir, 65, 11);
+            }
+          }
+
           this.emitTimeLapseState();
+          this.emitCumulativeTraumaReport(true);
         },
         onStabCompleted: (report) => {
           this.emitTimeLapseState();
+          this.emitCumulativeTraumaReport(true);
           this.callbacks.onStabCompleted?.(report);
         },
         onAnimationStateChanged: (anim) => this.callbacks.onStabAnimatingChanged?.(anim),
@@ -584,13 +688,73 @@ export class BallisticsSceneManager {
             maxDepthCm: ev.result.maxDepthCm,
             zOffsetSlot: ev.zOffsetSlot,
           });
+
+          // Organ soft-body impulse + physiological trauma flags on slash cut
+          const midPt =
+            ev.result.arcPoints.length > 0
+              ? ev.result.arcPoints[Math.floor(ev.result.arcPoints.length * 0.5)]
+              : null;
+          if (midPt) {
+            const slashEnergy = Math.max(
+              60,
+              ev.result.report.swingForceN * 0.75 + ev.result.maxDepthCm * 14
+            );
+            this.organPhysics?.applyImpactImpulse(
+              midPt,
+              ev.result.cutDir,
+              slashEnergy,
+              Math.max(13, ev.result.incisionLengthCm * 0.65)
+            );
+          }
+
+          let slashRightLung = false;
+          let slashLeftLung = false;
+          let slashHeartHit = false;
+          let slashAbdHit = false;
+          for (const s of ev.result.report.damagedStructures) {
+            const lower = s.organName.toLowerCase();
+            if (s.organId === 'lungs' || s.tissueClass === 'lung') {
+              if (lower.includes('left')) slashLeftLung = true;
+              else if (lower.includes('right')) slashRightLung = true;
+              else if (midPt && midPt.x >= 0) slashRightLung = true;
+              else slashLeftLung = true;
+            } else if (s.organId === 'heart') {
+              slashHeartHit = true;
+            } else if (
+              s.organId === 'liver' ||
+              s.organId === 'spleen' ||
+              s.organId === 'stomach' ||
+              s.organId === 'smallIntestine' ||
+              s.organId === 'largeIntestine' ||
+              s.organId === 'kidneys'
+            ) {
+              slashAbdHit = true;
+            }
+          }
+          if (slashRightLung) this.rightLungTrauma = true;
+          if (slashLeftLung) this.leftLungTrauma = true;
+          if (slashHeartHit) {
+            this.heartFatalTrauma = true;
+            this.heartTamponadeLevel = Math.min(1, this.heartTamponadeLevel + 0.85);
+          }
+          if (slashRightLung || slashLeftLung || slashHeartHit || slashAbdHit) {
+            this.livingAnatomy?.recordExternalOrganTrauma({
+              rightLungInjured: slashRightLung,
+              leftLungInjured: slashLeftLung,
+              heartTamponadeBoost: slashHeartHit ? 0.85 : 0,
+              hemoperitoneumBoost: slashAbdHit ? 0.55 : 0,
+            });
+          }
+
           this.debugState.totalShots = this.vitals.getTotalWounds();
           this.debugState.lastHitSummary = `ฟัน: ${ev.result.preset.shortNameTh} ${ev.result.incisionLengthCm.toFixed(1)}×${ev.result.maxDepthCm.toFixed(1)} ซม.`;
           this.callbacks.onDebugUpdated?.({ ...this.debugState });
           this.emitTimeLapseState();
+          this.emitCumulativeTraumaReport(true);
         },
         onSlashCompleted: (report) => {
           this.emitTimeLapseState();
+          this.emitCumulativeTraumaReport(true);
           this.callbacks.onSlashCompleted?.(report);
         },
         onAnimationStateChanged: (anim) => this.callbacks.onSlashAnimatingChanged?.(anim),
@@ -736,12 +900,52 @@ export class BallisticsSceneManager {
     this.subjectRig.rotation.set(this.recoilRotX, 0, this.recoilRotZ);
   }
 
+  private readonly organPhysStateScratch: {
+    bloodLossMl: number;
+    bloodLossPct: number;
+    heartRateBpm: number;
+    respiratoryRate: number;
+    heartFatalTrauma: boolean;
+    cardiacArrest: boolean;
+    cardiacTamponade: number;
+    leftLungPneumothorax: number;
+    rightLungPneumothorax: number;
+  } = {
+    bloodLossMl: 0,
+    bloodLossPct: 0,
+    heartRateBpm: 72,
+    respiratoryRate: 14,
+    heartFatalTrauma: false,
+    cardiacArrest: false,
+    cardiacTamponade: 0,
+    leftLungPneumothorax: 0,
+    rightLungPneumothorax: 0,
+  };
+
+  private syncOrganPhysicsState(liveVitals: VitalsSnapshot): void {
+    if (!this.organPhysics) return;
+    const tProgress = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.58);
+    const collapseLevel = 0.35 + 0.52 * tProgress;
+    const st = this.organPhysStateScratch;
+    st.bloodLossMl = liveVitals.bloodLossMl;
+    st.bloodLossPct = liveVitals.bloodLossPct;
+    st.heartRateBpm = liveVitals.hrBpm;
+    st.respiratoryRate = liveVitals.rrPerMin;
+    st.heartFatalTrauma = this.heartFatalTrauma;
+    st.cardiacArrest = liveVitals.hrBpm <= 0;
+    st.cardiacTamponade = this.heartTamponadeLevel;
+    st.leftLungPneumothorax = this.leftLungTrauma ? collapseLevel : 0;
+    st.rightLungPneumothorax = this.rightLungTrauma ? collapseLevel : 0;
+    this.organPhysics.setPhysiologyState(st);
+  }
+
   startRenderLoop(): void {
     let fpsAccum = 0;
     let fpsFrames = 0;
 
     this.engine.runRenderLoop(() => {
       const dt = Math.min(this.engine.getDeltaTime() / 1000, 0.1);
+      const physDt = Math.min(dt, 0.05);
       this.elapsedTotalSec += dt;
       fpsAccum += dt;
       fpsFrames++;
@@ -781,13 +985,38 @@ export class BallisticsSceneManager {
         this.emitTimeLapseState();
       }
 
+      this.prevRigPos.copyFrom(this.subjectRig.position);
+      this.prevRigRot.copyFrom(this.subjectRig.rotation);
       this.updateSubjectRecoil(dt);
+
       const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
       this.weaponRig?.update(this.camera, dt, this.camera.target);
       this.ballistics?.update(dt, this.elapsedTotalSec);
       this.bloodSystem?.update(dt, liveVitals);
+
+      if (this.organPhysics) {
+        this.subjectRig.position.subtractToRef(this.prevRigPos, this.scratchRigPosDelta);
+        this.subjectRig.rotation.subtractToRef(this.prevRigRot, this.scratchRigRotDelta);
+        if (
+          this.scratchRigPosDelta.lengthSquared() > 1e-10 ||
+          this.scratchRigRotDelta.lengthSquared() > 1e-10
+        ) {
+          this.organPhysics.applyModelMotion(
+            this.scratchRigPosDelta,
+            this.scratchRigRotDelta,
+            physDt
+          );
+        }
+        this.syncOrganPhysicsState(liveVitals);
+        this.organPhysics.update(physDt);
+      }
+
       if (this.livingAnatomy) {
-        const { recommendedSkinPallor } = this.livingAnatomy.update(dt, liveVitals);
+        const { recommendedSkinPallor } = this.livingAnatomy.update(
+          dt,
+          liveVitals,
+          this.organPhysics !== null
+        );
         this.character?.setSkinPallor(recommendedSkinPallor);
       }
       this.scene.render();
@@ -930,9 +1159,26 @@ export class BallisticsSceneManager {
     this.vitals.recordShot(report);
     this.bloodSystem?.recordShotBlood(report);
     this.livingAnatomy?.recordShotPathology(report);
+
+    // Sync Firearm lung/heart trauma into OrganPhysicsController state
+    for (const proj of report.projectiles) {
+      if (!proj.hitCharacter) continue;
+      for (const oh of proj.organHits) {
+        if (oh.hitType !== 'direct' && oh.hitType !== 'fragment') continue;
+        if (oh.organId === 'lungs') {
+          if (oh.entryPoint.x >= 0) this.rightLungTrauma = true;
+          else this.leftLungTrauma = true;
+        } else if (oh.organId === 'heart') {
+          this.heartFatalTrauma = true;
+          this.heartTamponadeLevel = Math.min(1, this.heartTamponadeLevel + 0.85);
+        }
+      }
+    }
+
     this.pendingImpactRecoil = { report, dir: ray.direction.clone(), fired: false };
     this.syncImpactProgress(0);
     this.emitTimeLapseState();
+    this.emitCumulativeTraumaReport(true);
 
     // Play procedural Web Audio gunshot & 3D weapon recoil/muzzle flash/shell ejection
     this.audio.playShot(weapon, this.firingDistanceMeters);
@@ -970,7 +1216,22 @@ export class BallisticsSceneManager {
     if (this.pendingImpactRecoil) {
       if (u01 >= 0.35 && !this.pendingImpactRecoil.fired) {
         this.pendingImpactRecoil.fired = true;
-        this.triggerSubjectRecoil(this.pendingImpactRecoil.report, this.pendingImpactRecoil.dir);
+        const { report, dir } = this.pendingImpactRecoil;
+        this.triggerSubjectRecoil(report, dir);
+        if (this.organPhysics && report.primaryHitWorldPos) {
+          this.scratchImpactPoint.set(
+            report.primaryHitWorldPos.x,
+            report.primaryHitWorldPos.y,
+            report.primaryHitWorldPos.z
+          );
+          const radiusCm = Math.max(14, report.ballistics.effectiveTempCavityCm * 3.0);
+          this.organPhysics.applyImpactImpulse(
+            this.scratchImpactPoint,
+            dir,
+            report.ballistics.impactEnergyJ,
+            radiusCm
+          );
+        }
       } else if (u01 < 0.35) {
         this.pendingImpactRecoil.fired = false;
       }
@@ -992,11 +1253,20 @@ export class BallisticsSceneManager {
     // Immediately reflect blood pool growth, lung collapse, fluids & skin pallor even in static frames
     const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
     this.bloodSystem?.update(0.5, liveVitals);
+    if (this.organPhysics) {
+      this.syncOrganPhysicsState(liveVitals);
+      this.organPhysics.update(0.016);
+    }
     if (this.livingAnatomy) {
-      const { recommendedSkinPallor } = this.livingAnatomy.update(0.016, liveVitals);
+      const { recommendedSkinPallor } = this.livingAnatomy.update(
+        0.016,
+        liveVitals,
+        this.organPhysics !== null
+      );
       this.character?.setSkinPallor(recommendedSkinPallor);
     }
     this.emitTimeLapseState();
+    this.emitCumulativeTraumaReport(true);
   }
 
   setTimeLapsePlaying(playing: boolean): void {
@@ -1017,8 +1287,41 @@ export class BallisticsSceneManager {
     };
   }
 
+  /** Computes the real-time cumulative physiology & forensic report across Firearm + Stab + Slash */
+  getCumulativeTraumaReport(): CumulativeTraumaReport {
+    const inputs = this.traumaRegistry.toCumulativeWoundInputs();
+    if (inputs.length === 0) {
+      return analyzeCumulativeTrauma([], { bodyWeightKg: 57 });
+    }
+    const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
+    return analyzeCumulativeTrauma(inputs, {
+      bodyWeightKg: 57,
+      totalBloodLossMl: liveVitals.bloodLossMl,
+      elapsedMinutes: Math.max(0.5, this.timeLapseMinutes),
+    });
+  }
+
+  private emitCumulativeTraumaReport(force = false): void {
+    const woundCount = this.traumaRegistry.getTotalWoundCount();
+    const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
+    const bloodChanged = Math.abs(liveVitals.bloodLossMl - this.lastCumulativeBloodLossMl) >= 15;
+    const countChanged = woundCount !== this.lastCumulativeWoundCount;
+    const timeOk = this.elapsedTotalSec - this.lastCumulativeEmitTimeSec >= 0.35;
+
+    if (!force && !countChanged && (!bloodChanged || !timeOk)) {
+      return;
+    }
+
+    this.lastCumulativeWoundCount = woundCount;
+    this.lastCumulativeBloodLossMl = liveVitals.bloodLossMl;
+    this.lastCumulativeEmitTimeSec = this.elapsedTotalSec;
+    this.latestCumulativeReport = this.getCumulativeTraumaReport();
+    this.callbacks.onCumulativeTraumaUpdated?.(this.latestCumulativeReport);
+  }
+
   private emitTimeLapseState(): void {
     this.callbacks.onTimeLapseChanged?.(this.getTimeLapseState());
+    this.emitCumulativeTraumaReport(false);
   }
 
   setGraphicsQuality(mode: GraphicsQualityMode): void {
@@ -1097,12 +1400,18 @@ export class BallisticsSceneManager {
 
   resetAllShots(): void {
     this.pendingImpactRecoil = null;
+    this.leftLungTrauma = false;
+    this.rightLungTrauma = false;
+    this.heartFatalTrauma = false;
+    this.heartTamponadeLevel = 0;
+    this.stabImpulseMap.clear();
     this.traumaRegistry.resetAll();
     this.ballistics?.clearAllShots();
     this.stabController?.resetSession();
     this.slashController?.resetSession();
     this.bloodSystem?.clearAll();
     this.livingAnatomy?.reset();
+    this.organPhysics?.reset();
     this.character?.setSkinPallor(0);
     this.resetSubjectRecoil();
     this.weaponRig?.clearShells();
@@ -1110,6 +1419,7 @@ export class BallisticsSceneManager {
     this.timeLapseMinutes = 0;
     this.timeLapsePlaying = false;
     this.emitTimeLapseState();
+    this.emitCumulativeTraumaReport(true);
     this.debugState.totalShots = 0;
     this.debugState.lastHitSummary = 'ล้างบาดแผลทั้งหมดและรีเซ็ตแล้ว';
     this.callbacks.onDebugUpdated?.({ ...this.debugState });
@@ -1285,6 +1595,7 @@ export class BallisticsSceneManager {
       this.calibration.organRoot.position.z
     );
     this.livingAnatomy?.syncBasePositionsFromCalibration();
+    this.organPhysics?.recaptureRestTransforms();
   }
 
   resetCalibration(): CalibrationConfig {
@@ -1292,6 +1603,23 @@ export class BallisticsSceneManager {
     const defaults = getDefaultCalibration(this.activeCharacterId);
     this.applyCalibration(defaults, false);
     return defaults;
+  }
+
+  /** Clean teardown of organ physics, weapon controllers, character, scene, and engine */
+  dispose(): void {
+    this.engine.stopRenderLoop();
+    this.traumaRegistry.resetAll();
+    this.organPhysics?.dispose();
+    this.organPhysics = null;
+    this.stabController?.dispose();
+    this.stabController = null;
+    this.slashController?.dispose();
+    this.slashController = null;
+    this.character?.dispose();
+    this.character = null;
+    this.stabImpulseMap.clear();
+    this.scene.dispose();
+    this.engine.dispose();
   }
 
   getOrganBoundsReport(): {

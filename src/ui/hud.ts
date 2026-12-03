@@ -1,4 +1,9 @@
 import { CHARACTER_LIST, CHARACTER_PROFILES } from '../config/characters';
+import {
+  type CumulativeTraumaReport,
+  renderCumulativeTraumaHTML,
+  type ShockClassCode,
+} from '../cumulativeTraumaAnalyzer';
 import { AMMO_TYPES, getCompatibleAmmoForCategory } from '../data/ammoTypes';
 import { ORGAN_MEDICAL_DATA, ZONE_MEDICAL_DATA } from '../data/medicalData';
 import { computeBallisticsAtDistance, WEAPON_LIST, WEAPONS } from '../data/weapons';
@@ -128,7 +133,10 @@ export class BallisticsHudController {
   private reportSheetEl!: HTMLElement;
   private reportHeaderBadgeEl!: HTMLElement;
   private reportHeaderSubEl!: HTMLElement;
+  private reportTabLatestBtn!: HTMLButtonElement;
+  private reportTabCumulativeBtn!: HTMLButtonElement;
   private reportBodyEl!: HTMLElement;
+  private reportCumulativeBodyEl!: HTMLElement;
 
   private menuDrawerEl!: HTMLElement;
   private autoXRayCheckbox!: HTMLInputElement;
@@ -149,6 +157,9 @@ export class BallisticsHudController {
   private latestReport: ShotReport | null = null;
   private latestStabReport: StabTraumaReport | null = null;
   private latestSlashReport: SlashTraumaReport | null = null;
+  private latestCumulativeReport: CumulativeTraumaReport | null = null;
+  private lastCumulativeRenderKey = '';
+  private lastTriggerWoundCount = 0;
 
   constructor(root: HTMLElement, sceneManager: BallisticsSceneManager) {
     this.root = root;
@@ -402,8 +413,13 @@ export class BallisticsHudController {
               </div>
               <button type="button" id="btn-close-report" class="close-btn" aria-label="พับรายงาน">×</button>
             </div>
+            <div class="report-tab-bar" role="tablist" aria-label="สลับมุมมองรายงานบาดแผล">
+              <button type="button" id="btn-report-tab-latest" class="report-tab-btn active" role="tab" aria-selected="true">แผลล่าสุด</button>
+              <button type="button" id="btn-report-tab-cumulative" class="report-tab-btn" role="tab" aria-selected="false">วิเคราะห์สะสม (Physio &amp; Forensic)</button>
+            </div>
           </div>
           <div id="report-body" class="report-body"></div>
+          <div id="report-cumulative-body" class="report-body hidden"></div>
         </section>
 
         <!-- Collapsible Dual-Mode Replay Scrubber & Blood Time-Lapse Bar (Single Bar) -->
@@ -615,7 +631,10 @@ export class BallisticsHudController {
     this.reportSheetEl = this.root.querySelector('#report-sheet')!;
     this.reportHeaderBadgeEl = this.root.querySelector('#report-triage-pill')!;
     this.reportHeaderSubEl = this.root.querySelector('#report-header-sub')!;
+    this.reportTabLatestBtn = this.root.querySelector('#btn-report-tab-latest')!;
+    this.reportTabCumulativeBtn = this.root.querySelector('#btn-report-tab-cumulative')!;
     this.reportBodyEl = this.root.querySelector('#report-body')!;
+    this.reportCumulativeBodyEl = this.root.querySelector('#report-cumulative-body')!;
 
     this.menuDrawerEl = this.root.querySelector('#menu-drawer')!;
     this.autoXRayCheckbox = this.root.querySelector('#chk-auto-xray')!;
@@ -878,13 +897,26 @@ export class BallisticsHudController {
 
     // Report Bottom Sheet toggle
     this.reportTriggerBtn.addEventListener('click', () => {
-      if (!this.latestReport && !this.latestStabReport && !this.latestSlashReport) return;
+      const hasAnyWound =
+        Boolean(this.latestReport || this.latestStabReport || this.latestSlashReport) ||
+        (this.latestCumulativeReport?.woundCount ?? 0) > 0;
+      if (!hasAnyWound) return;
       const willOpen = this.reportSheetEl.classList.contains('hidden');
       this.closeAllPopups(willOpen ? this.reportSheetEl : undefined);
       this.reportSheetEl.classList.toggle('hidden', !willOpen);
+      if (willOpen) {
+        this.syncCumulativeTraumaUi(this.sceneManager.getCumulativeTraumaReport());
+      }
     });
     this.root.querySelector('#btn-close-report')?.addEventListener('click', () => {
       this.reportSheetEl.classList.add('hidden');
+    });
+    this.reportTabLatestBtn.addEventListener('click', () => {
+      this.setReportTab('latest');
+    });
+    this.reportTabCumulativeBtn.addEventListener('click', () => {
+      this.setReportTab('cumulative');
+      this.syncCumulativeTraumaUi(this.sceneManager.getCumulativeTraumaReport());
     });
 
     // X-Ray button & compact opacity slider
@@ -1622,10 +1654,89 @@ export class BallisticsHudController {
       `สรุปล่าสุด: ${telemetry.lastHitSummary}${errText}`;
   }
 
+  private setReportTab(tab: 'latest' | 'cumulative'): void {
+    const isLatest = tab === 'latest';
+    this.reportTabLatestBtn.classList.toggle('active', isLatest);
+    this.reportTabLatestBtn.setAttribute('aria-selected', String(isLatest));
+    this.reportTabCumulativeBtn.classList.toggle('active', !isLatest);
+    this.reportTabCumulativeBtn.setAttribute('aria-selected', String(!isLatest));
+    this.reportBodyEl.classList.toggle('hidden', !isLatest);
+    this.reportCumulativeBodyEl.classList.toggle('hidden', isLatest);
+  }
+
+  private updateReportTriggerPill(report: CumulativeTraumaReport, popAnimate = false): void {
+    if (report.woundCount <= 0) {
+      this.lastTriggerWoundCount = 0;
+      this.reportTriggerBtn.classList.add('hidden');
+      return;
+    }
+
+    const shockShortTh: Record<ShockClassCode, string> = {
+      normal: 'ปกติ',
+      class_1: 'ช็อกระดับ I',
+      class_2: 'ช็อกระดับ II',
+      class_3: 'ช็อกระดับ III',
+      class_4: 'ช็อกระดับ IV',
+    };
+    const tierBtnClass =
+      report.forensic.severityTier === 'fatal'
+        ? 'black'
+        : report.forensic.severityTier === 'critical'
+          ? 'red'
+          : report.forensic.severityTier === 'moderate'
+            ? 'yellow'
+            : 'green';
+    const tierDot =
+      report.forensic.severityTier === 'fatal'
+        ? '⚫'
+        : report.forensic.severityTier === 'critical'
+          ? '🔴'
+          : report.forensic.severityTier === 'moderate'
+            ? '🟡'
+            : '🟢';
+
+    const shouldPop = popAnimate || report.woundCount > this.lastTriggerWoundCount;
+    this.lastTriggerWoundCount = report.woundCount;
+
+    const animClass = shouldPop ? ' pop-in' : '';
+    this.reportTriggerBtn.className = `report-trigger-btn report-btn-${tierBtnClass}${animClass}`;
+    this.reportTriggerBtn.textContent = `${tierDot} รวม ${report.woundCount} แผล • ${shockShortTh[report.vitals.shockClass]} ▲`;
+  }
+
+  syncCumulativeTraumaUi(report: CumulativeTraumaReport): void {
+    this.latestCumulativeReport = report;
+    this.updateReportTriggerPill(report, false);
+
+    // Update tab badge with live cumulative wound count
+    this.reportTabCumulativeBtn.textContent =
+      report.woundCount > 0
+        ? `วิเคราะห์สะสม (${report.woundCount})`
+        : 'วิเคราะห์สะสม (Physio & Forensic)';
+
+    // Only re-render cumulative HTML when underlying report state changed (preserves <details> & scroll)
+    const renderKey = [
+      report.woundCount,
+      report.vitals.cumulativeBloodLossMl,
+      report.vitals.shockClass,
+      report.vitals.heartRateBpm,
+      report.forensic.pattern.embeddedBladeCount,
+      report.forensic.severityTier,
+      report.forensic.primaryCauseTh,
+    ].join('|');
+
+    if (renderKey !== this.lastCumulativeRenderKey) {
+      this.lastCumulativeRenderKey = renderKey;
+      this.reportCumulativeBodyEl.innerHTML = renderCumulativeTraumaHTML(report);
+    }
+  }
+
   private resetReportUi(): void {
     this.latestReport = null;
     this.latestStabReport = null;
     this.latestSlashReport = null;
+    this.latestCumulativeReport = null;
+    this.lastCumulativeRenderKey = '';
+    this.lastTriggerWoundCount = 0;
     this.selectedVitalsTime = 0;
     this.scrubberMode = 'slowmo';
     this.scrubberModeBtn.classList.remove('mode-timelapse');
@@ -1635,6 +1746,9 @@ export class BallisticsHudController {
     this.reportTriggerBtn.classList.add('hidden');
     this.scrubberWrapEl.classList.add('hidden');
     this.reportBodyEl.innerHTML = '';
+    this.reportCumulativeBodyEl.innerHTML = '';
+    this.reportTabCumulativeBtn.textContent = 'วิเคราะห์สะสม (Physio & Forensic)';
+    this.setReportTab('latest');
   }
 
   private renderFbiWoundProfileSvg(report: ShotReport): string {
@@ -1908,18 +2022,11 @@ export class BallisticsHudController {
       red: 'แดง',
       black: 'ดำ',
     };
-    const triageDotMap = {
-      green: '🟢',
-      yellow: '🟡',
-      red: '🔴',
-      black: '⚫',
-    };
 
     const totalWounds = Math.max(report.shotNumber, this.sceneManager.vitals.getTotalWounds());
-
-    // Pop the compact report button into the bottom bar with attention pulse (without blocking the 3D view!)
-    this.reportTriggerBtn.className = `report-trigger-btn report-btn-${report.triageLevel} pop-in`;
-    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} รายงาน (${totalWounds} แผล) ▲`;
+    const cumReport = this.sceneManager.getCumulativeTraumaReport();
+    this.syncCumulativeTraumaUi(cumReport);
+    this.updateReportTriggerPill(cumReport, true);
 
     this.reportHeaderBadgeEl.className = `triage-pill triage-${report.triageLevel}`;
     this.reportHeaderBadgeEl.textContent = `กระสุน #${report.shotNumber} • คัดกรองสี${triageShortMap[report.triageLevel]}`;
@@ -2133,11 +2240,10 @@ export class BallisticsHudController {
     this.latestStabReport = report;
 
     const triageShortMap = { green: 'เขียว', yellow: 'เหลือง', red: 'แดง', black: 'ดำ' };
-    const triageDotMap = { green: '🟢', yellow: '🟡', red: '🔴', black: '⚫' };
     const totalWounds = Math.max(report.stabNumber, this.sceneManager.vitals.getTotalWounds());
-
-    this.reportTriggerBtn.className = `report-trigger-btn report-btn-${report.triageLevel} pop-in`;
-    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} รายงาน (${totalWounds} แผล) ▲`;
+    const cumReport = this.sceneManager.getCumulativeTraumaReport();
+    this.syncCumulativeTraumaUi(cumReport);
+    this.updateReportTriggerPill(cumReport, true);
 
     this.reportHeaderBadgeEl.className = `triage-pill triage-${report.triageLevel}`;
     this.reportHeaderBadgeEl.textContent = `แผลแทง #${report.stabNumber} • ${report.woundTypeTh} • คัดกรองสี${triageShortMap[report.triageLevel]}`;
@@ -2249,7 +2355,6 @@ export class BallisticsHudController {
     this.latestSlashReport = report;
 
     const triageShortMap = { green: 'เขียว', yellow: 'เหลือง', red: 'แดง', black: 'ดำ' };
-    const triageDotMap = { green: '🟢', yellow: '🟡', red: '🔴', black: '⚫' };
     const totalWounds = Math.max(report.slashNumber, this.sceneManager.vitals.getTotalWounds());
 
     const boneTierLabelTh: Record<'none' | 'score' | 'kerf' | 'fracture', string> = {
@@ -2259,8 +2364,9 @@ export class BallisticsHudController {
       fracture: 'กระดูกแตกร้าว (Fracture)',
     };
 
-    this.reportTriggerBtn.className = `report-trigger-btn report-btn-${report.triageLevel} pop-in`;
-    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} รายงาน (${totalWounds} แผล) ▲`;
+    const cumReport = this.sceneManager.getCumulativeTraumaReport();
+    this.syncCumulativeTraumaUi(cumReport);
+    this.updateReportTriggerPill(cumReport, true);
 
     this.reportHeaderBadgeEl.className = `triage-pill triage-${report.triageLevel}`;
     this.reportHeaderBadgeEl.textContent = `แผลฟัน #${report.slashNumber} • ${report.woundTypeTh} • คัดกรองสี${triageShortMap[report.triageLevel]}`;

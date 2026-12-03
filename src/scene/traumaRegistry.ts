@@ -1,3 +1,4 @@
+import type { BoneTraumaMark, CumulativeWoundInput } from '../cumulativeTraumaAnalyzer';
 import type { OrganHitType, OrganId, SimulatorMode } from '../types';
 import type { BuiltOrgansRig } from './organBuilder';
 
@@ -23,6 +24,19 @@ export interface CommittedWoundEntry {
   readonly summaryTh: string;
   readonly disposeVisuals?: () => void;
   readonly setXRayVisible?: (enabled: boolean) => void;
+  // Optional forensic metadata for cumulative physiology & forensic analysis
+  readonly depthCm?: number;
+  readonly lengthCm?: number;
+  readonly isPerforating?: boolean;
+  isEmbedded?: boolean;
+  readonly entryZone?: string;
+  readonly damagedOrganKeys?: readonly string[];
+  readonly damagedVessels?: readonly string[];
+  readonly damagedBones?: readonly string[];
+  readonly boneTraumaMarks?: readonly BoneTraumaMark[];
+  readonly hasCavitationOrFragments?: boolean;
+  readonly estimatedBloodLossMl?: number;
+  readonly bleedRateMlPerMin?: number;
 }
 
 export interface WoundModeCounts {
@@ -37,6 +51,9 @@ const DAMAGE_PRIORITY: Record<OrganHitType, number> = {
   fragment: 2,
   direct: 3,
 };
+
+const VESSEL_ORGAN_IDS: ReadonlySet<OrganId> = new Set(['aorta']);
+const BONE_ORGAN_IDS: ReadonlySet<OrganId> = new Set(['ribcage', 'spine']);
 
 /**
  * Unified persistent wound registry shared across Firearm, Stab, and Slash modes.
@@ -94,6 +111,79 @@ export class TraumaRegistry {
         oldest.disposeVisuals?.();
       }
     }
+  }
+
+  /** Updates embedded-blade tamponade status for an existing committed stab wound */
+  setWoundEmbedded(woundId: string, isEmbedded: boolean): boolean {
+    const entry = this.entries.find((e) => e.id === woundId);
+    if (!entry) return false;
+    entry.isEmbedded = isEmbedded;
+    return true;
+  }
+
+  /** Adapts all committed wounds across Firearm, Stab, and Slash into CumulativeWoundInput[] */
+  toCumulativeWoundInputs(): CumulativeWoundInput[] {
+    return this.entries.map((entry, idx) => {
+      const organKeys = new Set<string>();
+      const vesselKeys = new Set<string>(entry.damagedVessels ?? []);
+      const boneKeys = new Set<string>(entry.damagedBones ?? []);
+
+      if (entry.damagedOrganKeys && entry.damagedOrganKeys.length > 0) {
+        for (const k of entry.damagedOrganKeys) {
+          organKeys.add(k);
+        }
+      } else {
+        for (const dmg of entry.damagedOrgans) {
+          if (VESSEL_ORGAN_IDS.has(dmg.organId)) {
+            vesselKeys.add(dmg.organId);
+          } else if (BONE_ORGAN_IDS.has(dmg.organId)) {
+            boneKeys.add(dmg.organId);
+          } else {
+            organKeys.add(dmg.organId);
+          }
+        }
+      }
+
+      // Always mirror any vessel/bone OrganIds present in damagedOrgans
+      for (const dmg of entry.damagedOrgans) {
+        if (VESSEL_ORGAN_IDS.has(dmg.organId)) {
+          vesselKeys.add('aorta');
+        } else if (BONE_ORGAN_IDS.has(dmg.organId)) {
+          boneKeys.add(dmg.organId);
+        }
+      }
+
+      if (entry.isArterial && vesselKeys.size === 0 && !organKeys.has('heart')) {
+        if (entry.entryZone === 'neck') {
+          vesselKeys.add('carotid');
+        } else if (entry.entryZone === 'upper_thigh' || entry.entryZone === 'pelvis') {
+          vesselKeys.add('femoral');
+        } else {
+          vesselKeys.add('aorta');
+        }
+      }
+
+      const parsedTime = Date.parse(entry.timestampIso);
+      return {
+        id: entry.id,
+        sequenceIndex: idx,
+        timestampMs: Number.isFinite(parsedTime) ? parsedTime : undefined,
+        modality: entry.mode,
+        weaponName: entry.weaponNameTh,
+        entryZone: entry.entryZone,
+        depthCm: entry.depthCm,
+        lengthCm: entry.lengthCm,
+        isPerforating: entry.isPerforating,
+        isEmbedded: entry.isEmbedded,
+        estimatedBloodLossMl: entry.estimatedBloodLossMl,
+        bleedRateMlPerMin: entry.bleedRateMlPerMin,
+        damagedOrgans: Array.from(organKeys),
+        damagedVessels: Array.from(vesselKeys),
+        damagedBones: Array.from(boneKeys),
+        boneTraumaMarks: entry.boneTraumaMarks,
+        hasCavitationOrFragments: entry.hasCavitationOrFragments,
+      };
+    });
   }
 
   getEntries(): readonly CommittedWoundEntry[] {

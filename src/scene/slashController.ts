@@ -1020,6 +1020,15 @@ export class SlashController {
 
     // Register into unified TraumaRegistry (up to 30-wound FIFO cap)
     const damagedOrgans: CommittedOrganDamage[] = [];
+    const organKeySet = new Set<string>();
+    const vesselSet = new Set<string>();
+    const boneSet = new Set<string>();
+    const boneMarkSet = new Set<'score' | 'kerf' | 'fracture' | 'perforation'>();
+    const midArcPt =
+      result.arcPoints.length > 0
+        ? result.arcPoints[Math.floor(result.arcPoints.length * 0.5)]
+        : null;
+
     for (const s of result.report.damagedStructures) {
       if (s.organId) {
         damagedOrgans.push({
@@ -1027,6 +1036,30 @@ export class SlashController {
           hitType: s.worstBoneDamageTier === 'fracture' ? 'fragment' : 'direct',
         });
       }
+      const lowerName = s.organName.toLowerCase();
+      if (s.organId === 'lungs' || s.tissueClass === 'lung') {
+        if (lowerName.includes('left')) organKeySet.add('lung_left');
+        else if (lowerName.includes('right')) organKeySet.add('lung_right');
+        else if (midArcPt) organKeySet.add(midArcPt.x >= 0 ? 'lung_right' : 'lung_left');
+        else organKeySet.add('lungs');
+      } else if (s.organId === 'aorta' || s.tissueClass === 'vessel') {
+        vesselSet.add(s.organId ?? 'aorta');
+      } else if (s.organId === 'ribcage' || s.organId === 'spine' || s.tissueClass === 'bone') {
+        boneSet.add(s.organId ?? 'ribcage');
+      } else if (s.organId) {
+        organKeySet.add(s.organId);
+      }
+      if (s.worstBoneDamageTier !== 'none') {
+        boneMarkSet.add(s.worstBoneDamageTier);
+      }
+    }
+    for (const bf of result.report.boneFindings) {
+      boneMarkSet.add(bf.tier);
+      const lowerBone = bf.structureName.toLowerCase();
+      if (lowerBone.includes('spine') || lowerBone.includes('verteb')) boneSet.add('spine');
+      else if (lowerBone.includes('sternum')) boneSet.add('sternum');
+      else if (lowerBone.includes('skull') || lowerBone.includes('crani')) boneSet.add('skull');
+      else boneSet.add('ribcage');
     }
 
     this.traumaRegistry?.registerWound({
@@ -1042,6 +1075,13 @@ export class SlashController {
       damagedOrgans,
       isArterial: result.hasMajorVesselOrHeartHit,
       summaryTh: `${preset.shortNameTh} ยาว ${result.incisionLengthCm.toFixed(1)} × ลึก ${result.maxDepthCm.toFixed(1)} ซม.`,
+      depthCm: result.maxDepthCm,
+      lengthCm: result.incisionLengthCm,
+      isPerforating: false,
+      damagedOrganKeys: Array.from(organKeySet),
+      damagedVessels: Array.from(vesselSet),
+      damagedBones: Array.from(boneSet),
+      boneTraumaMarks: Array.from(boneMarkSet),
       disposeVisuals: () => {
         const idx = this.committedWounds.indexOf(committed);
         if (idx >= 0) this.committedWounds.splice(idx, 1);

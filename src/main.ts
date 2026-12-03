@@ -80,6 +80,9 @@ async function bootstrap(): Promise<void> {
     onSlashMessage: (msg) => {
       hud?.showToast(msg);
     },
+    onCumulativeTraumaUpdated: (report) => {
+      hud?.syncCumulativeTraumaUi(report);
+    },
     onDebugUpdated: (telemetry) => {
       hud?.updateDebugPanel(telemetry);
     },
@@ -92,10 +95,14 @@ async function bootstrap(): Promise<void> {
   window.addEventListener('unhandledrejection', (e) => {
     sceneManager.recordError(String(e.reason || 'Unhandled promise rejection'));
   });
+  window.addEventListener('beforeunload', () => {
+    sceneManager.dispose();
+  });
 
   try {
     await sceneManager.initialize();
     hud = new BallisticsHudController(hudRoot, sceneManager);
+    hud.syncCumulativeTraumaUi(sceneManager.getCumulativeTraumaReport());
 
     window.__BALLISTICS_DEBUG__ = {
       setCameraPreset: (preset) => {

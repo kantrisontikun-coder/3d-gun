@@ -307,7 +307,28 @@ export class LivingAnatomyController {
     }
   }
 
-  update(dt: number, vitals: VitalsSnapshot): { recommendedSkinPallor: number } {
+  /** Allows Stab and Slash modes to trigger pleural fluid, cardiac tamponade sac, and hemoperitoneum FX */
+  recordExternalOrganTrauma(opts: {
+    readonly rightLungInjured?: boolean;
+    readonly leftLungInjured?: boolean;
+    readonly heartTamponadeBoost?: number;
+    readonly hemoperitoneumBoost?: number;
+  }): void {
+    if (opts.rightLungInjured) this.rightLungInjured = true;
+    if (opts.leftLungInjured) this.leftLungInjured = true;
+    if (opts.heartTamponadeBoost && opts.heartTamponadeBoost > 0) {
+      this.cardiacTamponadeSeverity = Math.min(1, this.cardiacTamponadeSeverity + opts.heartTamponadeBoost);
+    }
+    if (opts.hemoperitoneumBoost && opts.hemoperitoneumBoost > 0) {
+      this.hemoperitoneumSeverity = Math.min(1, this.hemoperitoneumSeverity + opts.hemoperitoneumBoost);
+    }
+  }
+
+  update(
+    dt: number,
+    vitals: VitalsSnapshot,
+    externalOrganKinematics = false
+  ): { recommendedSkinPallor: number } {
     const t01 = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.58);
     // Even at t=0 (immediate), give mild initial visibility when injured so users see immediate reaction
     const immediateFloor = 0.24;
@@ -336,7 +357,7 @@ export class LivingAnatomyController {
       this.ribcageBasePos.z
     );
 
-    // Apply per-lung breathing + Hemopneumothorax collapse toward each lung's hilum!
+    // Apply per-lung pleural fluid FX (and lung transform only when OrganPhysicsController is inactive)
     const updateLung = (
       mesh: Mesh | null,
       basePos: Vector3,
@@ -344,27 +365,30 @@ export class LivingAnatomyController {
       hilumX: number,
       pleuralMesh: Mesh
     ) => {
-      if (!mesh) return;
       if (!injured) {
-        const s = lungBreathScale;
-        mesh.scaling.set(s, s, s);
-        mesh.position.set(
-          basePos.x + hilumX * (1 - s),
-          basePos.y + 0.25 * (1 - s),
-          basePos.z
-        );
+        if (!externalOrganKinematics && mesh) {
+          const s = lungBreathScale;
+          mesh.scaling.set(s, s, s);
+          mesh.position.set(
+            basePos.x + hilumX * (1 - s),
+            basePos.y + 0.25 * (1 - s),
+            basePos.z
+          );
+        }
         pleuralMesh.setEnabled(false);
       } else {
-        // Injured lung collapses progressively down to ~42% volume toward hilum + reduced breathing excursion
-        const collapseAmt = 0.56 * progress;
-        const s = Math.max(0.42, (1 - collapseAmt) * (1 + breathWave * 0.015));
-        mesh.scaling.set(s, s * 0.96, s);
-        // Pull mesh toward hilum (hilumX * 0.55, y=0.265) as it deflates!
-        mesh.position.set(
-          basePos.x + hilumX * (1 - s) * 0.82,
-          basePos.y + 0.268 * (1 - s),
-          basePos.z - 0.008 * (1 - s)
-        );
+        if (!externalOrganKinematics && mesh) {
+          // Injured lung collapses progressively down to ~42% volume toward hilum + reduced breathing excursion
+          const collapseAmt = 0.56 * progress;
+          const s = Math.max(0.42, (1 - collapseAmt) * (1 + breathWave * 0.015));
+          mesh.scaling.set(s, s * 0.96, s);
+          // Pull mesh toward hilum (hilumX * 0.55, y=0.265) as it deflates!
+          mesh.position.set(
+            basePos.x + hilumX * (1 - s) * 0.82,
+            basePos.y + 0.268 * (1 - s),
+            basePos.z - 0.008 * (1 - s)
+          );
+        }
 
         // Rising dark crimson pleural blood pool in lower hemithorax!
         pleuralMesh.setEnabled(true);
@@ -389,28 +413,30 @@ export class LivingAnatomyController {
       this.pleuralFluidLeft
     );
 
-    // 2. Live Heartbeat synced to HR (bpm -> beats/sec) + Cardiac Tamponade damping
-    const hr = vitals.hrBpm;
-    if (hr > 0) {
-      this.heartPhase += dt * (hr / 60) * Math.PI * 2;
+    // 2. Live Heartbeat synced to HR (skipped when OrganPhysicsController owns cardiac kinematics) + Cardiac Tamponade sac FX
+    if (!externalOrganKinematics) {
+      const hr = vitals.hrBpm;
+      if (hr > 0) {
+        this.heartPhase += dt * (hr / 60) * Math.PI * 2;
+      }
+      // Sharp systolic lub-dub pulse shape
+      const rawBeat = hr > 0 ? Math.pow(Math.max(0, Math.sin(this.heartPhase)), 6) : 0;
+      const tamponadeDamping = 1 - this.cardiacTamponadeSeverity * 0.72 * progress;
+      const heartAmp = 0.048 * tamponadeDamping;
+      const hs = 1 + rawBeat * heartAmp;
+      const heartGroup = this.organsRig.organGroups.heart;
+      heartGroup.scaling.set(
+        this.heartBaseScale.x * hs,
+        this.heartBaseScale.y * hs,
+        this.heartBaseScale.z * hs
+      );
+      // Keep heart anchored around its centroid (-0.016, 0.238, 0.018) in scaled space
+      heartGroup.position.set(
+        this.heartBasePos.x + -0.016 * this.heartBaseScale.x * (1 - hs),
+        this.heartBasePos.y + 0.238 * this.heartBaseScale.y * (1 - hs),
+        this.heartBasePos.z + 0.018 * this.heartBaseScale.z * (1 - hs)
+      );
     }
-    // Sharp systolic lub-dub pulse shape
-    const rawBeat = hr > 0 ? Math.pow(Math.max(0, Math.sin(this.heartPhase)), 6) : 0;
-    const tamponadeDamping = 1 - this.cardiacTamponadeSeverity * 0.72 * progress;
-    const heartAmp = 0.048 * tamponadeDamping;
-    const hs = 1 + rawBeat * heartAmp;
-    const heartGroup = this.organsRig.organGroups.heart;
-    heartGroup.scaling.set(
-      this.heartBaseScale.x * hs,
-      this.heartBaseScale.y * hs,
-      this.heartBaseScale.z * hs
-    );
-    // Keep heart anchored around its centroid (-0.016, 0.238, 0.018) in scaled space
-    heartGroup.position.set(
-      this.heartBasePos.x + -0.016 * this.heartBaseScale.x * (1 - hs),
-      this.heartBasePos.y + 0.238 * this.heartBaseScale.y * (1 - hs),
-      this.heartBasePos.z + 0.018 * this.heartBaseScale.z * (1 - hs)
-    );
 
     if (this.cardiacTamponadeSeverity > 0.05) {
       this.tamponadeSacMesh.setEnabled(true);

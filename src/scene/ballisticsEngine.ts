@@ -1926,6 +1926,36 @@ export class BallisticsEngine {
         ...report.fragmentOrgans.map((organId) => ({ organId, hitType: 'fragment' as const })),
         ...report.shockwaveOrgans.map((organId) => ({ organId, hitType: 'shockwave' as const })),
       ];
+      const organKeySet = new Set<string>();
+      const vesselSet = new Set<string>();
+      const boneSet = new Set<string>();
+      const boneMarkSet = new Set<'score' | 'kerf' | 'fracture' | 'perforation'>();
+
+      for (const proj of report.projectiles) {
+        if (!proj.hitCharacter) continue;
+        for (const oh of proj.organHits) {
+          if (oh.organId === 'lungs') {
+            organKeySet.add(oh.entryPoint.x >= 0 ? 'lung_right' : 'lung_left');
+          } else if (oh.organId === 'aorta') {
+            vesselSet.add('aorta');
+          } else if (oh.organId === 'ribcage' || oh.organId === 'spine') {
+            boneSet.add(oh.organId);
+            if (oh.hitType === 'direct' || oh.hitType === 'fragment') {
+              boneMarkSet.add(report.boneFragmentCount > 0 ? 'fracture' : 'perforation');
+            }
+          } else {
+            organKeySet.add(oh.organId);
+          }
+        }
+      }
+      if (report.directOrgans.includes('brain')) {
+        boneSet.add('skull');
+        boneMarkSet.add('perforation');
+      }
+      if (report.zonesHit.includes('neck')) {
+        vesselSet.add('carotid');
+      }
+
       this.traumaRegistry.registerWound({
         id: `firearm_${report.shotNumber}`,
         sequenceNumber: slot.sequenceNumber,
@@ -1942,6 +1972,18 @@ export class BallisticsEngine {
           report.directOrgans.includes('aorta') ||
           report.zonesHit.includes('neck'),
         summaryTh: `${report.weapon.shortName} · ลึก ${report.maxDepthCm.toFixed(1)} ซม.`,
+        depthCm: report.maxDepthCm,
+        isPerforating: report.throughAndThroughCount > 0,
+        entryZone: report.zonesHit[0],
+        damagedOrganKeys: Array.from(organKeySet),
+        damagedVessels: Array.from(vesselSet),
+        damagedBones: Array.from(boneSet),
+        boneTraumaMarks: Array.from(boneMarkSet),
+        hasCavitationOrFragments:
+          Boolean(report.weapon.highVelocityYaw) ||
+          Boolean(report.weapon.fragmentsOnImpact) ||
+          report.boneFragmentCount > 0 ||
+          report.ballistics.effectiveTempCavityCm >= 4.0,
         disposeVisuals: () => {
           this.disposeSingleShotVisual(record);
         },
