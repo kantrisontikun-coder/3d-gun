@@ -1,6 +1,6 @@
 {
-  "version": 2,
-  "notes": "Aligned & visually verified across Front, Right Lateral, Back, and Close-Up Chest views for character.glb: tucked heart, lung apices, and anterior ribcage behind sternum/clavicles with zero skin poke-through.",
+  "version": 3,
+  "notes": "Anatomically enlarged & aligned for character.glb (Chisa): full lungs & heart filling ribcage, liver & stomach lowered beneath right/left costal margins, dense bulky intestines lowered into lower abdomen & pelvis, zero skin poke-through.",
   "spineReferenceBone": "Spine_08",
   "organRoot": {
     "position": {
@@ -14,34 +14,49 @@
       "z": 0
     },
     "scale": {
-      "x": 0.745,
-      "y": 0.978,
-      "z": 0.88
+      "x": 0.76,
+      "y": 0.96,
+      "z": 0.84
     }
   },
   "landmarksNormalizedY": {
-    "xiphoid": 1.1905,
-    "costalMargin": 1.117,
-    "transpyloric": 1.087,
-    "umbilicus": 1.027
+    "xiphoid": 1.195,
+    "costalMargin": 1.135,
+    "transpyloric": 1.078,
+    "umbilicus": 0.995
   },
   "perOrganOffsets": {
-    "brain": { "x": 0, "y": 0, "z": 0 },
-    "heart": { "x": 0, "y": -0.008, "z": -0.018 },
-    "lungs": { "x": 0, "y": -0.012, "z": -0.014 },
-    "aorta": { "x": 0, "y": 0, "z": -0.006 },
-    "esophagus": { "x": 0, "y": 0, "z": -0.006 },
-    "stomach": { "x": 0, "y": 0, "z": 0 },
-    "liver": { "x": 0, "y": 0, "z": 0 },
-    "gallbladder": { "x": 0, "y": 0, "z": 0 },
-    "spleen": { "x": 0, "y": 0, "z": 0 },
-    "pancreas": { "x": 0, "y": 0, "z": 0 },
-    "duodenum": { "x": 0, "y": 0, "z": 0 },
-    "smallIntestine": { "x": 0, "y": 0, "z": 0 },
-    "largeIntestine": { "x": 0, "y": 0, "z": 0 },
-    "kidneys": { "x": 0, "y": 0, "z": 0 },
+    "brain": { "x": 0, "y": 0.008, "z": 0 },
+    "heart": { "x": 0.004, "y": -0.056, "z": -0.024 },
+    "lungs": { "x": 0, "y": -0.056, "z": -0.022 },
+    "aorta": { "x": 0, "y": -0.012, "z": -0.006 },
+    "esophagus": { "x": 0, "y": -0.018, "z": -0.006 },
+    "stomach": { "x": 0.006, "y": -0.052, "z": -0.004 },
+    "liver": { "x": -0.006, "y": -0.056, "z": -0.004 },
+    "gallbladder": { "x": -0.004, "y": -0.05, "z": -0.004 },
+    "spleen": { "x": 0.006, "y": -0.046, "z": 0.004 },
+    "pancreas": { "x": 0, "y": -0.05, "z": 0 },
+    "duodenum": { "x": 0, "y": -0.05, "z": 0 },
+    "smallIntestine": { "x": -0.004, "y": -0.036, "z": -0.002 },
+    "largeIntestine": { "x": 0, "y": -0.026, "z": -0.004 },
+    "kidneys": { "x": 0, "y": -0.02, "z": 0.004 },
     "spine": { "x": 0, "y": 0, "z": 0 },
-    "ribcage": { "x": 0, "y": -0.006, "z": -0.01 }
+    "ribcage": { "x": 0, "y": -0.012, "z": -0.016 }
+  },
+  "perOrganScales": {
+    "heart": { "x": 1.28, "y": 1.26, "z": 1.0 },
+    "lungs": { "x": 1.22, "y": 1.2, "z": 0.98 },
+    "ribcage": { "x": 1.1, "y": 1.08, "z": 0.94 },
+    "liver": { "x": 1.08, "y": 1.12, "z": 1.0 },
+    "gallbladder": { "x": 1.08, "y": 1.08, "z": 1.0 },
+    "stomach": { "x": 1.14, "y": 1.14, "z": 1.06 },
+    "spleen": { "x": 1.02, "y": 1.04, "z": 0.98 },
+    "pancreas": { "x": 1.06, "y": 1.06, "z": 1.0 },
+    "duodenum": { "x": 1.08, "y": 1.08, "z": 1.02 },
+    "smallIntestine": { "x": 1.32, "y": 1.12, "z": 1.12 },
+    "largeIntestine": { "x": 1.26, "y": 0.98, "z": 1.08 },
+    "aorta": { "x": 1.0, "y": 1.04, "z": 0.98 },
+    "esophagus": { "x": 1.0, "y": 1.06, "z": 0.98 }
   },
   "hiddenMeshesByDefault": [
     "Object_556",
