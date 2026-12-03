@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "notes": "Aligned & visually verified across Front, Right Lateral, and Back views. Shifted Z +0.010m anteriorly to center organs cleanly inside AP torso thickness; hid back hair, flowing sleeves, and detached cuff rings by default (toggleable in Mesh Layers).",
+  "spineReferenceBone": "Spine_08",
+  "organRoot": {
+    "position": {
+      "x": 0,
+      "y": 1.028,
+      "z": 0.002
+    },
+    "rotation": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    },
+    "scale": {
+      "x": 0.745,
+      "y": 0.978,
+      "z": 0.88
+    }
+  },
+  "landmarksNormalizedY": {
+    "xiphoid": 1.1905,
+    "costalMargin": 1.117,
+    "transpyloric": 1.087,
+    "umbilicus": 1.027
+  },
+  "perOrganOffsets": {
+    "esophagus": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    },
+    "stomach": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    },
+    "liver": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    },
+    "gallbladder": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    },
+    "pancreas": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    },
+    "duodenum": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    },
+    "smallIntestine": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    },
+    "largeIntestine": {
+      "x": 0,
+      "y": 0,
+      "z": 0
+    }
+  },
+  "hiddenMeshesByDefault": [
+    "Object_556",
+    "Object_560",
+    "Object_561"
+  ]
+}

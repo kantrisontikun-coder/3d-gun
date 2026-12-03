@@ -1,0 +1,157 @@
+import type { OrganId, OrganInfo } from '../types';
+
+export const ORGANS_DATA: Record<OrganId, OrganInfo> = {
+  esophagus: {
+    id: 'esophagus',
+    nameTh: 'หลอดอาหาร',
+    nameEn: 'Esophagus',
+    anatomicalZoneTh: 'ลำคอถึงลิ้นปี่ (ด้านหลังหลอดลม)',
+    anatomicalZoneEn: 'Cervical to Diaphragmatic Hiatus',
+    phRange: '6.8 – 7.2',
+    keySecretions: ['Mucus (เมือกหล่อลื่น)'],
+    hormones: ['Vagal reflex (Primary & Secondary Peristalsis)'],
+    functionsTh: [
+      'ลำเลียงก้อนอาหาร (Bolus) จากคอหอยลงสู่กระเพาะอาหารด้วยคลื่นบีบตัว (Peristalsis)',
+      'หูรูดหลอดอาหารส่วนล่าง (Lower Esophageal Sphincter: LES) คลายตัวเพื่อเปิดทางและป้องกันกรดไหลย้อน',
+    ],
+    clinicalPearlTh:
+      'ใช้เวลาลำเลียงก้อนอาหารแข็งเพียง ~6–10 วินาที และของเหลวเพียง ~1–2 วินาที',
+    accentColor: '#e08b79',
+  },
+  stomach: {
+    id: 'stomach',
+    nameTh: 'กระเพาะอาหาร',
+    nameEn: 'Stomach',
+    anatomicalZoneTh: 'ช่องท้องส่วนบนซ้าย (Left Upper Quadrant)',
+    anatomicalZoneEn: 'Left Upper Quadrant / Epigastrium',
+    phRange: '1.5 – 3.5',
+    keySecretions: [
+      'HCl (กรดไฮโดรคลอริก จาก Parietal cells)',
+      'Pepsinogen → Pepsin (ย่อยโปรตีน)',
+      'Intrinsic Factor (ช่วยดูดซึมวิตามิน B12)',
+      'Mucus & HCO₃⁻ barrier (ปกป้องผนังกระเพาะ)',
+    ],
+    hormones: ['Gastrin (G cells)', 'Ghrelin', 'Somatostatin'],
+    functionsTh: [
+      'คลุกเคล้าอาหารร่วมกับน้ำย่อยผ่านรอยพับ Rugae ให้กลายเป็นอาหารเหลวข้น (Chyme)',
+      'กรด HCl ช่วยฆ่าเชื้อโรคและเปลี่ยน Pepsinogen เป็น Pepsin เพื่อเริ่มย่อยโปรตีน',
+      'ควบคุมอัตราการส่งอาหาร (Gastric Emptying) ผ่านหูรูด Pylorus เข้าสู่ Duodenum',
+    ],
+    clinicalPearlTh:
+      'อาหารไขมันสูง (เช่น ข้าวขาหมู) จะอยู่ในกระเพาะนานกว่าน้ำเปล่าหลายเท่า เพราะ CCK ชะลอ Gastric Emptying',
+    accentColor: '#d96b6b',
+  },
+  liver: {
+    id: 'liver',
+    nameTh: 'ตับ',
+    nameEn: 'Liver',
+    anatomicalZoneTh: 'ช่องท้องส่วนบนขวา ใต้ชายโครงขวา',
+    anatomicalZoneEn: 'Right Upper Quadrant (Subcostal)',
+    phRange: '7.4 (Hepatic Bile ~7.8)',
+    keySecretions: ['Bile Salts (เกลือน้ำดี)', 'Bilirubin', 'Cholesterol & Phospholipids'],
+    hormones: ['IGF-1', 'Hepcidin', 'Angiotensinogen'],
+    functionsTh: [
+      'สร้างน้ำดี (Bile) วันละ ~600–1,000 mL เพื่อช่วยตีไขมันให้แตกตัวเป็นหยดเล็ก (Emulsification)',
+      'รับสารอาหารที่ดูดซึมจากลำไส้ผ่านหลอดเลือด Hepatic Portal Vein เพื่อแปรรูปและสะสมไกลโคเจน',
+      'กำจัดสารพิษ (Detoxification) และสังเคราะห์โปรตีนพลาสมา เช่น Albumin',
+    ],
+    clinicalPearlTh:
+      'ตับเป็นอวัยวะภายในที่ใหญ่ที่สุด และมีกลีบขวา (Right Lobe) ใหญ่กว่ากลีบซ้าย ซ่อนอยู่ใต้ชายโครงขวา',
+    accentColor: '#9d4343',
+  },
+  gallbladder: {
+    id: 'gallbladder',
+    nameTh: 'ถุงน้ำดีและท่อน้ำดีรวม',
+    nameEn: 'Gallbladder & Common Bile Duct',
+    anatomicalZoneTh: 'ใต้ตับกลีบขวา (Inferior Hepatic Fossa)',
+    anatomicalZoneEn: 'Inferior Surface of Right Hepatic Lobe',
+    phRange: '6.8 – 7.6',
+    keySecretions: ['Concentrated Bile (น้ำดีเข้มข้น 5–10 เท่า)'],
+    hormones: ['ตอบสนองโดยตรงต่อ CCK (Cholecystokinin)'],
+    functionsTh: [
+      'กักเก็บและดูดน้ำกลับเพื่อทำให้น้ำดีเข้มข้นระหว่างมื้ออาหาร',
+      'เมื่อไขมันเข้าสู่ Duodenum ฮอร์โมน CCK จะกระตุ้นให้ถุงน้ำดีบีบตัวและคลาย Sphincter of Oddi',
+      'ปล่อยน้ำดีสีเขียวมรกตผ่านท่อน้ำดีรวม (Common Bile Duct) เพื่อสร้าง Micelles ย่อยไขมัน',
+    ],
+    clinicalPearlTh:
+      'เปิดโหมด "ตับโปร่งใส" และเลือกเมนูข้าวขาหมู จะเห็นถุงน้ำดีบีบตัวและปล่อยอนุภาคน้ำดีสีเขียวชัดเจน',
+    accentColor: '#10b981',
+  },
+  pancreas: {
+    id: 'pancreas',
+    nameTh: 'ตับอ่อน',
+    nameEn: 'Pancreas',
+    anatomicalZoneTh: 'หลังกระเพาะอาหาร ระนาบ Transpyloric (Retroperitoneal)',
+    anatomicalZoneEn: 'Retroperitoneal / Transpyloric Plane',
+    phRange: '8.0 – 8.3 (Pancreatic Juice)',
+    keySecretions: [
+      'NaHCO₃ (ไบคาร์บอเนต สะเทินกรดจากกระเพาะ)',
+      'Pancreatic Amylase (ย่อยแป้ง)',
+      'Pancreatic Lipase (ย่อยไตรกลีเซอไรด์)',
+      'Trypsinogen / Chymotrypsinogen (ย่อยโปรตีน)',
+    ],
+    hormones: ['ตอบสนองต่อ Secretin & CCK', 'Insulin & Glucagon (Endocrine)'],
+    functionsTh: [
+      'ส่วนหัว (Head) โอบอยู่ในส่วนโค้งรูปตัว C ของ Duodenum ส่งน้ำย่อยผ่าน Pancreatic Duct',
+      'Secretin กระตุ้น Duct cells ให้หลั่ง HCO₃⁻ สะเทินกรดทันทีที่ Chyme เข้า Duodenum',
+      'CCK กระตุ้น Acinar cells ให้หลั่งเอนไซม์ย่อยไขมัน โปรตีน และคาร์โบไฮเดรตครบทุกหมู่',
+    ],
+    clinicalPearlTh:
+      'หากไม่มี HCO₃⁻ จากตับอ่อน เอนไซม์ย่อยไขมันและโปรตีนในลำไส้เล็กจะถูกกรดจากกระเพาะทำลายจนทำงานไม่ได้',
+    accentColor: '#eab354',
+  },
+  duodenum: {
+    id: 'duodenum',
+    nameTh: 'ลำไส้เล็กส่วนต้น (ดูโอดินัม)',
+    nameEn: 'Duodenum',
+    anatomicalZoneTh: 'รูปตัว C ระนาบ Transpyloric โอบหัวตับอ่อน',
+    anatomicalZoneEn: 'C-Loop around Pancreatic Head (Transpyloric)',
+    phRange: '6.0 – 7.5',
+    keySecretions: ['Brunner’s Gland Alkaline Mucus', 'Enterokinase (กระตุ้น Trypsin)'],
+    hormones: ['CCK (I cells)', 'Secretin (S cells)', 'GIP'],
+    functionsTh: [
+      'จุดศูนย์กลางควบคุมฮอร์โมน: ตรวจจับกรด (หลั่ง Secretin) และตรวจจับไขมัน/กรดอะมิโน (หลั่ง CCK)',
+      'รับทั้งน้ำดีจากถุงน้ำดีและเอนไซม์+HCO₃⁻ จากตับอ่อนที่ Ampulla of Vater',
+      'ปรับค่า pH ของ Chyme จาก ~2.0 ขึ้นสู่ ~7.0 อย่างรวดเร็วเพื่อปกป้องเยื่อบุลำไส้',
+    ],
+    clinicalPearlTh:
+      'เป็นส่วนสั้นที่สุดของลำไส้เล็ก (~25 ซม.) แต่มีบทบาทด้านฮอร์โมนและการสะเทินกรดสำคัญที่สุด',
+    accentColor: '#e29e74',
+  },
+  smallIntestine: {
+    id: 'smallIntestine',
+    nameTh: 'ลำไส้เล็ก (เจจูนัมและไอเลียม)',
+    nameEn: 'Small Intestine (Jejunum & Ileum)',
+    anatomicalZoneTh: 'ขดอยู่บริเวณรอบสะดือ (Umbilical Region)',
+    anatomicalZoneEn: 'Central Abdomen / Umbilical Zone',
+    phRange: '7.2 – 8.0',
+    keySecretions: ['Brush-Border Enzymes (Disaccharidases, Peptidases)', 'Intestinal Mucus'],
+    hormones: ['GLP-1', 'Motilin (Migrating Motor Complex)'],
+    functionsTh: [
+      'แหล่งย่อยขั้นสุดท้ายและดูดซึมสารอาหาร >90% (กลูโคส กรดอะมิโน กรดไขมัน วิตามิน)',
+      'ผนังมี Plicae circulares, Villi และ Microvilli ช่วยเพิ่มพื้นที่ผิวดูดซึมมหาศาล (~200 ตร.ม.)',
+      'การบีบตัวแบบ Segmentation ช่วยคลุกเคล้า Chyme กับเอนไซม์และเยื่อบุผิวอย่างทั่วถึง',
+    ],
+    clinicalPearlTh:
+      'ไอเลียมส่วนปลาย (Terminal Ileum) ทำหน้าที่ดูดซึมวิตามิน B12 และเกลือน้ำดีกลับเข้าสู่ตับ (Enterohepatic Circulation)',
+    accentColor: '#d98878',
+  },
+  largeIntestine: {
+    id: 'largeIntestine',
+    nameTh: 'ลำไส้ใหญ่ (โคลอนและไส้ตรง)',
+    nameEn: 'Large Intestine (Colon & Rectum)',
+    anatomicalZoneTh: 'ล้อมรอบลำไส้เล็กจากท้องน้อยขวาขึ้น-ขวาง-ลงสู่เชิงกราน',
+    anatomicalZoneEn: 'Cecum → Ascending → Transverse → Descending → Sigmoid → Rectum',
+    phRange: '6.5 – 7.2',
+    keySecretions: ['Mucus (หล่อลื่นกากอาหาร)', 'Potassium & Bicarbonate'],
+    hormones: ['Aldosterone (กระตุ้นดูดซึม Na⁺ และน้ำ)', 'PYY'],
+    functionsTh: [
+      'ดูดซึมน้ำและอิเล็กโทรไลต์ (Na⁺, Cl⁻) กลับเข้าสู่ร่างกาย ทำให้กากอาหารก่อตัวเป็นอุจจาระ',
+      'จุลินทรีย์ในลำไส้ (Gut Microbiota) หมักใยอาหารสร้าง Short-Chain Fatty Acids และวิตามิน K',
+      'ผนังมีถุงโป่ง (Haustra) และแถบกล้ามเนื้อ Taenia coli ช่วยบีบตัวแบบ Haustral contractions และ Mass movement',
+    ],
+    clinicalPearlTh:
+      'เริ่มต้นที่ Cecum และไส้ติ่ง (Appendix) บริเวณท้องน้อยด้านขวา ก่อนโค้งข้ามใต้กระเพาะและลงสู่ Rectum ในอุ้งเชิงกราน',
+    accentColor: '#b87066',
+  },
+};

@@ -1,0 +1,20 @@
+{
+  "name": "gi-physiology-3d-simulator",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "inspect:glb": "node scripts/inspect-glb.mjs"
+  },
+  "dependencies": {
+    "@babylonjs/core": "^7.35.0",
+    "@babylonjs/loaders": "^7.35.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vite": "^6.0.3"
+  }
+}
