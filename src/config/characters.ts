@@ -41,7 +41,7 @@ export const CHARACTER_PROFILES: Record<CharacterId, CharacterProfileConfig> = {
     },
     ignoreMeshes: ['描边', 'outline', 'edge', 'rigidbody', 'shadow', 'collider'],
     toggleableLayers: [
-      { id: 'Hair Back', labelTh: 'ผมด้านหลัง (Hair Back)', defaultVisible: false },
+      { id: 'Hair Back', labelTh: 'ผมด้านหลัง (Hair Back)', defaultVisible: true },
       { id: 'Glass Shirt', labelTh: 'เสื้อคลุมใส (Glass Shirt)', defaultVisible: false },
       { id: 'Cloth Sleeve', labelTh: 'แขนเสื้อ/ผ้าคลุม (Cloth Sleeve)', defaultVisible: false },
       { id: 'Cloth', labelTh: 'ผ้าคลุมหลัง (Cloth)', defaultVisible: false },
@@ -67,9 +67,9 @@ export const CHARACTER_PROFILES: Record<CharacterId, CharacterProfileConfig> = {
       ],
     },
     calibration: {
-      version: 3,
+      version: 4,
       notes:
-        'Visually verified across Front, Side, and Back Normal + X-Ray views: brain tucked cleanly inside posterior cranium, lumbar spine inside lower back curve, and detached outer jacket/bag straps hidden by default.',
+        'Visually verified across Front, Side, and Back Normal + X-Ray views: Hair Back kept visible by default to close posterior cranium, brain tucked inside cranium, detached jacket/bag straps hidden by default.',
       spineReferenceBone: '上半身',
       organRoot: {
         position: { x: 0, y: 1.06, z: 0.012 },
@@ -102,7 +102,6 @@ export const CHARACTER_PROFILES: Record<CharacterId, CharacterProfileConfig> = {
         ribcage: { x: 0, y: 0, z: 0 },
       },
       hiddenMeshesByDefault: [
-        'Hair Back',
         'Glass Shirt',
         'Glass Belt',
         'Cloth Sleeve',
