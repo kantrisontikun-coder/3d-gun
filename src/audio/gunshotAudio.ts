@@ -1,3 +1,4 @@
+import { meleeAudioEngine } from '../meleeAudioEngine';
 import type { WeaponSpec } from '../types';
 
 /**
@@ -16,11 +17,16 @@ export class GunshotAudioSynth {
 
     try {
       if (!this.ctx) {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!AudioCtx) return null;
-        this.ctx = new AudioCtx();
+        const shared = meleeAudioEngine.getAudioContext();
+        if (shared) {
+          this.ctx = shared;
+        } else {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+          if (!AudioCtx) return null;
+          this.ctx = new AudioCtx();
+        }
       }
 
       if (this.ctx.state === 'suspended') {
@@ -50,6 +56,7 @@ export class GunshotAudioSynth {
 
   setMuted(muted: boolean): void {
     this.muted = muted;
+    meleeAudioEngine.setMuted(muted);
   }
 
   playShot(weapon: WeaponSpec, distanceMeters: number): void {
