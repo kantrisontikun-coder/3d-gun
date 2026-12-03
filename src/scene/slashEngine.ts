@@ -38,6 +38,7 @@ export interface SlashDamagedStructure {
 
 export interface SlashBoneFinding {
   readonly structureName: string;
+  readonly structureNameTh: string;
   readonly tier: Exclude<BoneDamageTier, 'none'>;
   readonly impactSteps: number;
   readonly note: string;
@@ -47,9 +48,11 @@ export interface SlashTraumaReport {
   readonly slashNumber: number;
   readonly timestampIso: string;
   readonly woundType: SlashWoundType;
+  readonly woundTypeTh: string;
   readonly woundClass: SlashWoundClass;
   readonly weaponId: SlashWeaponId;
   readonly weaponName: string;
+  readonly weaponNameTh: string;
   readonly incisionLengthCm: number;
   readonly maxDepthCm: number;
   readonly tailingDirection: string;
@@ -58,6 +61,7 @@ export interface SlashTraumaReport {
   readonly damagedStructures: readonly SlashDamagedStructure[];
   readonly boneFindings: readonly SlashBoneFinding[];
   readonly hemorrhageSeverity: SlashHemorrhageSeverity;
+  readonly hemorrhageSeverityTh: string;
   readonly hemorrhageNotes: readonly string[];
   readonly triageLevel: TriageLevel;
   readonly triageLabelTh: string;
@@ -286,22 +290,22 @@ function computeTailingProfile(t01: number, woundClass: SlashWoundClass): number
 function computeTailingDirectionLabel(start: Vector3, end: Vector3): string {
   const d = end.subtract(start);
   const parts: string[] = [];
-  if (Math.abs(d.x) > 0.015) parts.push(d.x > 0 ? 'Left-to-Right' : 'Right-to-Left');
-  if (Math.abs(d.y) > 0.015) parts.push(d.y < 0 ? 'Superior-to-Inferior' : 'Inferior-to-Superior');
-  if (parts.length === 0) parts.push(d.z >= 0 ? 'Posterior-to-Anterior' : 'Anterior-to-Posterior');
-  return `${parts.join(', ')} (superficial tailing at distal end)`;
+  if (Math.abs(d.x) > 0.015) parts.push(d.x > 0 ? 'ซ้ายไปขวา' : 'ขวาไปซ้าย');
+  if (Math.abs(d.y) > 0.015) parts.push(d.y < 0 ? 'บนลงล่าง' : 'ล่างขึ้นบน');
+  if (parts.length === 0) parts.push(d.z >= 0 ? 'หลังไปหน้า' : 'หน้าไปหลัง');
+  return `${parts.join(' และ ')} (ปลายแผลตื้นเรียวเป็นหางแผล — Tailing)`;
 }
 
 function computeRegionalNote(midPoint: Vector3, bounds?: { min: Vector3; max: Vector3 } | null): string {
   const minY = bounds?.min.y ?? 0;
   const normY = (midPoint.y - minY) / Math.max(1.0, (bounds?.max.y ?? 1.62) - minY);
-  if (normY >= 0.86) return 'Regional context: Craniofacial / Scalp zone (rich superficial vascular plexus; cranial vault proximity).';
-  if (normY >= 0.78) return 'Regional context: Cervical / Neck zone (critical proximity to carotid sheath, jugular veins & airway).';
-  if (Math.abs(midPoint.x) > 0.21 && normY >= 0.44) return 'Regional context: Upper Extremity / Arm (brachial/radial neurovascular bundles & flexor tendons).';
-  if (normY >= 0.62) return 'Regional context: Thoracic Wall / Chest (pectoral musculature, intercostal vessels & pleural cavity).';
-  if (normY >= 0.48) return 'Regional context: Abdominal Wall (rectus abdominis, epigastric vessels & peritoneal cavity).';
-  if (normY >= 0.36) return 'Regional context: Pelvic / Inguinal region (femoral neurovascular triangle & pelvic fascia).';
-  return 'Regional context: Lower Extremity (quadriceps/calf musculature, femoral/tibial vessels & superficial veins).';
+  if (normY >= 0.86) return 'บริเวณศีรษะและใบหน้า (Craniofacial / Scalp): มีร่างแหหลอดเลือดฝอยหนาแน่นและใกล้กะโหลกศีรษะ';
+  if (normY >= 0.78) return 'บริเวณลำคอ (Cervical / Neck): พื้นที่วิกฤต ใกล้หลอดเลือดแดงคาโรติด (Carotid), หลอดเลือดดำจูกูลาร์ และหลอดลม';
+  if (Math.abs(midPoint.x) > 0.21 && normY >= 0.44) return 'บริเวณแขนและข้อมือ (Upper Extremity): เสี่ยงตัดเส้นเลือดแดงใหญ่แขน เส้นประสาท และเส้นเอ็นงอนิ้ว';
+  if (normY >= 0.62) return 'บริเวณผนังทรวงอก (Thoracic Wall): กล้ามเนื้อหน้าอก หลอดเลือดระหว่างซี่โครง (Intercostal) และช่องเยื่อหุ้มปอด';
+  if (normY >= 0.48) return 'บริเวณผนังหน้าท้อง (Abdominal Wall): กล้ามเนื้อหน้าท้อง หลอดเลือดหน้าท้อง และเสี่ยงทะลุเข้าช่องท้อง';
+  if (normY >= 0.36) return 'บริเวณเชิงกรานและขาหนีบ (Pelvic / Inguinal): ใกล้สามเหลี่ยมหลอดเลือดแดงขาหนีบ (Femoral Triangle) และเส้นประสาท';
+  return 'บริเวณขาและน่อง (Lower Extremity): กล้ามเนื้อต้นขา/น่อง หลอดเลือดแดงขา (Femoral/Tibial) และหลอดเลือดดำส่วนตื้น';
 }
 
 /**
@@ -414,16 +418,29 @@ function evaluateSlashClinicalReport(
     if (acc.worstBoneDamageTier === 'none') continue;
     const tier = acc.worstBoneDamageTier;
     const note =
-      tier === 'fracture' ? `Thin-bone wedge fracture / breach across ${acc.boneImpactSteps} step(s) (${preset.name}).`
-        : tier === 'kerf' ? `Distinct cortical bone kerf notch (${round2(acc.maxDepthCm)} cm depth) across ${acc.boneImpactSteps} step(s).`
-          : `Superficial cortical bone scoring / edge arrest along ${acc.boneImpactSteps} step(s).`;
-    boneFindings.push({ structureName: acc.info.organName, tier, impactSteps: acc.boneImpactSteps, note });
+      tier === 'fracture'
+        ? `กระดูกบางแตกร้าว/ยุบเป็นรูปลิ่ม (Wedge Fracture) จากแรงสับ ${acc.boneImpactSteps} ตำแหน่ง (${preset.nameTh})`
+        : tier === 'kerf'
+          ? `พบรอยบากกระดูกชัดเจน (Cortical Bone Kerf ลึก ${round2(acc.maxDepthCm)} ซม.) รวม ${acc.boneImpactSteps} ตำแหน่ง`
+          : `พบรอยขูดผิวกระดูกชั้นนอก (Superficial Bone Scoring) และใบมีดชะงัก รวม ${acc.boneImpactSteps} ตำแหน่ง`;
+    boneFindings.push({
+      structureName: acc.info.organName,
+      structureNameTh: acc.info.nameTh,
+      tier,
+      impactSteps: acc.boneImpactSteps,
+      note,
+    });
   }
 
   const hasKerfOrFracture = boneFindings.some((b) => b.tier === 'kerf' || b.tier === 'fracture');
   const woundType: SlashWoundType =
     preset.woundClass === 'chop' || (preset.woundClass === 'mixed' && (hasKerfOrFracture || swingForceN >= 460))
-      ? 'Chop Wound' : 'Incised Wound';
+      ? 'Chop Wound'
+      : 'Incised Wound';
+  const woundTypeTh =
+    woundType === 'Chop Wound'
+      ? 'แผลถูกสับ (Chop Wound)'
+      : 'แผลถูกฟัน/เฉือน (Incised Wound)';
 
   const organSet = new Set<OrganId>();
   for (const s of damagedStructures) if (s.organId) organSet.add(s.organId);
@@ -440,63 +457,82 @@ function evaluateSlashClinicalReport(
 
   if (hasMajorVesselOrHeartHit || organSet.has('heart') || organSet.has('aorta')) {
     escSev('Massive / Catastrophic');
-    escTri('black', 'วิกฤตสูงสุด: 30 วินาที – 3 นาที (Pulsatile Arterial / Cardiac Hemorrhage)');
-    hemorrhageNotes.push('Major vessel or myocardial transection — high-pressure pulsatile arterial spurt & rapid exsanguination.');
+    escTri('black', 'วิกฤตสูงสุด: 30 วินาที – 3 นาที (เลือดแดงพุ่งเป็นจังหวะ / หัวใจหรือหลอดเลือดใหญ่ฉีกขาด)');
+    hemorrhageNotes.push('หลอดเลือดแดงใหญ่หรือกล้ามเนื้อหัวใจถูกตัดขาด — เกิดเลือดแดงพุ่งเป็นจังหวะความดันสูงและเสียเลือดวิกฤตในเวลาอันสั้น');
   }
   if (organSet.has('brain')) {
-    escSev('Severe'); escTri('black', 'วิกฤตสูงสุด: บาดเจ็บกะโหลกศีรษะและเนื้อสมองโดยตรง');
-    hemorrhageNotes.push('Intracranial chop/incised laceration — acute intracranial hemorrhage & neurological collapse.');
+    escSev('Severe');
+    escTri('black', 'วิกฤตสูงสุด: บาดเจ็บกะโหลกศีรษะและเนื้อสมองโดยตรง');
+    hemorrhageNotes.push('บาดแผลฟัน/สับลึกถึงเนื้อสมอง — เสี่ยงเลือดออกในกะโหลกศีรษะและระบบประสาทล้มเหลวเฉียบพลัน');
   }
   if (organSet.has('lungs')) {
-    escSev('Severe'); escTri('red', 'วิกฤต: 5 – 20 นาที (Open Pneumothorax / Hemothorax)');
-    hemorrhageNotes.push('Pulmonary laceration — open chest wound with hemopneumothorax risk.');
+    escSev('Severe');
+    escTri('red', 'วิกฤต: 5 – 20 นาที (แผลทรวงอกเปิด Open Pneumothorax / เลือดคั่งช่องอก)');
+    hemorrhageNotes.push('เนื้อปอดและเยื่อหุ้มปอดฉีกขาด — เสี่ยงภาวะแผลเปิดทรวงอก ลมรั่ว และเลือดคั่งในช่องอก (Hemopneumothorax)');
   }
   if (organSet.has('liver') || organSet.has('spleen')) {
-    escSev('Severe'); escTri('red', 'วิกฤต: 10 – 40 นาที (Massive Hemoperitoneum)');
-    hemorrhageNotes.push('Solid vascular organ laceration — brisk intra-abdominal bleeding.');
+    escSev('Severe');
+    escTri('red', 'วิกฤต: 10 – 40 นาที (เลือดออกในช่องท้องรุนแรง Hemoperitoneum)');
+    hemorrhageNotes.push('อวัยวะตันในช่องท้อง (ตับ/ม้าม) ฉีกขาด — ตกเลือดในช่องท้องอย่างรวดเร็ว');
   }
   if (organSet.has('kidneys')) {
-    escSev('Severe'); escTri('red', 'เร่งด่วนมาก: 20 – 60 นาที (Retroperitoneal Hemorrhage)');
-    hemorrhageNotes.push('Renal laceration — retroperitoneal hemorrhage.');
+    escSev('Severe');
+    escTri('red', 'เร่งด่วนมาก: 20 – 60 นาที (เลือดออกหลังเยื่อบุช่องท้อง Retroperitoneal Hemorrhage)');
+    hemorrhageNotes.push('เนื้อไตฉีกขาด — เสี่ยงภาวะเลือดออกหลังเยื่อบุช่องท้อง');
   }
   if (organSet.has('stomach') || organSet.has('smallIntestine') || organSet.has('largeIntestine') || organSet.has('duodenum') || organSet.has('pancreas')) {
-    escSev('Moderate'); escTri('red', 'เร่งด่วน: 1 – 4 ชั่วโมง (Evisceration / Peritonitis Risk)');
-    hemorrhageNotes.push('Hollow viscus / bowel laceration — peritoneal contamination & mesenteric bleeding.');
+    escSev('Moderate');
+    escTri('red', 'เร่งด่วน: 1 – 4 ชั่วโมง (เสี่ยงอวัยวะทะลัก Evisceration และเยื่อบุช่องท้องอักเสบ)');
+    hemorrhageNotes.push('ทางเดินอาหารหรือลำไส้ฉีกขาด — เสี่ยงการปนเปื้อนในช่องท้องและเลือดออกเยื่อแขวนลำไส้');
   }
   if (hasKerfOrFracture) {
-    escSev('Moderate'); escTri('yellow', 'เร่งด่วน: 30 – 90 นาที (Open Fracture / Deep Chop Trauma)');
-    hemorrhageNotes.push('Deep chop force caused bone kerf or wedge fracture with periosteal bleeding.');
+    escSev('Moderate');
+    escTri('yellow', 'เร่งด่วน: 30 – 90 นาที (กระดูกหักเปิด Open Fracture จากแรงสับ)');
+    hemorrhageNotes.push('แรงสับลึกทำให้เกิดรอยบากกระดูก (Kerf) หรือกระดูกแตกร้าว พร้อมเลือดออกจากเยื่อหุ้มกระดูก');
   }
   if (hemorrhageNotes.length === 0) {
     if (maxDepthCm >= 3.5 || incisionLengthCm >= 15) {
-      escSev('Moderate'); escTri('yellow', 'เร่งด่วนปานกลาง: 30 – 120 นาที ตรวจเส้นเลือด เส้นประสาท และกล้ามเนื้อ');
-      hemorrhageNotes.push(`Deep soft-tissue ${woundType.toLowerCase()} (${round2(incisionLengthCm)} × ${round2(maxDepthCm)} cm) with moderate venous/muscular bleeding.`);
+      escSev('Moderate');
+      escTri('yellow', 'เร่งด่วนปานกลาง: 30 – 120 นาที ตรวจเส้นเลือด เส้นประสาท และกล้ามเนื้อ');
+      hemorrhageNotes.push(`${woundTypeTh} ความลึกในชั้นกล้ามเนื้อ (${round2(incisionLengthCm)} × ${round2(maxDepthCm)} ซม.) มีเลือดออกจากหลอดเลือดดำและกล้ามเนื้อระดับปานกลาง`);
     } else {
-      hemorrhageNotes.push(`Superficial dermal/subcutaneous ${woundType.toLowerCase()} (${round2(incisionLengthCm)} × ${round2(maxDepthCm)} cm); minimal capillary/venous ooze.`);
+      hemorrhageNotes.push(`${woundTypeTh} ระดับผิวหนังและชั้นใต้ผิวหนัง (${round2(incisionLengthCm)} × ${round2(maxDepthCm)} ซม.) เลือดซึมเล็กน้อยจากหลอดเลือดฝอย`);
     }
   }
 
   firstAidAtlsTh.push(
     sevRank[severity] >= sevRank.Severe
-      ? 'Hemorrhage Control (MARCH): กดห้ามเลือดโดยตรงด้วย Hemostatic Gauze / Wound Packing หรือรัด Tourniquet หากเป็นที่แขน-ขา และให้ Tranexamic Acid (TXA) เร่งด่วน'
-      : 'Direct Pressure: กดห้ามเลือดโดยตรงด้วยผ้าก๊อซสะอาด 5–10 นาที ประเมินเส้นประสาท เส้นเอ็น และชีพจรส่วนปลาย'
+      ? 'การห้ามเลือดเร่งด่วน (MARCH): กดห้ามเลือดโดยตรงด้วยผ้าก๊อซห้ามเลือด (Hemostatic Gauze / Wound Packing) หรือรัดสายห้ามเลือด (Tourniquet) หากเป็นที่แขน-ขา และให้ยา TXA ทันที'
+      : 'การกดห้ามเลือดโดยตรง (Direct Pressure): กดแผลด้วยผ้าก๊อซสะอาดต่อเนื่อง 5–10 นาที พร้อมตรวจประเมินเส้นประสาท เส้นเอ็น และชีพจรส่วนปลาย'
   );
-  if (organSet.has('lungs') || organSet.has('heart')) firstAidAtlsTh.push('Chest Trauma: ปิดแผลทรวงอกด้วย Vented Chest Seal และเตรียมส่งห้องผ่าตัดฉุกเฉิน');
-  if (hasKerfOrFracture) firstAidAtlsTh.push('Open Chop Fracture: ดามตรึงกระดูกที่แตกร้าว ให้ยาปฏิชีวนะทางหลอดเลือดดำ และประเมิน Debridement');
+  if (organSet.has('lungs') || organSet.has('heart')) {
+    firstAidAtlsTh.push('การบาดเจ็บทรวงอก: ปิดแผลทรวงอกด้วยแผ่นปิดแบบมีวาล์ว (Vented Chest Seal) และรีบนำส่งห้องผ่าตัดฉุกเฉิน');
+  }
+  if (hasKerfOrFracture) {
+    firstAidAtlsTh.push('กระดูกหักเปิดจากแรงสับ (Open Chop Fracture): ดามตรึงกระดูกที่แตกร้าว ให้ยาปฏิชีวนะทางหลอดเลือดดำ และเตรียมล้างตกแต่งแผล (Debridement)');
+  }
+
+  const severityLabelTh: Record<SlashHemorrhageSeverity, string> = {
+    Minimal: 'เล็กน้อย (Minimal)',
+    Moderate: 'ปานกลาง (Moderate)',
+    Severe: 'รุนแรง (Severe)',
+    'Massive / Catastrophic': 'รุนแรงวิกฤตถึงชีวิต (Massive / Catastrophic)',
+  };
 
   const triageLabelMap: Record<TriageLevel, string> = {
-    green: 'Triage เขียว — บาดเจ็บเนื้อเยื่ออ่อน (Minor)',
-    yellow: 'Triage เหลือง — เร่งด่วน (Delayed / Urgent)',
-    red: 'Triage แดง — วิกฤตฉุกเฉิน (Immediate)',
-    black: 'Triage ดำ — วิกฤตสูงสุดถึงชีวิต (Expectant / Critical)',
+    green: 'ระดับความเร่งด่วนสีเขียว (Minor) — บาดเจ็บเนื้อเยื่ออ่อน',
+    yellow: 'ระดับความเร่งด่วนสีเหลือง (Urgent) — เร่งด่วนปานกลาง',
+    red: 'ระดับความเร่งด่วนสีแดง (Immediate) — วิกฤตฉุกเฉิน',
+    black: 'ระดับความเร่งด่วนสีดำ (Critical) — วิกฤตสูงสุดถึงชีวิต',
   };
 
   return {
-    slashNumber, timestampIso: new Date().toISOString(), woundType, woundClass: preset.woundClass,
-    weaponId: preset.id, weaponName: preset.name, incisionLengthCm: round2(incisionLengthCm),
+    slashNumber, timestampIso: new Date().toISOString(), woundType, woundTypeTh, woundClass: preset.woundClass,
+    weaponId: preset.id, weaponName: preset.name, weaponNameTh: preset.nameTh,
+    incisionLengthCm: round2(incisionLengthCm),
     maxDepthCm: round2(maxDepthCm), tailingDirection, swingForceN: Math.round(swingForceN),
     bladePitchDeg: Math.round(bladePitchDeg), damagedStructures, boneFindings,
-    hemorrhageSeverity: severity, hemorrhageNotes, triageLevel,
+    hemorrhageSeverity: severity, hemorrhageSeverityTh: severityLabelTh[severity], hemorrhageNotes, triageLevel,
     triageLabelTh: triageLabelMap[triageLevel], survivalWindowTh, firstAidAtlsTh, regionalNote,
   };
 }

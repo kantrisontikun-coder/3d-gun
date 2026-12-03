@@ -33,6 +33,7 @@ import type {
   WeaponSpec,
 } from '../types';
 import type { BuiltOrgansRig } from './organBuilder';
+import type { CommittedOrganDamage, TraumaRegistry } from './traumaRegistry';
 
 const SPEED_DURATIONS_SEC: Record<SlowMoSpeed, number> = {
   normal: 0.4,
@@ -311,6 +312,7 @@ export class BallisticsEngine {
   private readonly organsRig: BuiltOrgansRig;
   private readonly glowLayer: GlowLayer;
   private readonly hooks: BallisticsEngineHooks;
+  private readonly traumaRegistry: TraumaRegistry | null;
   private readonly shotsRoot: TransformNode;
   private readonly bodyShotsRoot: TransformNode;
   private readonly muzzleFlashLight: PointLight;
@@ -352,12 +354,14 @@ export class BallisticsEngine {
     organsRig: BuiltOrgansRig,
     glowLayer: GlowLayer,
     hooks: BallisticsEngineHooks = {},
-    subjectRig?: TransformNode
+    subjectRig?: TransformNode,
+    traumaRegistry: TraumaRegistry | null = null
   ) {
     this.scene = scene;
     this.organsRig = organsRig;
     this.glowLayer = glowLayer;
     this.hooks = hooks;
+    this.traumaRegistry = traumaRegistry;
 
     // World-space shot root (air trails, bullet flight, airborne spatter)
     this.shotsRoot = new TransformNode('ballistics_shots_root', scene);
@@ -1914,7 +1918,62 @@ export class BallisticsEngine {
     };
 
     this.shotVisuals.push(record);
+
+    if (this.traumaRegistry) {
+      const slot = this.traumaRegistry.allocateSlot('firearm');
+      const damagedOrgans: CommittedOrganDamage[] = [
+        ...report.directOrgans.map((organId) => ({ organId, hitType: 'direct' as const })),
+        ...report.fragmentOrgans.map((organId) => ({ organId, hitType: 'fragment' as const })),
+        ...report.shockwaveOrgans.map((organId) => ({ organId, hitType: 'shockwave' as const })),
+      ];
+      this.traumaRegistry.registerWound({
+        id: `firearm_${report.shotNumber}`,
+        sequenceNumber: slot.sequenceNumber,
+        mode: 'firearm',
+        modeWoundNumber: report.shotNumber,
+        timestampIso: report.timestampIso,
+        labelTh: `รอยกระสุน #${report.shotNumber}`,
+        weaponNameTh: report.weapon.name,
+        zOffset: slot.zOffset,
+        normalLiftSlot: slot.normalLiftSlot,
+        damagedOrgans,
+        isArterial:
+          report.directOrgans.includes('heart') ||
+          report.directOrgans.includes('aorta') ||
+          report.zonesHit.includes('neck'),
+        summaryTh: `${report.weapon.shortName} · ลึก ${report.maxDepthCm.toFixed(1)} ซม.`,
+        disposeVisuals: () => {
+          this.disposeSingleShotVisual(record);
+        },
+      });
+    }
+
     this.applyShotAtProgress(record, 0, true);
+  }
+
+  private disposeSingleShotVisual(sv: ShotVisualRecord): void {
+    const idx = this.shotVisuals.indexOf(sv);
+    if (idx >= 0) this.shotVisuals.splice(idx, 1);
+
+    if (!sv.root.isDisposed()) {
+      for (const childMesh of sv.root.getChildMeshes(false)) {
+        if (childMesh instanceof Mesh) {
+          this.glowLayer.removeIncludedOnlyMesh(childMesh);
+        }
+      }
+      sv.root.dispose(false, false);
+    }
+    if (!sv.bodyRoot.isDisposed()) {
+      for (const childMesh of sv.bodyRoot.getChildMeshes(false)) {
+        if (childMesh instanceof Mesh) {
+          this.glowLayer.removeIncludedOnlyMesh(childMesh);
+        }
+      }
+      sv.bodyRoot.dispose(false, false);
+    }
+    for (const pin of sv.pins) {
+      pin.el.remove();
+    }
   }
 
   /**
@@ -1928,9 +1987,10 @@ export class BallisticsEngine {
     u: number,
     isLatestShot: boolean
   ): void {
-    // Re-sync progressive organ highlights for the latest shot (preserving earlier shots' damage!)
+    // Re-sync progressive organ highlights for the latest shot while preserving earlier shots AND Stab/Slash wounds
     if (isLatestShot) {
       this.organsRig.clearAllDamageHighlights();
+      this.traumaRegistry?.syncAllOrganHighlights(this.organsRig, 'firearm');
       for (const prevSv of this.shotVisuals) {
         if (prevSv === sv) continue;
         for (const p of prevSv.pellets) {
@@ -2194,23 +2254,8 @@ export class BallisticsEngine {
   }
 
   clearAllShots(): void {
-    for (const sv of this.shotVisuals) {
-      for (const childMesh of sv.root.getChildMeshes(false)) {
-        if (childMesh instanceof Mesh) {
-          this.glowLayer.removeIncludedOnlyMesh(childMesh);
-        }
-      }
-      for (const childMesh of sv.bodyRoot.getChildMeshes(false)) {
-        if (childMesh instanceof Mesh) {
-          this.glowLayer.removeIncludedOnlyMesh(childMesh);
-        }
-      }
-      for (const pin of sv.pins) {
-        pin.el.remove();
-      }
-      // Dispose shot geometries/nodes ONLY (shared materials remain intact!)
-      sv.root.dispose(false, false);
-      sv.bodyRoot.dispose(false, false);
+    for (const sv of [...this.shotVisuals]) {
+      this.disposeSingleShotVisual(sv);
     }
     this.shotVisuals.length = 0;
     this.shotHistory.length = 0;
@@ -2233,7 +2278,7 @@ export class BallisticsEngine {
     const identity = Matrix.Identity();
 
     const marginX = 8;
-    const topSafe = 60;
+    const topSafe = 104;
     const bottomSafe = 112;
 
     const visiblePins: { el: HTMLDivElement; x: number; y: number; h: number }[] = [];

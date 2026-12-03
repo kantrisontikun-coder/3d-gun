@@ -23,7 +23,7 @@ async function bootstrap(): Promise<void> {
     },
     onLoadProgress: (pct) => {
       if (loadingStatus) {
-        loadingStatus.textContent = `Loading character.glb... ${pct}%`;
+        loadingStatus.textContent = `กำลังโหลดโมเดลตัวละคร 3 มิติ... ${pct}%`;
       }
     },
     onXRayChanged: (enabled, opacity) => {
