@@ -10,26 +10,30 @@ import {
   MeshBuilder,
   PBRMaterial,
   PointLight,
-  PointerEventTypes,
   Scene,
   Vector3,
 } from '@babylonjs/core';
+import { GunshotAudioSynth } from '../audio/gunshotAudio';
 import defaultCalibrationJson from '../config/calibration.json';
+import { WEAPONS } from '../data/weapons';
 import type {
   BackgroundPreset,
   CalibrationConfig,
   CameraPreset,
+  DebugTelemetry,
+  InteractionMode,
   MeshLayerItem,
   OrganBoundEntry,
   OrganId,
-  PhysiologyState,
+  ShotReport,
+  WeaponId,
 } from '../types';
+import { BallisticsEngine } from './ballisticsEngine';
 import { loadCharacterModel, type LoadedCharacter } from './characterLoader';
 import { AnatomicalLandmarksRig } from './landmarks';
-import { buildGiOrgansRig, type BuiltOrgansRig } from './organBuilder';
-import { GiSimulationVisuals } from './simulationVisuals';
+import { buildFullBodyOrgansRig, type BuiltOrgansRig } from './organBuilder';
 
-const CALIBRATION_STORAGE_KEY = 'gi_physio_calibration_v1';
+const CALIBRATION_STORAGE_KEY = 'ballistics_anatomy_calibration_v1';
 
 export function getDefaultCalibration(): CalibrationConfig {
   return JSON.parse(JSON.stringify(defaultCalibrationJson)) as CalibrationConfig;
@@ -64,7 +68,7 @@ export function saveCalibration(config: CalibrationConfig): void {
   try {
     localStorage.setItem(CALIBRATION_STORAGE_KEY, JSON.stringify(config));
   } catch {
-    // Ignore storage quota errors in restricted environments
+    // Ignore storage quota errors
   }
 }
 
@@ -76,43 +80,61 @@ export function clearStoredCalibration(): void {
   }
 }
 
-export interface GiSceneCallbacks {
-  onOrganSelect: (organId: OrganId) => void;
+export interface BallisticsSceneCallbacks {
+  onShotFired: (report: ShotReport) => void;
+  onShotMissed: () => void;
   onLoadProgress?: (pct: number) => void;
   onXRayChanged?: (enabled: boolean, opacity: number) => void;
+  onSkeletonChanged?: (visible: boolean) => void;
   onLandmarksChanged?: (visible: boolean) => void;
   onBackgroundChanged?: (preset: BackgroundPreset) => void;
+  onModeChanged?: (mode: InteractionMode) => void;
+  onDebugUpdated?: (telemetry: DebugTelemetry) => void;
 }
 
-export class GiSceneManager {
+export class BallisticsSceneManager {
   public readonly engine: Engine;
   public readonly scene: Scene;
   public readonly camera: ArcRotateCamera;
   public readonly glowLayer: GlowLayer;
+  public readonly audio: GunshotAudioSynth;
+
+  private readonly canvas: HTMLCanvasElement;
+  private readonly callbacks: BallisticsSceneCallbacks;
 
   private character: LoadedCharacter | null = null;
   private organsRig: BuiltOrgansRig | null = null;
-  private simVisuals: GiSimulationVisuals | null = null;
+  private ballistics: BallisticsEngine | null = null;
   private landmarksRig: AnatomicalLandmarksRig | null = null;
+
   private floorMat: PBRMaterial;
   private ringMat: PBRMaterial;
-
   private calibration: CalibrationConfig;
-  private spineInitialPos: Vector3 | null = null;
-  private bindToSpine = true;
-  private animationPaused = false;
-  private stomachCutaway = false;
-  private liverTransparent = false;
-  private selectedOrgan: OrganId | null = null;
+
   private backgroundPreset: BackgroundPreset = 'dark';
+  private interactionMode: InteractionMode = 'orbit';
+  private activeWeaponId: WeaponId = 'glock19_fmj';
+  private firingDistanceMeters = 5;
 
-  // Smooth camera transition target
   private camLerpTarget: { alpha: number; beta: number; radius: number; target: Vector3 } | null = null;
-  private readonly callbacks: GiSceneCallbacks;
+  private elapsedTotalSec = 0;
 
-  constructor(canvas: HTMLCanvasElement, callbacks: GiSceneCallbacks) {
+  // Debug telemetry for mobile inspection panel
+  private debugState: DebugTelemetry = {
+    lastMeshName: '-',
+    lastOrganId: '-',
+    lastWorldPoint: '-',
+    lastHitSummary: 'พร้อมยิง — สลับเป็นโหมดเล็งยิงแล้วแตะบนตัวละคร',
+    totalShots: 0,
+    fps: 60,
+    errors: [],
+  };
+
+  constructor(canvas: HTMLCanvasElement, callbacks: BallisticsSceneCallbacks) {
+    this.canvas = canvas;
     this.callbacks = callbacks;
     this.calibration = loadStoredCalibration();
+    this.audio = new GunshotAudioSynth();
 
     this.engine = new Engine(canvas, true, {
       preserveDrawingBuffer: true,
@@ -127,60 +149,55 @@ export class GiSceneManager {
     this.scene.imageProcessingConfiguration.toneMappingType =
       ImageProcessingConfiguration.TONEMAPPING_ACES;
     this.scene.imageProcessingConfiguration.exposure = 1.12;
-    this.scene.imageProcessingConfiguration.contrast = 1.2;
+    this.scene.imageProcessingConfiguration.contrast = 1.18;
 
-    // Studio camera framed nicely on the torso + full silhouette
+    // Frame full upper-to-full body nicely on both mobile portrait and desktop
+    const isPortrait = window.innerHeight > window.innerWidth;
     this.camera = new ArcRotateCamera(
-      'gi_camera',
-      Math.PI * 0.36, // Slightly angled front-3/4 iso
+      'ballistics_camera',
+      Math.PI / 2, // Straight front view for intuitive aiming
       Math.PI * 0.47,
-      1.28,
-      new Vector3(0, 1.06, 0),
+      isPortrait ? 2.25 : 1.85,
+      new Vector3(0, 0.96, 0),
       this.scene
     );
     this.camera.attachControl(canvas, true);
     this.camera.minZ = 0.04;
-    this.camera.maxZ = 30;
-    this.camera.lowerRadiusLimit = 0.35;
-    this.camera.upperRadiusLimit = 3.2;
-    this.camera.wheelPrecision = 65;
-    this.camera.pinchPrecision = 80;
-    this.camera.panningSensibility = 1200;
+    this.camera.maxZ = 35;
+    this.camera.lowerRadiusLimit = 0.45;
+    this.camera.upperRadiusLimit = 4.0;
+    this.camera.wheelPrecision = 55;
+    this.camera.pinchPrecision = 70;
+    this.camera.panningSensibility = 1100;
     this.camera.inertia = 0.78;
 
-    // Studio Lighting calibrated for rich PBR tissue pigments, moist clearcoat sheen, and crevice depth
+    // Forensic Studio Lighting
     const hemi = new HemisphericLight('light_hemi', new Vector3(0, 1, 0.25), this.scene);
-    hemi.intensity = 0.46;
+    hemi.intensity = 0.52;
     hemi.diffuse = new Color3(0.98, 0.98, 1.0);
     hemi.groundColor = new Color3(0.14, 0.16, 0.2);
 
     const keyLight = new DirectionalLight('light_key', new Vector3(-0.38, -0.48, -0.78), this.scene);
-    keyLight.position = new Vector3(1.8, 2.4, 2.2);
+    keyLight.position = new Vector3(1.8, 2.5, 2.2);
     keyLight.intensity = 1.18;
-    keyLight.diffuse = new Color3(1.0, 0.97, 0.93);
+    keyLight.diffuse = new Color3(1.0, 0.97, 0.94);
 
     const rimLight = new DirectionalLight('light_rim', new Vector3(0.52, -0.22, 0.82), this.scene);
     rimLight.position = new Vector3(-1.8, 1.8, -2.0);
-    rimLight.intensity = 0.72;
+    rimLight.intensity = 0.74;
     rimLight.diffuse = new Color3(0.86, 0.94, 1.0);
 
     const fillLight = new DirectionalLight('light_fill', new Vector3(0.68, -0.22, -0.52), this.scene);
     fillLight.position = new Vector3(-2.0, 1.4, 1.6);
-    fillLight.intensity = 0.48;
+    fillLight.intensity = 0.5;
     fillLight.diffuse = new Color3(0.95, 0.96, 1.0);
 
-    // Local surgical studio accent light near anterior abdomen to sculpt coil crevices & clearcoat highlights
-    const organFrontLight = new PointLight('light_organ_front', new Vector3(0.14, 1.18, 0.44), this.scene);
+    const organFrontLight = new PointLight('light_organ_front', new Vector3(0.14, 1.18, 0.48), this.scene);
     organFrontLight.intensity = 0.34;
-    organFrontLight.range = 1.6;
+    organFrontLight.range = 1.8;
     organFrontLight.diffuse = new Color3(1.0, 0.95, 0.9);
 
-    const organBackLight = new PointLight('light_organ_back', new Vector3(-0.12, 1.14, -0.44), this.scene);
-    organBackLight.intensity = 0.3;
-    organBackLight.range = 1.6;
-    organBackLight.diffuse = new Color3(0.96, 0.97, 1.0);
-
-    // Subtle clinical pedestal disc at y = 0 for spatial grounding
+    // Clinical studio floor disc
     const floor = MeshBuilder.CreateDisc('studio_floor', { radius: 1.15, tessellation: 64 }, this.scene);
     floor.rotation.x = Math.PI / 2;
     floor.position.y = -0.001;
@@ -192,7 +209,6 @@ export class GiSceneManager {
     this.floorMat.alpha = 0.85;
     floor.material = this.floorMat;
 
-    // Subtle pedestal rim ring
     const floorRing = MeshBuilder.CreateTorus(
       'studio_floor_ring',
       { diameter: 1.05, thickness: 0.005, tessellation: 64 },
@@ -201,39 +217,63 @@ export class GiSceneManager {
     floorRing.position.y = 0.002;
     floorRing.isPickable = false;
     this.ringMat = new PBRMaterial('mat_floor_ring', this.scene);
-    this.ringMat.albedoColor = new Color3(0.16, 0.72, 0.76);
-    this.ringMat.emissiveColor = new Color3(0.08, 0.36, 0.4);
+    this.ringMat.albedoColor = new Color3(0.95, 0.25, 0.37);
+    this.ringMat.emissiveColor = new Color3(0.45, 0.08, 0.15);
     this.ringMat.roughness = 0.3;
     floorRing.material = this.ringMat;
 
-    // GlowLayer for physiological hormone signals & bolus
-    this.glowLayer = new GlowLayer('gi_glow_layer', this.scene, {
+    this.glowLayer = new GlowLayer('ballistics_glow_layer', this.scene, {
       blurKernelSize: 28,
       mainTextureFixedSize: 256,
     });
-    this.glowLayer.intensity = 0.85;
+    this.glowLayer.intensity = 0.9;
 
-    // Organ tap/click picking
-    this.scene.onPointerObservable.add((pointerInfo) => {
-      if (pointerInfo.type === PointerEventTypes.POINTERTAP) {
-        const pick = pointerInfo.pickInfo;
-        const organId = pick?.pickedMesh?.metadata?.organId as OrganId | undefined;
-        if (organId) {
-          this.selectOrgan(organId);
-        }
-      }
-    });
-
-    // Cancel camera lerp if user starts manually dragging
-    this.scene.onPointerObservable.add((pointerInfo) => {
-      if (pointerInfo.type === PointerEventTypes.POINTERDOWN) {
-        this.camLerpTarget = null;
-      }
-    });
+    // Direct canvas pointer handling:
+    // - In 'orbit' mode: camera handles drag/pinch; tapping inspects debug mesh info safely
+    // - In 'aim' mode: camera is detached so every tap fires directly without accidental rotation!
+    this.bindCanvasPointerHandlers();
 
     window.addEventListener('resize', () => {
       this.engine.resize();
     });
+  }
+
+  private bindCanvasPointerHandlers(): void {
+    let downX = 0;
+    let downY = 0;
+
+    this.canvas.addEventListener('pointerdown', (ev) => {
+      this.camLerpTarget = null;
+      downX = ev.clientX;
+      downY = ev.clientY;
+    });
+
+    this.canvas.addEventListener('pointerup', (ev) => {
+      const moved = Math.hypot(ev.clientX - downX, ev.clientY - downY);
+
+      if (this.interactionMode === 'aim') {
+        // Allow small finger jitter when tapping to fire on mobile
+        if (moved <= 22) {
+          this.fireAtScreenPoint(ev.clientX, ev.clientY);
+        }
+      } else if (moved <= 8) {
+        // In orbit mode, quick tap updates debug mesh inspector without firing
+        this.inspectPoint(ev.clientX, ev.clientY);
+      }
+    });
+  }
+
+  private inspectPoint(clientX: number, clientY: number): void {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    const pick = this.scene.pick(x, y);
+    if (pick?.hit && pick.pickedMesh && pick.pickedPoint) {
+      this.debugState.lastMeshName = pick.pickedMesh.name;
+      this.debugState.lastOrganId = (pick.pickedMesh.metadata?.organId as string) || 'character_body';
+      this.debugState.lastWorldPoint = `(${pick.pickedPoint.x.toFixed(3)}, ${pick.pickedPoint.y.toFixed(3)}, ${pick.pickedPoint.z.toFixed(3)})`;
+      this.callbacks.onDebugUpdated?.({ ...this.debugState });
+    }
   }
 
   async initialize(): Promise<void> {
@@ -244,13 +284,8 @@ export class GiSceneManager {
       this.callbacks.onLoadProgress
     );
 
-    if (this.character.spineNode) {
-      this.character.spineNode.computeWorldMatrix(true);
-      this.spineInitialPos = this.character.spineNode.getAbsolutePosition().clone();
-    }
-
-    this.organsRig = buildGiOrgansRig(this.scene);
-    this.simVisuals = new GiSimulationVisuals(this.scene, this.organsRig, this.glowLayer);
+    this.organsRig = buildFullBodyOrgansRig(this.scene);
+    this.ballistics = new BallisticsEngine(this.scene, this.organsRig, this.glowLayer);
     this.landmarksRig = new AnatomicalLandmarksRig(
       this.scene,
       this.calibration.landmarksNormalizedY,
@@ -260,11 +295,24 @@ export class GiSceneManager {
     this.applyCalibration(this.calibration, false);
   }
 
-  startRenderLoop(onTick: (dt: number) => PhysiologyState): void {
+  startRenderLoop(): void {
+    let fpsAccum = 0;
+    let fpsFrames = 0;
+
     this.engine.runRenderLoop(() => {
       const dt = Math.min(this.engine.getDeltaTime() / 1000, 0.1);
+      this.elapsedTotalSec += dt;
+      fpsAccum += dt;
+      fpsFrames++;
 
-      // Smooth camera transition if active
+      if (fpsAccum >= 0.6) {
+        this.debugState.fps = Math.round(fpsFrames / fpsAccum);
+        fpsAccum = 0;
+        fpsFrames = 0;
+        this.callbacks.onDebugUpdated?.({ ...this.debugState });
+      }
+
+      // Smooth camera transition
       if (this.camLerpTarget) {
         const k = Math.min(1, dt * 8.5);
         this.camera.alpha += (this.camLerpTarget.alpha - this.camera.alpha) * k;
@@ -281,59 +329,147 @@ export class GiSceneManager {
         }
       }
 
-      // Optional spine follow when character has idle animations
-      if (
-        this.bindToSpine &&
-        !this.animationPaused &&
-        this.character?.spineNode &&
-        this.spineInitialPos &&
-        this.organsRig
-      ) {
-        this.character.spineNode.computeWorldMatrix(true);
-        const curPos = this.character.spineNode.getAbsolutePosition();
-        const dx = curPos.x - this.spineInitialPos.x;
-        const dy = curPos.y - this.spineInitialPos.y;
-        const dz = curPos.z - this.spineInitialPos.z;
-        const base = this.calibration.organRoot.position;
-        this.organsRig.organRoot.position.set(base.x + dx, base.y + dy, base.z + dz);
-      }
-
-      const physState = onTick(dt);
-      if (this.simVisuals) {
-        this.simVisuals.update(physState, dt);
-      }
-
+      this.ballistics?.update(dt, this.elapsedTotalSec);
       this.scene.render();
     });
   }
 
+  // --- Interaction Mode (Orbit vs Aim/Fire) ---
+  setInteractionMode(mode: InteractionMode): void {
+    this.interactionMode = mode;
+    if (mode === 'orbit') {
+      this.camera.attachControl(this.canvas, true);
+    } else {
+      this.camera.detachControl();
+    }
+    this.callbacks.onModeChanged?.(mode);
+  }
+
+  getInteractionMode(): InteractionMode {
+    return this.interactionMode;
+  }
+
+  // --- Weapon & Distance ---
+  setWeapon(weaponId: WeaponId): void {
+    this.activeWeaponId = weaponId;
+  }
+
+  getWeaponId(): WeaponId {
+    return this.activeWeaponId;
+  }
+
+  setFiringDistance(meters: number): void {
+    this.firingDistanceMeters = Math.max(1, Math.min(50, meters));
+  }
+
+  getFiringDistance(): number {
+    return this.firingDistanceMeters;
+  }
+
+  // --- Firing & Ballistics ---
+  fireAtScreenPoint(clientX: number, clientY: number): ShotReport | null {
+    if (!this.ballistics) return null;
+
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+
+    // Create picking ray from camera through exact screen coordinates (works on HiDPI/mobile too)
+    const ray = this.scene.createPickingRay(x, y, null, this.camera, false);
+    const weapon = WEAPONS[this.activeWeaponId];
+
+    const report = this.ballistics.fireRay(ray, weapon, this.firingDistanceMeters);
+    if (!report) {
+      this.debugState.lastHitSummary = 'Missed character silhouette';
+      this.callbacks.onDebugUpdated?.({ ...this.debugState });
+      this.callbacks.onShotMissed();
+      return null;
+    }
+
+    // Play procedural Web Audio gunshot
+    this.audio.playShot(weapon, this.firingDistanceMeters);
+
+    // Automatically enter X-Ray Fresnel mode after firing so internal trajectories & organs are visible!
+    const xray = this.getXRayState();
+    if (!xray.enabled) {
+      this.setXRayMode(true, Math.max(0.24, xray.opacity));
+    }
+
+    // Update mobile debug telemetry
+    this.debugState.totalShots = this.ballistics.getShotCount();
+    this.debugState.lastMeshName = report.hitMeshNames[0] || '-';
+    this.debugState.lastOrganId =
+      report.directOrgans.length > 0
+        ? report.directOrgans.join(', ')
+        : report.zonesHit.join(', ') || '-';
+    this.debugState.lastWorldPoint = report.primaryHitWorldPos
+      ? `(${report.primaryHitWorldPos.x.toFixed(3)}, ${report.primaryHitWorldPos.y.toFixed(3)}, ${report.primaryHitWorldPos.z.toFixed(3)})`
+      : '-';
+    this.debugState.lastHitSummary = `${weapon.shortName} @ ${this.firingDistanceMeters}m | Direct:${report.directOrgans.length} Shock:${report.shockwaveOrgans.length}`;
+    this.callbacks.onDebugUpdated?.({ ...this.debugState });
+
+    this.callbacks.onShotFired(report);
+    return report;
+  }
+
+  setSlowMoEnabled(enabled: boolean): void {
+    this.ballistics?.setSlowMoEnabled(enabled);
+  }
+
+  isSlowMoEnabled(): boolean {
+    return this.ballistics?.isSlowMoEnabled() ?? true;
+  }
+
+  replayLastShot(): boolean {
+    const ok = this.ballistics?.replayLastShot() ?? false;
+    if (ok) {
+      this.audio.playShot(WEAPONS[this.activeWeaponId], this.firingDistanceMeters);
+    }
+    return ok;
+  }
+
+  resetAllShots(): void {
+    this.ballistics?.clearAllShots();
+    this.debugState.totalShots = 0;
+    this.debugState.lastHitSummary = 'ล้างรอยกระสุนทั้งหมดแล้ว';
+    this.callbacks.onDebugUpdated?.({ ...this.debugState });
+  }
+
+  recordError(msg: string): void {
+    this.debugState.errors = [...this.debugState.errors.slice(-7), msg];
+    this.callbacks.onDebugUpdated?.({ ...this.debugState });
+  }
+
+  getDebugTelemetry(): DebugTelemetry {
+    return { ...this.debugState };
+  }
+
   // --- Camera Presets ---
   setCameraPreset(preset: CameraPreset, instant = false): void {
-    const torsoTarget = new Vector3(0, 1.07, 0);
+    const isPortrait = window.innerHeight > window.innerWidth;
+    const bodyTarget = new Vector3(0, 0.98, 0);
     let alpha = Math.PI / 2;
     let beta = Math.PI * 0.48;
-    let radius = 0.96;
+    let radius = isPortrait ? 2.15 : 1.72;
 
     switch (preset) {
       case 'front':
-        alpha = Math.PI / 2; // +Z looking toward front of character
+        alpha = Math.PI / 2;
         beta = Math.PI * 0.48;
-        radius = 0.96;
         break;
       case 'right':
-        alpha = 0; // +X looking at right lateral profile
+        alpha = 0;
         beta = Math.PI * 0.48;
-        radius = 0.94;
+        radius = isPortrait ? 2.0 : 1.6;
         break;
       case 'back':
-        alpha = -Math.PI / 2; // -Z looking at back/spine
+        alpha = -Math.PI / 2;
         beta = Math.PI * 0.48;
-        radius = 0.96;
         break;
       case 'iso':
         alpha = Math.PI * 0.34;
         beta = Math.PI * 0.45;
-        radius = 1.26;
+        radius = isPortrait ? 2.3 : 1.85;
         break;
     }
 
@@ -342,13 +478,13 @@ export class GiSceneManager {
       this.camera.alpha = alpha;
       this.camera.beta = beta;
       this.camera.radius = radius;
-      this.camera.target.copyFrom(torsoTarget);
+      this.camera.target.copyFrom(bodyTarget);
     } else {
-      this.camLerpTarget = { alpha, beta, radius, target: torsoTarget };
+      this.camLerpTarget = { alpha, beta, radius, target: bodyTarget };
     }
   }
 
-  // --- View Modes ---
+  // --- View & Layer Controls ---
   setXRayMode(enabled: boolean, opacity?: number): void {
     this.character?.setXRayMode(enabled, opacity);
     const st = this.getXRayState();
@@ -356,7 +492,16 @@ export class GiSceneManager {
   }
 
   getXRayState(): { enabled: boolean; opacity: number } {
-    return this.character?.getXRayState() ?? { enabled: true, opacity: 0.28 };
+    return this.character?.getXRayState() ?? { enabled: false, opacity: 0.28 };
+  }
+
+  setSkeletonVisible(visible: boolean): void {
+    this.organsRig?.setSkeletonVisible(visible);
+    this.callbacks.onSkeletonChanged?.(visible);
+  }
+
+  isSkeletonVisible(): boolean {
+    return this.organsRig?.isSkeletonVisible() ?? true;
   }
 
   setBackgroundPreset(preset: BackgroundPreset): void {
@@ -365,20 +510,20 @@ export class GiSceneManager {
       this.scene.clearColor = new Color4(0.935, 0.948, 0.96, 1.0);
       this.floorMat.albedoColor = new Color3(0.84, 0.87, 0.9);
       this.floorMat.alpha = 0.75;
-      this.ringMat.albedoColor = new Color3(0.24, 0.38, 0.5);
-      this.ringMat.emissiveColor = new Color3(0.04, 0.08, 0.12);
+      this.ringMat.albedoColor = new Color3(0.75, 0.2, 0.28);
+      this.ringMat.emissiveColor = new Color3(0.2, 0.04, 0.08);
     } else if (preset === 'neutral') {
       this.scene.clearColor = new Color4(0.24, 0.27, 0.305, 1.0);
       this.floorMat.albedoColor = new Color3(0.18, 0.21, 0.25);
       this.floorMat.alpha = 0.85;
-      this.ringMat.albedoColor = new Color3(0.2, 0.68, 0.74);
-      this.ringMat.emissiveColor = new Color3(0.06, 0.26, 0.3);
+      this.ringMat.albedoColor = new Color3(0.92, 0.26, 0.38);
+      this.ringMat.emissiveColor = new Color3(0.35, 0.08, 0.14);
     } else {
       this.scene.clearColor = new Color4(0.043, 0.067, 0.086, 1.0);
       this.floorMat.albedoColor = new Color3(0.08, 0.12, 0.16);
       this.floorMat.alpha = 0.85;
-      this.ringMat.albedoColor = new Color3(0.16, 0.72, 0.76);
-      this.ringMat.emissiveColor = new Color3(0.08, 0.36, 0.4);
+      this.ringMat.albedoColor = new Color3(0.95, 0.25, 0.37);
+      this.ringMat.emissiveColor = new Color3(0.45, 0.08, 0.15);
     }
     this.character?.setXRayTheme(preset);
     this.callbacks.onBackgroundChanged?.(preset);
@@ -396,33 +541,6 @@ export class GiSceneManager {
     this.character?.setLayerVisible(layerId, visible);
   }
 
-  hasAnimations(): boolean {
-    return (this.character?.animationGroups.length ?? 0) > 0;
-  }
-
-  setAnimationPaused(paused: boolean): void {
-    this.animationPaused = paused;
-    this.character?.setAnimationPaused(paused);
-  }
-
-  setStomachCutaway(enabled: boolean): void {
-    this.stomachCutaway = enabled;
-    this.organsRig?.setStomachCutaway(enabled);
-  }
-
-  getStomachCutaway(): boolean {
-    return this.stomachCutaway;
-  }
-
-  setLiverTransparent(enabled: boolean): void {
-    this.liverTransparent = enabled;
-    this.organsRig?.setLiverTransparent(enabled);
-  }
-
-  getLiverTransparent(): boolean {
-    return this.liverTransparent;
-  }
-
   setLandmarksVisible(visible: boolean): void {
     this.landmarksRig?.setVisible(visible);
     this.callbacks.onLandmarksChanged?.(visible);
@@ -430,18 +548,6 @@ export class GiSceneManager {
 
   getLandmarksVisible(): boolean {
     return this.landmarksRig?.isVisible() ?? false;
-  }
-
-  selectOrgan(organId: OrganId | null): void {
-    this.selectedOrgan = organId;
-    this.organsRig?.highlightOrgan(organId);
-    if (organId) {
-      this.callbacks.onOrganSelect(organId);
-    }
-  }
-
-  getSelectedOrgan(): OrganId | null {
-    return this.selectedOrgan;
   }
 
   // --- Calibration ---
@@ -462,6 +568,7 @@ export class GiSceneManager {
     this.organsRig.organRoot.scaling.set(scale.x, scale.y, scale.z);
 
     for (const [id, offset] of Object.entries(this.calibration.perOrganOffsets)) {
+      if (!offset) continue;
       const grp = this.organsRig.organGroups[id as OrganId];
       if (grp) {
         grp.position.set(offset.x, offset.y, offset.z);
@@ -481,7 +588,6 @@ export class GiSceneManager {
     return defaults;
   }
 
-  // --- Debug / Verification Report ---
   getOrganBoundsReport(): {
     characterBounds: { min: number[]; max: number[]; size: number[] } | null;
     organRootTransform: CalibrationConfig['organRoot'];
@@ -496,9 +602,8 @@ export class GiSceneManager {
         let minX = Infinity, minY = Infinity, minZ = Infinity;
         let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
         for (const m of meshes) {
-          if (!m.isVisible) continue;
           m.computeWorldMatrix(true);
-          m.refreshBoundingInfo(true, true);
+          m.refreshBoundingInfo(false, false);
           const bb = m.getBoundingInfo().boundingBox;
           minX = Math.min(minX, bb.minimumWorld.x);
           minY = Math.min(minY, bb.minimumWorld.y);

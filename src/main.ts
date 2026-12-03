@@ -1,7 +1,6 @@
 import './styles/main.css';
-import { GiPhysiologyEngine } from './physiology/engine';
-import { GiSceneManager } from './scene/GiSceneManager';
-import { GiHudController } from './ui/hud';
+import { BallisticsSceneManager } from './scene/BallisticsSceneManager';
+import { BallisticsHudController } from './ui/hud';
 
 async function bootstrap(): Promise<void> {
   const canvas = document.getElementById('render-canvas') as HTMLCanvasElement | null;
@@ -13,12 +12,14 @@ async function bootstrap(): Promise<void> {
     throw new Error('Missing required DOM elements (#render-canvas or #hud-root)');
   }
 
-  const physiologyEngine = new GiPhysiologyEngine();
-  let hud: GiHudController | null = null;
+  let hud: BallisticsHudController | null = null;
 
-  const sceneManager = new GiSceneManager(canvas, {
-    onOrganSelect: (organId) => {
-      hud?.showOrganCard(organId);
+  const sceneManager = new BallisticsSceneManager(canvas, {
+    onShotFired: (report) => {
+      hud?.showShotReport(report);
+    },
+    onShotMissed: () => {
+      hud?.showToast('ยิงพลาดเป้าหมาย — แตะบนตัวละครเพื่อยิง');
     },
     onLoadProgress: (pct) => {
       if (loadingStatus) {
@@ -28,20 +29,36 @@ async function bootstrap(): Promise<void> {
     onXRayChanged: (enabled, opacity) => {
       hud?.syncXRayUi(enabled, opacity);
     },
+    onSkeletonChanged: (visible) => {
+      hud?.syncSkeletonUi(visible);
+    },
     onLandmarksChanged: (visible) => {
       hud?.syncLandmarksUi(visible);
     },
     onBackgroundChanged: (preset) => {
       hud?.syncBackgroundUi(preset);
     },
+    onModeChanged: (mode) => {
+      hud?.syncModeUi(mode);
+    },
+    onDebugUpdated: (telemetry) => {
+      hud?.updateDebugPanel(telemetry);
+    },
+  });
+
+  // Capture unhandled runtime errors into the mobile Debug widget
+  window.addEventListener('error', (e) => {
+    sceneManager.recordError(e.message || 'Unknown script error');
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    sceneManager.recordError(String(e.reason || 'Unhandled promise rejection'));
   });
 
   try {
     await sceneManager.initialize();
-    hud = new GiHudController(hudRoot, sceneManager, physiologyEngine);
+    hud = new BallisticsHudController(hudRoot, sceneManager);
 
-    // Expose global debug helper for automated 3-angle visual verification & inspection
-    window.__GI_DEBUG__ = {
+    window.__BALLISTICS_DEBUG__ = {
       setCameraPreset: (preset) => {
         sceneManager.setCameraPreset(preset, true);
         sceneManager.scene.render();
@@ -54,43 +71,39 @@ async function bootstrap(): Promise<void> {
         sceneManager.setXRayMode(enabled, opacity);
         sceneManager.scene.render();
       },
+      setSkeletonVisible: (visible) => {
+        sceneManager.setSkeletonVisible(visible);
+        sceneManager.scene.render();
+      },
       setLandmarksVisible: (visible) => {
         sceneManager.setLandmarksVisible(visible);
         sceneManager.scene.render();
       },
-      setStomachCutaway: (enabled) => {
-        sceneManager.setStomachCutaway(enabled);
-        sceneManager.scene.render();
+      setInteractionMode: (mode) => {
+        sceneManager.setInteractionMode(mode);
       },
-      setLiverTransparent: (enabled) => {
-        sceneManager.setLiverTransparent(enabled);
-        sceneManager.scene.render();
+      setWeapon: (weaponId) => {
+        hud?.selectWeapon(weaponId);
       },
-      setMeal: (mealId) => {
-        hud?.selectMeal(mealId);
+      setDistance: (meters) => {
+        sceneManager.setFiringDistance(meters);
       },
-      setProgress: (progress) => {
-        physiologyEngine.setProgress(progress);
-      },
+      fireAtScreenPoint: (clientX, clientY) => sceneManager.fireAtScreenPoint(clientX, clientY),
+      resetShots: () => sceneManager.resetAllShots(),
       getOrganBoundsReport: () => sceneManager.getOrganBoundsReport(),
     };
 
-    // Start unified render + simulation loop
-    sceneManager.startRenderLoop((dt) => {
-      const state = physiologyEngine.step(dt);
-      hud?.updateTelemetry(state);
-      return state;
-    });
+    sceneManager.startRenderLoop();
 
     if (loadingOverlay) {
       loadingOverlay.classList.add('hidden');
     }
   } catch (err) {
-    console.error('[GI Simulator] Initialization failed:', err);
+    console.error('[Ballistics Simulator] Initialization failed:', err);
+    const msg = err instanceof Error ? err.message : String(err);
+    sceneManager.recordError(msg);
     if (loadingStatus) {
-      loadingStatus.textContent = `เกิดข้อผิดพลาดในการโหลดโมเดล: ${
-        err instanceof Error ? err.message : String(err)
-      }`;
+      loadingStatus.textContent = `เกิดข้อผิดพลาดในการโหลดโมเดล: ${msg}`;
     }
   }
 }

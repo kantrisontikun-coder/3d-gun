@@ -3,6 +3,7 @@ import {
   AnimationGroup,
   DracoCompression,
   Material,
+  Mesh,
   Scene,
   SceneLoader,
   TransformNode,
@@ -15,6 +16,7 @@ import { applyXRayTheme, createXRayHologramMaterial, updateXRayOpacity } from '.
 export interface LoadedCharacter {
   rootNode: TransformNode;
   meshes: AbstractMesh[];
+  bodyHitMeshes: AbstractMesh[];
   layers: MeshLayerItem[];
   spineNode: TransformNode | null;
   animationGroups: AnimationGroup[];
@@ -37,7 +39,7 @@ function classifyMeshLayer(nodeName: string, matName: string): {
   if (m.includes('cloth_legring')) return { labelTh: 'สายรัดขา (Leg Ring)', category: 'clothing' };
   if (m.includes('star')) return { labelTh: 'เครื่องประดับดาว (Star Acc.)', category: 'clothing' };
   if (m.includes('up_nail')) return { labelTh: 'ลำตัวส่วนบน & แขน (Upper Body)', category: 'body' };
-  if (m.includes('down_nail')) return { labelTh: 'ชุดว่ายน้ำ & ช่วงล่าง (Lower Outfit)', category: 'body' };
+  if (m.includes('down_nail')) return { labelTh: 'ชุดช่วงล่าง & สะโพก (Lower Outfit)', category: 'body' };
   if (m.includes('down_skin')) return { labelTh: 'ผิวลำตัวช่วงล่าง & ขา (Lower Skin)', category: 'body' };
   if (m.includes('face_nevus')) return { labelTh: 'ใบหน้า (Face)', category: 'face' };
   if (m.includes('eye')) return { labelTh: 'ดวงตา (Eyes)', category: 'face' };
@@ -84,13 +86,34 @@ export async function loadCharacterModel(
     gltfRoot.parent = rootNode;
   }
 
-  // Ensure world matrices & bounding boxes are up to date after skinning setup
+  // Ensure skeletons and world matrices are computed before baking static posed geometry
+  for (const sk of result.skeletons) {
+    sk.prepare();
+  }
   scene.render();
+
   const renderMeshes = result.meshes.filter(
     (m) => m.getTotalVertices() > 0 && m.name !== '__root__'
   );
 
-  // Compute exact world bounding box (accounting for skeleton) to normalize feet to y = 0
+  // CRITICAL FOR BALLISTICS RAYCASTING:
+  // character.glb is a static rig (0 animations) whose raw bind-space vertices are Z-up
+  // and rotated upright into Y-up world space via 540-bone skinning.
+  // Baking the static pose on CPU ensures scene.multiPickWithRay() hits the EXACT visual
+  // standing body triangles (head, torso, arms, legs) with 100% accuracy AND boosts mobile FPS.
+  const isStaticRig = result.animationGroups.length === 0;
+  if (isStaticRig) {
+    for (const abstractMesh of renderMeshes) {
+      if (abstractMesh instanceof Mesh && abstractMesh.skeleton) {
+        abstractMesh.computeWorldMatrix(true);
+        abstractMesh.applySkeleton(abstractMesh.skeleton);
+        abstractMesh.skeleton = null;
+        abstractMesh.refreshBoundingInfo(false, false);
+      }
+    }
+  }
+
+  // Compute exact world bounding box to normalize feet to y = 0
   let minY = Infinity;
   let minX = Infinity;
   let minZ = Infinity;
@@ -100,7 +123,7 @@ export async function loadCharacterModel(
 
   for (const mesh of renderMeshes) {
     mesh.computeWorldMatrix(true);
-    mesh.refreshBoundingInfo(true, true);
+    mesh.refreshBoundingInfo(!isStaticRig, true);
     const bi = mesh.getBoundingInfo().boundingBox;
     minX = Math.min(minX, bi.minimumWorld.x);
     minY = Math.min(minY, bi.minimumWorld.y);
@@ -110,7 +133,6 @@ export async function loadCharacterModel(
     maxZ = Math.max(maxZ, bi.maximumWorld.z);
   }
 
-  // Fallback to inspection ground offset if skinned bounding info hasn't expanded
   if (!Number.isFinite(minY) || maxY - minY < 0.8) {
     minY = 0.00266;
     maxY = 1.62543;
@@ -122,6 +144,10 @@ export async function loadCharacterModel(
 
   rootNode.position.y = -minY;
   rootNode.computeWorldMatrix(true);
+  for (const mesh of renderMeshes) {
+    mesh.computeWorldMatrix(true);
+    mesh.refreshBoundingInfo(false, false);
+  }
 
   const worldBounds = {
     min: new Vector3(minX, 0, minZ),
@@ -129,7 +155,7 @@ export async function loadCharacterModel(
     size: new Vector3(maxX - minX, maxY - minY, maxZ - minZ),
   };
 
-  // Locate spine transform node (if rigged) so organ root can optionally follow idle motion
+  // Locate spine transform node (if rigged)
   let spineNode: TransformNode | null = null;
   if (spineBoneName) {
     spineNode =
@@ -138,22 +164,20 @@ export async function loadCharacterModel(
       null;
   }
 
-  // Store original materials & build X-Ray material clones
+  // Store original materials & build X-Ray Fresnel material clones
   const originalMaterials = new Map<AbstractMesh, Material | null>();
   const xrayMat = createXRayHologramMaterial('mat_character_xray', scene, 0.28);
-  const xrayHairMat = createXRayHologramMaterial('mat_character_xray_hair', scene, 0.16);
-  xrayHairMat.alpha = 0.14;
+  const xrayHairMat = createXRayHologramMaterial('mat_character_xray_hair', scene, 0.14);
 
   const layers: MeshLayerItem[] = [];
   const meshByLayerId = new Map<string, AbstractMesh>();
+  const bodyHitMeshes: AbstractMesh[] = [];
 
   renderMeshes.forEach((mesh, idx) => {
     originalMaterials.set(mesh, mesh.material);
-    mesh.isPickable = false; // Allow clicks to pass straight through to internal GI organs!
     mesh.renderingGroupId = 0;
 
     const matName = mesh.material?.name || 'default';
-    // Match against parent node name or mesh name (Babylon names primitives e.g. Object_556)
     const layerId = mesh.parent?.name?.startsWith('Object_')
       ? mesh.parent.name
       : mesh.name || `mesh_${idx}`;
@@ -162,6 +186,21 @@ export async function loadCharacterModel(
     const shouldHide =
       hiddenMeshesByDefault.includes(layerId) || hiddenMeshesByDefault.includes(mesh.name);
     mesh.isVisible = !shouldHide;
+
+    // Core anatomical body/head meshes are pickable for bullet entry/exit raycasting
+    const isCharacterBody = category === 'body' || category === 'face';
+    mesh.isPickable = isCharacterBody;
+    mesh.metadata = {
+      isCharacterMesh: true,
+      isCharacterBody,
+      layerId,
+      category,
+      materialName: matName,
+    };
+
+    if (isCharacterBody) {
+      bodyHitMeshes.push(mesh);
+    }
 
     meshByLayerId.set(layerId, mesh);
     layers.push({
@@ -218,12 +257,13 @@ export async function loadCharacterModel(
     }
   };
 
-  // Start in X-Ray mode at 28% so GI organs are immediately showcased inside the character!
-  setXRayMode(true, 0.28);
+  // Start opaque so the user aims on the external silhouette; switches to X-Ray automatically on shot!
+  setXRayMode(false, 0.28);
 
   return {
     rootNode,
     meshes: renderMeshes,
+    bodyHitMeshes,
     layers,
     spineNode,
     animationGroups: result.animationGroups,

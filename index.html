@@ -2,16 +2,16 @@
 <html lang="th">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <meta
       name="description"
-      content="Interactive 3D GI Physiology Simulator built with Babylon.js featuring real-time digestion, hormones (Gastrin, CCK, Secretin), pH profiling, and X-Ray anatomical visualization."
+      content="Interactive 3D Forensic & Medical Wound Ballistics Simulator built with Babylon.js featuring anatomical organs, multi-caliber ballistics, temporary cavitation, X-Ray visualization, and ATLS/TCCC forensic medical reports."
     />
-    <title>3D GI Physiology Simulator — จำลองสรีรวิทยาระบบทางเดินอาหาร</title>
+    <title>3D Forensic &amp; Medical Wound Ballistics Simulator</title>
     <link
       rel="icon"
       type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1116'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='%232dd4bf' font-family='monospace' font-weight='700' font-size='28'%3EGI%3C/text%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b1116'/%3E%3Ccircle cx='32' cy='32' r='18' fill='none' stroke='%23f43f5e' stroke-width='4'/%3E%3Cline x1='32' y1='8' x2='32' y2='22' stroke='%23f43f5e' stroke-width='3'/%3E%3Cline x1='32' y1='42' x2='32' y2='56' stroke='%23f43f5e' stroke-width='3'/%3E%3Cline x1='8' y1='32' x2='22' y2='32' stroke='%23f43f5e' stroke-width='3'/%3E%3Cline x1='42' y1='32' x2='56' y2='32' stroke='%23f43f5e' stroke-width='3'/%3E%3Ccircle cx='32' cy='32' r='3.5' fill='%232dd4bf'/%3E%3C/svg%3E"
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -22,12 +22,12 @@
   </head>
   <body>
     <div id="app">
-      <canvas id="render-canvas" aria-label="3D Gastrointestinal Physiology Viewport"></canvas>
+      <canvas id="render-canvas" aria-label="3D Forensic Wound Ballistics Viewport"></canvas>
       <div id="loading-overlay" class="loading-overlay">
         <div class="loading-card">
           <div class="loading-spinner"></div>
-          <h2 class="loading-title">กำลังเตรียมแบบจำลอง 3 มิติ</h2>
-          <p id="loading-status" class="loading-status">Loading character.glb &amp; procedural GI organs...</p>
+          <h2 class="loading-title">กำลังเตรียมแบบจำลองนิติเวช 3 มิติ</h2>
+          <p id="loading-status" class="loading-status">Loading character.glb &amp; full-body anatomical organs...</p>
         </div>
       </div>
       <div id="hud-root"></div>

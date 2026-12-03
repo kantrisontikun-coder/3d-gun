@@ -1,311 +1,207 @@
-import { GiPhysiologyEngine } from '../physiology/engine';
-import { MEAL_LIST, MEAL_PRESETS } from '../physiology/meals';
-import { ORGANS_DATA } from '../physiology/organsData';
-import type { GiSceneManager } from '../scene/GiSceneManager';
+import { ORGAN_MEDICAL_DATA, ZONE_MEDICAL_DATA } from '../data/medicalData';
+import { computeBallisticsAtDistance, WEAPON_LIST, WEAPONS } from '../data/weapons';
+import type { BallisticsSceneManager } from '../scene/BallisticsSceneManager';
 import type {
   BackgroundPreset,
   CalibrationConfig,
   CameraPreset,
-  MealPresetId,
+  DebugTelemetry,
+  InteractionMode,
   OrganId,
-  PhysiologyState,
+  ShotReport,
+  WeaponId,
 } from '../types';
 
 const ORGAN_ORDER: OrganId[] = [
+  'brain',
+  'heart',
+  'lungs',
+  'aorta',
   'esophagus',
   'stomach',
   'liver',
   'gallbladder',
+  'spleen',
   'pancreas',
   'duodenum',
   'smallIntestine',
   'largeIntestine',
+  'kidneys',
+  'spine',
+  'ribcage',
 ];
 
-export class GiHudController {
+export class BallisticsHudController {
   private readonly root: HTMLElement;
-  private readonly sceneManager: GiSceneManager;
-  private readonly engine: GiPhysiologyEngine;
+  private readonly sceneManager: BallisticsSceneManager;
 
-  // Dynamic DOM references for zero-thrash 60fps updates
-  private statusTitleEl!: HTMLElement;
-  private statusDetailEl!: HTMLElement;
-  private phBadgeEl!: HTMLElement;
-  private phPathEl!: SVGPathElement;
-  private phCursorEl!: SVGCircleElement;
-  private phDotEls: Record<string, SVGCircleElement> = {};
-  private phLabelValEls: Record<string, SVGTextElement> = {};
+  // Mode & Crosshair
+  private modeOrbitBtn!: HTMLButtonElement;
+  private modeAimBtn!: HTMLButtonElement;
+  private crosshairEl!: HTMLElement;
+  private aimBannerEl!: HTMLElement;
+  private hitPulseEl!: HTMLElement;
 
-  private gastrinBarEl!: HTMLElement;
-  private gastrinValEl!: HTMLElement;
-  private cckBarEl!: HTMLElement;
-  private cckValEl!: HTMLElement;
-  private secretinBarEl!: HTMLElement;
-  private secretinValEl!: HTMLElement;
+  // Quick action buttons
+  private xrayBtn!: HTMLButtonElement;
+  private skeletonBtn!: HTMLButtonElement;
+  private slowMoBtn!: HTMLButtonElement;
+  private replayBtn!: HTMLButtonElement;
+  private muteBtn!: HTMLButtonElement;
+  private resetBtn!: HTMLButtonElement;
+  private bgBtn!: HTMLButtonElement;
 
-  private carbDigEl!: HTMLElement;
-  private carbAbsEl!: HTMLElement;
-  private carbValEl!: HTMLElement;
-  private protDigEl!: HTMLElement;
-  private protAbsEl!: HTMLElement;
-  private protValEl!: HTMLElement;
-  private fatDigEl!: HTMLElement;
-  private fatAbsEl!: HTMLElement;
-  private fatValEl!: HTMLElement;
-  private waterAbsEl!: HTMLElement;
-  private waterValEl!: HTMLElement;
+  // Weapon & Distance & Opacity controls
+  private weaponSpecBarEl!: HTMLElement;
+  private distSlider!: HTMLInputElement;
+  private distValEl!: HTMLElement;
+  private xraySlider!: HTMLInputElement;
+  private xrayValEl!: HTMLElement;
 
-  private playPauseBtn!: HTMLButtonElement;
-  private timelineSlider!: HTMLInputElement;
-  private timeReadoutEl!: HTMLElement;
-  private phaseTickEls: Record<string, HTMLElement> = {};
+  // Medical Report Bottom Sheet
+  private reportSheetEl!: HTMLElement;
+  private reportHeaderBadgeEl!: HTMLElement;
+  private reportHeaderSubEl!: HTMLElement;
+  private reportToggleBtn!: HTMLButtonElement;
+  private reportBodyEl!: HTMLElement;
+  private reportExpanded = false;
 
-  private telemetryPanelEl!: HTMLElement;
-  private organCardEl!: HTMLElement;
-  private layersDrawerEl!: HTMLElement;
+  // Drawers & Debug & Toast
+  private toolsDrawerEl!: HTMLElement;
   private calibDrawerEl!: HTMLElement;
+  private landmarksCheckbox!: HTMLInputElement;
+  private debugPanelEl!: HTMLElement;
+  private debugContentEl!: HTMLElement;
   private toastEl!: HTMLElement;
 
-  private xrayToggleBtn!: HTMLButtonElement;
-  private bgSwitcherBtn!: HTMLButtonElement;
-  private xrayOpacitySlider!: HTMLInputElement;
-  private xrayOpacityNum!: HTMLElement;
-  private landmarksCheckbox!: HTMLInputElement;
-
-  private selectedCalibOrgan: OrganId = 'stomach';
+  private selectedCalibOrgan: OrganId = 'heart';
   private toastTimer: number | null = null;
-  private lastUiUpdateMs = 0;
 
-  constructor(root: HTMLElement, sceneManager: GiSceneManager, engine: GiPhysiologyEngine) {
+  constructor(root: HTMLElement, sceneManager: BallisticsSceneManager) {
     this.root = root;
     this.sceneManager = sceneManager;
-    this.engine = engine;
     this.renderShell();
     this.bindEvents();
+    this.updateWeaponSpecReadout();
+    this.syncModeUi(this.sceneManager.getInteractionMode());
   }
 
   private renderShell(): void {
-    const isMobile = window.innerWidth <= 900;
     const xray = this.sceneManager.getXRayState();
     const layers = this.sceneManager.getMeshLayers();
+    const activeWeaponId = this.sceneManager.getWeaponId();
+    const dist = this.sceneManager.getFiringDistance();
 
     this.root.innerHTML = `
-      <!-- Top Bar -->
+      <!-- Tactical Aim Reticle & Hit Feedback -->
+      <div id="aim-crosshair" class="aim-crosshair hidden" aria-hidden="true">
+        <div class="crosshair-ring"></div>
+        <div class="crosshair-dot"></div>
+      </div>
+      <div id="hit-pulse" class="hit-pulse" aria-hidden="true"></div>
+
+      <!-- Top Compact Header Bar -->
       <header class="hud-topbar glass-panel hud-interactive">
-        <div class="brand-block">
-          <div class="brand-mark">GI</div>
-          <div class="brand-titles">
-            <h1>3D GI Physiology Simulator</h1>
-            <p>จำลองสรีรวิทยาระบบทางเดินอาหารแบบอินเทอร์แอกทีฟ</p>
+        <div class="topbar-row-primary">
+          <div class="brand-block">
+            <div class="brand-mark">WB</div>
+            <div class="brand-titles">
+              <h1>3D Wound Ballistics</h1>
+              <p>Forensic &amp; Medical Trajectory Simulator</p>
+            </div>
+          </div>
+
+          <!-- Primary Mobile-First Mode Switcher -->
+          <div class="mode-switcher" role="group" aria-label="โหมดการควบคุม">
+            <button type="button" id="btn-mode-orbit" class="mode-btn active">🔄 หมุนดู</button>
+            <button type="button" id="btn-mode-aim" class="mode-btn mode-aim">🎯 เล็งยิง</button>
           </div>
         </div>
 
-        <div class="topbar-controls">
-          <div class="segmented-group" role="group" aria-label="เลือกมื้ออาหาร">
-            ${MEAL_LIST.map(
-              (m) => `
-              <button
-                type="button"
-                class="btn meal-btn ${m.id === this.engine.getMealId() ? 'active' : ''}"
-                data-meal="${m.id}"
-                title="${m.nameEn}"
-              >${m.nameTh}</button>`
-            ).join('')}
-          </div>
-
+        <div class="topbar-row-tools">
           <div class="segmented-group" role="group" aria-label="มุมกล้อง">
-            <button type="button" class="btn cam-btn" data-cam="front">หน้า</button>
+            <button type="button" class="btn cam-btn active" data-cam="front">หน้า</button>
             <button type="button" class="btn cam-btn" data-cam="right">ขวา</button>
             <button type="button" class="btn cam-btn" data-cam="back">หลัง</button>
-            <button type="button" class="btn cam-btn active" data-cam="iso">3D</button>
+            <button type="button" class="btn cam-btn" data-cam="iso">3D</button>
           </div>
 
           <button type="button" id="btn-xray" class="btn ${xray.enabled ? 'active' : ''}" title="เปิด/ปิดโหมด X-Ray">X-Ray</button>
-          <button type="button" id="btn-bg-mode" class="btn" title="สลับสีพื้นหลัง (Dark / Neutral / Light)"><span class="bg-swatch bg-swatch-dark"></span>Dark</button>
-          <button type="button" id="btn-cutaway" class="btn" title="ผ่าดูกระเพาะอาหาร (Rugae & Chyme)">ผ่ากระเพาะ</button>
-          <button type="button" id="btn-liver-alpha" class="btn" title="ทำให้ตับโปร่งใสเพื่อเห็นถุงน้ำดี">ตับโปร่งใส</button>
-          <button type="button" id="btn-telemetry-toggle" class="btn ${!isMobile ? 'active' : ''}" title="แสดง/ซ่อนแผงสรีรวิทยา">กราฟ</button>
-          <button type="button" id="btn-layers" class="btn" title="จัดการเลเยอร์โมเดล 3D">Layers</button>
-          <button type="button" id="btn-calib" class="btn btn-icon" title="โหมดปรับเทียบตำแหน่งอวัยวะ (คีย์ C)">⚙</button>
+          <button type="button" id="btn-skeleton" class="btn active" title="แสดง/ซ่อนโครงกระดูก (ซี่โครงและสันหลัง)">โครงกระดูก</button>
+          <button type="button" id="btn-slowmo" class="btn active" title="อนิเมชันกระสุนแบบ Slow-Motion">Slow-Mo</button>
+          <button type="button" id="btn-replay" class="btn" title="ดูซ้ำนัดล่าสุด">▶ ดูซ้ำ</button>
+          <button type="button" id="btn-mute" class="btn active" title="เปิด/ปิดเสียงปืน">🔊</button>
+          <button type="button" id="btn-reset-shots" class="btn btn-danger" title="ล้างรอยกระสุนทั้งหมด">🗑 ล้าง</button>
+          <button type="button" id="btn-tools" class="btn btn-icon" title="เลเยอร์ พื้นหลัง และระนาบกายวิภาค">☰</button>
+          <button type="button" id="btn-calib" class="btn btn-icon" title="ปรับเทียบตำแหน่งอวัยวะ (คีย์ C)">⚙</button>
         </div>
       </header>
 
-      <!-- Middle Area -->
+      <!-- Aim Mode Hint Banner -->
+      <div id="aim-banner" class="aim-banner hidden">
+        🎯 โหมดเล็งยิง: แตะบนตัวละครเพื่อยิงตามมุมกล้อง • กด <strong>หมุนดู</strong> เพื่อหมุนมุมมอง
+      </div>
+
+      <!-- Middle Floating Drawers + Corner Debug -->
       <main class="hud-middle">
-        <!-- Left Physiology Telemetry Panel -->
-        <aside id="telemetry-panel" class="telemetry-panel glass-panel hud-interactive ${isMobile ? 'collapsed' : ''}">
-          <div class="panel-header-row">
-            <span class="section-label">สถานะสรีรวิทยาเรียลไทม์ • Live Physiology</span>
-            <button type="button" id="btn-close-telemetry" class="close-btn" aria-label="ซ่อนแผง">×</button>
+        <!-- Small Corner Debug Widget for Mobile Troubleshooting -->
+        <div class="debug-corner hud-interactive">
+          <button type="button" id="btn-debug-toggle" class="debug-pill" title="เปิดหน้าต่าง Debug">DBG</button>
+          <div id="debug-panel" class="debug-panel glass-panel hidden">
+            <div class="panel-header-row" style="margin-bottom:4px;">
+              <span class="section-label">Mobile Debug</span>
+              <button type="button" id="btn-close-debug" class="close-btn">×</button>
+            </div>
+            <pre id="debug-content" class="debug-pre">Loading...</pre>
           </div>
+        </div>
 
-          <div class="status-box">
-            <div class="status-phase-row">
-              <span id="status-title" class="status-title">กำลังเริ่มต้น...</span>
-              <span id="ph-badge" class="ph-badge">pH 7.0</span>
-            </div>
-            <p id="status-detail" class="status-detail"></p>
-          </div>
-
-          <!-- Real-time pH Graph -->
-          <div>
-            <div class="panel-header-row" style="margin-bottom: 5px;">
-              <span class="section-label">กราฟค่า pH ตามส่วนของทางเดินอาหาร</span>
-              <span style="font-size:0.68rem;color:var(--text-muted);font-family:var(--font-mono);">pH 1 – 9</span>
-            </div>
-            <div class="ph-chart-wrap">
-              <svg class="ph-chart-svg" viewBox="0 0 280 96" aria-label="GI Luminal pH Graph">
-                <!-- Reference lines pH 7 (neutral) and pH 2 (acidic) -->
-                <line x1="22" y1="26" x2="272" y2="26" stroke="rgba(45,212,191,0.22)" stroke-dasharray="3 3" stroke-width="1" />
-                <text x="4" y="29" fill="#6e8598" font-size="8" font-family="JetBrains Mono">7</text>
-                <line x1="22" y1="71" x2="272" y2="71" stroke="rgba(244,63,94,0.25)" stroke-dasharray="3 3" stroke-width="1" />
-                <text x="4" y="74" fill="#6e8598" font-size="8" font-family="JetBrains Mono">2</text>
-
-                <!-- Dynamic curve -->
-                <path id="ph-curve-path" d="" fill="none" stroke="#2dd4bf" stroke-width="2.2" stroke-linecap="round" />
-
-                <!-- Segment Nodes -->
-                <g id="ph-nodes">
-                  ${[
-                    { id: 'esophagus', x: 38, lbl: 'หลอด' },
-                    { id: 'stomach', x: 92, lbl: 'กระเพาะ' },
-                    { id: 'duodenum', x: 148, lbl: 'ดูโอฯ' },
-                    { id: 'smallIntestine', x: 204, lbl: 'ลำไส้เล็ก' },
-                    { id: 'largeIntestine', x: 256, lbl: 'ลำไส้ใหญ่' },
-                  ]
-                    .map(
-                      (n) => `
-                    <circle id="ph-dot-${n.id}" cx="${n.x}" cy="30" r="3" fill="#0f1720" stroke="#2dd4bf" stroke-width="1.5" />
-                    <text id="ph-val-${n.id}" x="${n.x}" y="16" text-anchor="middle" fill="#cbd5e1" font-size="7.5" font-family="JetBrains Mono">7.0</text>
-                    <text x="${n.x}" y="91" text-anchor="middle" fill="#7f95a8" font-size="7.5">${n.lbl}</text>
-                  `
-                    )
-                    .join('')}
-                </g>
-
-                <!-- Active Bolus pH Cursor -->
-                <circle id="ph-live-cursor" cx="38" cy="26" r="5" fill="#fbbf24" stroke="#0b1116" stroke-width="1.8" />
-              </svg>
-            </div>
-          </div>
-
-          <!-- Hormone & Secretion Meters -->
-          <div>
-            <span class="section-label" style="display:block;margin-bottom:6px;">ฮอร์โมนและสารคัดหลั่ง • Hormones &amp; Secretions</span>
-            <div class="meters-stack">
-              <div class="meter-row">
-                <div class="meter-meta"><span>Gastrin &amp; HCl (กระเพาะ)</span><span id="val-gastrin" class="meter-val">0%</span></div>
-                <div class="meter-track"><div id="bar-gastrin" class="meter-fill gastrin" style="width:0%"></div></div>
-              </div>
-              <div class="meter-row">
-                <div class="meter-meta"><span>CCK &amp; น้ำดี/Bile (ถุงน้ำดีหดตัว)</span><span id="val-cck" class="meter-val">0%</span></div>
-                <div class="meter-track"><div id="bar-cck" class="meter-fill cck" style="width:0%"></div></div>
-              </div>
-              <div class="meter-row">
-                <div class="meter-meta"><span>Secretin &amp; HCO₃⁻ (สะเทินกรด)</span><span id="val-secretin" class="meter-val">0%</span></div>
-                <div class="meter-track"><div id="bar-secretin" class="meter-fill secretin" style="width:0%"></div></div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Macronutrient Digestion & Absorption -->
-          <div>
-            <div class="panel-header-row" style="margin-bottom:6px;">
-              <span class="section-label">การย่อยและดูดซึม • Digestion / Absorption</span>
-            </div>
-            <div class="meters-stack">
-              <div class="meter-row">
-                <div class="meter-meta"><span>คาร์โบไฮเดรต (Carbs)</span><span id="val-carb" class="meter-val">0%</span></div>
-                <div class="nutrient-dual-track">
-                  <div id="dig-carb" class="nutrient-digested carb" style="width:0%"></div>
-                  <div id="abs-carb" class="nutrient-absorbed carb" style="width:0%"></div>
-                </div>
-              </div>
-              <div class="meter-row">
-                <div class="meter-meta"><span>โปรตีน (Protein)</span><span id="val-prot" class="meter-val">0%</span></div>
-                <div class="nutrient-dual-track">
-                  <div id="dig-prot" class="nutrient-digested protein" style="width:0%"></div>
-                  <div id="abs-prot" class="nutrient-absorbed protein" style="width:0%"></div>
-                </div>
-              </div>
-              <div class="meter-row">
-                <div class="meter-meta"><span>ไขมัน (Lipids)</span><span id="val-fat" class="meter-val">0%</span></div>
-                <div class="nutrient-dual-track">
-                  <div id="dig-fat" class="nutrient-digested fat" style="width:0%"></div>
-                  <div id="abs-fat" class="nutrient-absorbed fat" style="width:0%"></div>
-                </div>
-              </div>
-              <div class="meter-row">
-                <div class="meter-meta"><span>น้ำ (Water Absorption)</span><span id="val-water" class="meter-val">0%</span></div>
-                <div class="nutrient-dual-track">
-                  <div id="abs-water" class="nutrient-absorbed water" style="width:0%"></div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </aside>
-
-        <!-- Right Side Drawers -->
         <div class="right-drawers">
-          <!-- Organ Physiology Summary Card -->
-          <section id="organ-info-card" class="side-card glass-panel hidden" aria-live="polite"></section>
-
-          <!-- Mesh Layer & X-Ray Drawer -->
-          <section id="layers-drawer" class="side-card glass-panel hidden">
-            <div class="organ-card-header">
-              <div class="organ-title-wrap">
-                <h2>X-Ray &amp; เลเยอร์โมเดล 3D</h2>
-                <div class="en-sub">Character Opacity &amp; Mesh Layers</div>
+          <!-- Tools & Mesh Layers Drawer -->
+          <section id="tools-drawer" class="side-card glass-panel hidden">
+            <div class="card-header">
+              <div>
+                <h2>ตั้งค่าฉาก &amp; เลเยอร์ 3D</h2>
+                <div class="en-sub">Background, Landmarks &amp; Character Layers</div>
               </div>
-              <button type="button" id="btn-close-layers" class="close-btn">×</button>
+              <button type="button" id="btn-close-tools" class="close-btn">×</button>
             </div>
 
             <div class="control-group">
-              <div class="slider-row">
-                <span>X-Ray α</span>
-                <input id="slider-xray-opacity" type="range" min="0" max="100" step="1" value="${Math.round(xray.opacity * 100)}" />
-                <span id="num-xray-opacity" class="slider-num">${Math.round(xray.opacity * 100)}%</span>
-              </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button type="button" id="btn-hide-outer" class="btn">ซ่อนผม/แขนเสื้อ</button>
+                <button type="button" id="btn-bg-mode" class="btn"><span class="bg-swatch bg-swatch-dark"></span>พื้นหลัง: Dark</button>
+                <button type="button" id="btn-hide-outer" class="btn">ซ่อนผม/ผ้าคลุม</button>
                 <button type="button" id="btn-show-all-layers" class="btn">แสดงทั้งหมด</button>
-                ${
-                  this.sceneManager.hasAnimations()
-                    ? `<button type="button" id="btn-anim-pause" class="btn">หยุดแอนิเมชันตัวละคร</button>`
-                    : `<span style="font-size:0.7rem;color:var(--text-muted);align-self:center;">โมเดลนี้เป็นท่ามาตรฐาน (Static Rig)</span>`
-                }
               </div>
+              <label class="layer-item">
+                <span>แสดงระนาบกายวิภาค (Landmark Planes)</span>
+                <input type="checkbox" id="chk-landmarks" />
+              </label>
             </div>
 
-            <span class="section-label" style="display:block;margin-bottom:6px;">รายการเมชจาก character.glb (${layers.length})</span>
-            <div id="layer-list" class="layer-list">
+            <span class="section-label" style="display:block;margin-bottom:6px;">เมชใน character.glb (${layers.length})</span>
+            <div class="layer-list">
               ${layers
                 .map(
                   (l) => `
                 <label class="layer-item">
                   <span>${l.labelTh}</span>
                   <input type="checkbox" class="layer-checkbox" data-layer-id="${l.id}" ${l.visible ? 'checked' : ''} />
-                </label>
-              `
+                </label>`
                 )
                 .join('')}
             </div>
           </section>
 
-          <!-- Calibration Drawer (Hidden by default, toggle via Gear / C) -->
+          <!-- Calibration Drawer -->
           <section id="calib-drawer" class="side-card glass-panel hidden">
-            <div class="organ-card-header">
-              <div class="organ-title-wrap">
-                <h2>Calibration Mode (ปรับเทียบอวัยวะ)</h2>
-                <div class="en-sub">Precision Transform &amp; Anatomical Landmarks</div>
+            <div class="card-header">
+              <div>
+                <h2>Calibration Mode</h2>
+                <div class="en-sub">Organ Alignment &amp; Fine Offsets</div>
               </div>
               <button type="button" id="btn-close-calib" class="close-btn">×</button>
             </div>
-
-            <label class="layer-item" style="margin-bottom:10px;">
-              <span>แสดงระนาบอ้างอิงกายวิภาค (Landmark Planes)</span>
-              <input type="checkbox" id="chk-landmarks" />
-            </label>
 
             <div class="control-group">
               <span class="section-label">Organ Root Position (m)</span>
@@ -315,24 +211,17 @@ export class GiHudController {
             </div>
 
             <div class="control-group">
-              <span class="section-label">Organ Root Rotation (deg)</span>
-              ${this.makeSliderHtml('calib-rot-x', 'Rot X', -30, 30, 0.5)}
-              ${this.makeSliderHtml('calib-rot-y', 'Rot Y', -180, 180, 1)}
-              ${this.makeSliderHtml('calib-rot-z', 'Rot Z', -30, 30, 0.5)}
-            </div>
-
-            <div class="control-group">
-              <span class="section-label">Organ Root Scale (Independent X / Y / Z)</span>
+              <span class="section-label">Organ Root Scale</span>
               ${this.makeSliderHtml('calib-scl-x', 'Scale X', 0.3, 1.5, 0.01)}
               ${this.makeSliderHtml('calib-scl-y', 'Scale Y', 0.4, 1.5, 0.01)}
               ${this.makeSliderHtml('calib-scl-z', 'Scale Z', 0.3, 1.5, 0.01)}
             </div>
 
             <div class="control-group">
-              <span class="section-label">Per-Organ Fine Offset</span>
+              <span class="section-label">Per-Organ Offset</span>
               <select id="calib-organ-select" class="select-input">
                 ${ORGAN_ORDER.map(
-                  (id) => `<option value="${id}">${ORGANS_DATA[id].nameTh} (${ORGANS_DATA[id].nameEn})</option>`
+                  (id) => `<option value="${id}">${ORGAN_MEDICAL_DATA[id].nameTh}</option>`
                 ).join('')}
               </select>
               ${this.makeSliderHtml('calib-org-x', 'Offset X', -0.06, 0.06, 0.001)}
@@ -348,94 +237,96 @@ export class GiHudController {
         </div>
       </main>
 
-      <div class="tap-hint">แตะที่อวัยวะ 3 มิติ เพื่ออ่านสรีรวิทยา • กด C เพื่อปรับเทียบ</div>
-
-      <!-- Bottom Timeline Bar -->
-      <footer class="hud-bottom glass-panel hud-interactive">
-        <div class="timeline-top-row">
-          <div class="playback-controls">
-            <button type="button" id="btn-play-pause" class="btn active">⏸ หยุดชั่วคราว</button>
-            <button type="button" id="btn-reset-sim" class="btn">↺ เริ่มใหม่</button>
-            <div class="segmented-group" role="group" aria-label="ความเร็วการจำลอง">
-              <button type="button" class="btn speed-btn" data-speed="0.5">0.5×</button>
-              <button type="button" class="btn speed-btn active" data-speed="1">1×</button>
-              <button type="button" class="btn speed-btn" data-speed="2">2×</button>
+      <!-- Bottom Stack: Medical Report Bottom Sheet + Weapon/Slider Dock -->
+      <div class="hud-bottom-stack">
+        <!-- Collapsible Forensic & Medical Report Bottom Sheet -->
+        <section id="report-sheet" class="report-sheet glass-panel hud-interactive collapsed">
+          <button type="button" id="btn-report-toggle" class="report-sheet-header" aria-expanded="false">
+            <div class="report-drag-pill"></div>
+            <div class="report-header-row">
+              <div class="report-header-left">
+                <span id="report-triage-pill" class="triage-pill triage-idle">พร้อมจำลอง</span>
+                <span id="report-header-sub" class="report-header-sub">สลับเป็นโหมด "เล็งยิง" แล้วแตะบนตัวละคร</span>
+              </div>
+              <span class="report-chevron">▲</span>
+            </div>
+          </button>
+          <div id="report-body" class="report-body">
+            <div class="report-empty">
+              <p>ยังไม่มีข้อมูลการยิง — กดปุ่ม <strong>🎯 เล็งยิง</strong> ด้านบน เลือกชนิดปืนและระยะยิง แล้วแตะตำแหน่งใดก็ได้บนร่างกายเพื่อวิเคราะห์วิถีกระสุนและการบาดเจ็บทางการแพทย์</p>
+              <p class="disclaimer-note">หมายเหตุ: แบบจำลองนี้จัดทำขึ้นเพื่อการศึกษาทางกายวิภาคศาสตร์และนิติวิทยาศาสตร์เท่านั้น ไม่ใช่คำแนะนำทางการแพทย์จริง</p>
             </div>
           </div>
-          <div id="time-readout" class="time-readout">เวลาหลังรับประทาน: <strong>0 นาที</strong> / 360 นาที</div>
-        </div>
+        </section>
 
-        <div class="scrubber-wrap">
-          <input
-            id="timeline-slider"
-            class="timeline-slider"
-            type="range"
-            min="0"
-            max="1000"
-            step="1"
-            value="240"
-            aria-label="Timeline Scrubber"
-          />
-          <div class="phase-ticks">
-            <span class="phase-tick" data-seg="esophagus">หลอดอาหาร</span>
-            <span class="phase-tick" data-seg="stomach">กระเพาะอาหาร</span>
-            <span class="phase-tick" data-seg="duodenum">ดูโอดินัม</span>
-            <span class="phase-tick" data-seg="smallIntestine">ลำไส้เล็ก</span>
-            <span class="phase-tick" data-seg="largeIntestine">ลำไส้ใหญ่</span>
+        <!-- One-Handed Weapon & Distance / Skin X-Ray Control Dock -->
+        <footer class="weapon-dock glass-panel hud-interactive">
+          <div class="weapon-strip" role="radiogroup" aria-label="เลือกชนิดปืนและกระสุน">
+            ${WEAPON_LIST.map(
+              (w) => `
+              <button
+                type="button"
+                class="weapon-card ${w.id === activeWeaponId ? 'active' : ''}"
+                data-weapon="${w.id}"
+              >
+                <span class="weapon-name">${w.shortName}</span>
+                <span class="weapon-sub">${w.caliber.split(' ')[0]}</span>
+              </button>`
+            ).join('')}
           </div>
-        </div>
-      </footer>
+
+          <div id="weapon-spec-bar" class="weapon-spec-bar"></div>
+
+          <div class="dock-sliders">
+            <div class="compact-slider">
+              <label for="slider-distance">ระยะยิง</label>
+              <input id="slider-distance" type="range" min="1" max="50" step="1" value="${dist}" />
+              <span id="val-distance" class="slider-num">${dist}m</span>
+            </div>
+            <div class="compact-slider">
+              <label for="slider-xray">ผิว X-Ray</label>
+              <input id="slider-xray" type="range" min="0" max="100" step="1" value="${Math.round(xray.opacity * 100)}" />
+              <span id="val-xray" class="slider-num">${Math.round(xray.opacity * 100)}%</span>
+            </div>
+          </div>
+        </footer>
+      </div>
 
       <div id="hud-toast" class="toast"></div>
     `;
 
-    // Cache live telemetry elements
-    this.statusTitleEl = this.root.querySelector('#status-title')!;
-    this.statusDetailEl = this.root.querySelector('#status-detail')!;
-    this.phBadgeEl = this.root.querySelector('#ph-badge')!;
-    this.phPathEl = this.root.querySelector('#ph-curve-path')!;
-    this.phCursorEl = this.root.querySelector('#ph-live-cursor')!;
+    this.modeOrbitBtn = this.root.querySelector('#btn-mode-orbit')!;
+    this.modeAimBtn = this.root.querySelector('#btn-mode-aim')!;
+    this.crosshairEl = this.root.querySelector('#aim-crosshair')!;
+    this.aimBannerEl = this.root.querySelector('#aim-banner')!;
+    this.hitPulseEl = this.root.querySelector('#hit-pulse')!;
 
-    for (const seg of ['esophagus', 'stomach', 'duodenum', 'smallIntestine', 'largeIntestine']) {
-      this.phDotEls[seg] = this.root.querySelector(`#ph-dot-${seg}`)!;
-      this.phLabelValEls[seg] = this.root.querySelector(`#ph-val-${seg}`)!;
-      this.phaseTickEls[seg] = this.root.querySelector(`.phase-tick[data-seg="${seg}"]`)!;
-    }
+    this.xrayBtn = this.root.querySelector('#btn-xray')!;
+    this.skeletonBtn = this.root.querySelector('#btn-skeleton')!;
+    this.slowMoBtn = this.root.querySelector('#btn-slowmo')!;
+    this.replayBtn = this.root.querySelector('#btn-replay')!;
+    this.muteBtn = this.root.querySelector('#btn-mute')!;
+    this.resetBtn = this.root.querySelector('#btn-reset-shots')!;
+    this.bgBtn = this.root.querySelector('#btn-bg-mode')!;
 
-    this.gastrinBarEl = this.root.querySelector('#bar-gastrin')!;
-    this.gastrinValEl = this.root.querySelector('#val-gastrin')!;
-    this.cckBarEl = this.root.querySelector('#bar-cck')!;
-    this.cckValEl = this.root.querySelector('#val-cck')!;
-    this.secretinBarEl = this.root.querySelector('#bar-secretin')!;
-    this.secretinValEl = this.root.querySelector('#val-secretin')!;
+    this.weaponSpecBarEl = this.root.querySelector('#weapon-spec-bar')!;
+    this.distSlider = this.root.querySelector('#slider-distance')!;
+    this.distValEl = this.root.querySelector('#val-distance')!;
+    this.xraySlider = this.root.querySelector('#slider-xray')!;
+    this.xrayValEl = this.root.querySelector('#val-xray')!;
 
-    this.carbDigEl = this.root.querySelector('#dig-carb')!;
-    this.carbAbsEl = this.root.querySelector('#abs-carb')!;
-    this.carbValEl = this.root.querySelector('#val-carb')!;
-    this.protDigEl = this.root.querySelector('#dig-prot')!;
-    this.protAbsEl = this.root.querySelector('#abs-prot')!;
-    this.protValEl = this.root.querySelector('#val-prot')!;
-    this.fatDigEl = this.root.querySelector('#dig-fat')!;
-    this.fatAbsEl = this.root.querySelector('#abs-fat')!;
-    this.fatValEl = this.root.querySelector('#val-fat')!;
-    this.waterAbsEl = this.root.querySelector('#abs-water')!;
-    this.waterValEl = this.root.querySelector('#val-water')!;
+    this.reportSheetEl = this.root.querySelector('#report-sheet')!;
+    this.reportHeaderBadgeEl = this.root.querySelector('#report-triage-pill')!;
+    this.reportHeaderSubEl = this.root.querySelector('#report-header-sub')!;
+    this.reportToggleBtn = this.root.querySelector('#btn-report-toggle')!;
+    this.reportBodyEl = this.root.querySelector('#report-body')!;
 
-    this.playPauseBtn = this.root.querySelector('#btn-play-pause')!;
-    this.timelineSlider = this.root.querySelector('#timeline-slider')!;
-    this.timeReadoutEl = this.root.querySelector('#time-readout')!;
-
-    this.telemetryPanelEl = this.root.querySelector('#telemetry-panel')!;
-    this.organCardEl = this.root.querySelector('#organ-info-card')!;
-    this.layersDrawerEl = this.root.querySelector('#layers-drawer')!;
+    this.toolsDrawerEl = this.root.querySelector('#tools-drawer')!;
     this.calibDrawerEl = this.root.querySelector('#calib-drawer')!;
-    this.toastEl = this.root.querySelector('#hud-toast')!;
-
-    this.xrayToggleBtn = this.root.querySelector('#btn-xray')!;
-    this.bgSwitcherBtn = this.root.querySelector('#btn-bg-mode')!;
-    this.xrayOpacitySlider = this.root.querySelector('#slider-xray-opacity')!;
-    this.xrayOpacityNum = this.root.querySelector('#num-xray-opacity')!;
     this.landmarksCheckbox = this.root.querySelector('#chk-landmarks')!;
+    this.debugPanelEl = this.root.querySelector('#debug-panel')!;
+    this.debugContentEl = this.root.querySelector('#debug-content')!;
+    this.toastEl = this.root.querySelector('#hud-toast')!;
 
     this.syncCalibrationInputs(this.sceneManager.getCalibration());
   }
@@ -451,12 +342,30 @@ export class GiHudController {
   }
 
   private bindEvents(): void {
-    // Meal presets
-    this.root.querySelectorAll<HTMLButtonElement>('.meal-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const mealId = btn.dataset.meal as MealPresetId;
-        this.selectMeal(mealId);
-      });
+    // Orbit vs Aim/Fire toggle
+    this.modeOrbitBtn.addEventListener('click', () => {
+      this.sceneManager.setInteractionMode('orbit');
+      this.showToast('โหมดหมุนดู: ลากเพื่อหมุน • ถ่างนิ้วเพื่อซูม');
+    });
+    this.modeAimBtn.addEventListener('click', () => {
+      this.sceneManager.setInteractionMode('aim');
+      this.showToast('โหมดเล็งยิง: แตะตำแหน่งบนตัวละครเพื่อยิง');
+    });
+
+    // Follow pointer smoothly with tactical crosshair in Aim mode (desktop + touch tap pulse)
+    window.addEventListener('pointermove', (ev) => {
+      if (this.sceneManager.getInteractionMode() !== 'aim') return;
+      if (ev.pointerType === 'mouse') {
+        this.crosshairEl.style.left = `${ev.clientX}px`;
+        this.crosshairEl.style.top = `${ev.clientY}px`;
+      }
+    });
+    window.addEventListener('pointerdown', (ev) => {
+      if (this.sceneManager.getInteractionMode() !== 'aim') return;
+      const target = ev.target as HTMLElement | null;
+      if (target && target.id === 'render-canvas') {
+        this.triggerHitPulse(ev.clientX, ev.clientY);
+      }
     });
 
     // Camera presets
@@ -469,80 +378,111 @@ export class GiHudController {
       });
     });
 
-    // X-Ray button
-    this.xrayToggleBtn.addEventListener('click', () => {
+    // X-Ray button & skin opacity slider
+    this.xrayBtn.addEventListener('click', () => {
       const cur = this.sceneManager.getXRayState();
       this.sceneManager.setXRayMode(!cur.enabled);
     });
-
-    // Background color switcher (cycles Dark -> Neutral -> Light)
-    const bgCycle: BackgroundPreset[] = ['dark', 'neutral', 'light'];
-    this.bgSwitcherBtn.addEventListener('click', () => {
-      const cur = this.sceneManager.getBackgroundPreset();
-      const next = bgCycle[(bgCycle.indexOf(cur) + 1) % bgCycle.length];
-      this.sceneManager.setBackgroundPreset(next);
+    this.xraySlider.addEventListener('input', () => {
+      const pct = Number(this.xraySlider.value);
+      this.xrayValEl.textContent = `${pct}%`;
+      this.sceneManager.setXRayMode(true, pct / 100);
     });
 
-    // Cutaway stomach
-    const cutawayBtn = this.root.querySelector<HTMLButtonElement>('#btn-cutaway')!;
-    cutawayBtn.addEventListener('click', () => {
-      const next = !this.sceneManager.getStomachCutaway();
-      this.sceneManager.setStomachCutaway(next);
-      cutawayBtn.classList.toggle('active', next);
-      this.showToast(next ? 'เปิดมุมมองผ่ากระเพาะ (Rugae & Chyme)' : 'ปิดมุมมองผ่ากระเพาะ');
+    // Skeleton toggle
+    this.skeletonBtn.addEventListener('click', () => {
+      const next = !this.sceneManager.isSkeletonVisible();
+      this.sceneManager.setSkeletonVisible(next);
+      this.showToast(next ? 'แสดงโครงกระดูก (ซี่โครงและสันหลัง)' : 'ซ่อนโครงกระดูกเพื่อดูอวัยวะภายในชัดเจน');
     });
 
-    // Transparent Liver
-    const liverBtn = this.root.querySelector<HTMLButtonElement>('#btn-liver-alpha')!;
-    liverBtn.addEventListener('click', () => {
-      const next = !this.sceneManager.getLiverTransparent();
-      this.sceneManager.setLiverTransparent(next);
-      liverBtn.classList.toggle('active', next);
-      this.showToast(next ? 'ตับโปร่งใส — มองเห็นถุงน้ำดีชัดเจน' : 'ตับทึบแสงปกติ');
+    // Slow-Mo toggle & Replay
+    this.slowMoBtn.addEventListener('click', () => {
+      const next = !this.sceneManager.isSlowMoEnabled();
+      this.sceneManager.setSlowMoEnabled(next);
+      this.slowMoBtn.classList.toggle('active', next);
+      this.showToast(next ? 'เปิดอนิเมชัน Slow-Motion' : 'ปิด Slow-Motion (แสดงผลทันที)');
+    });
+    this.replayBtn.addEventListener('click', () => {
+      const ok = this.sceneManager.replayLastShot();
+      if (!ok) {
+        this.showToast('ยังไม่มีนัดที่ยิงให้ดูซ้ำ');
+      }
     });
 
-    // Telemetry panel toggle
-    const telBtn = this.root.querySelector<HTMLButtonElement>('#btn-telemetry-toggle')!;
-    telBtn.addEventListener('click', () => {
-      const collapsed = this.telemetryPanelEl.classList.toggle('collapsed');
-      telBtn.classList.toggle('active', !collapsed);
-    });
-    this.root.querySelector('#btn-close-telemetry')?.addEventListener('click', () => {
-      this.telemetryPanelEl.classList.add('collapsed');
-      telBtn.classList.remove('active');
+    // Mute toggle
+    this.muteBtn.addEventListener('click', () => {
+      const nextMuted = !this.sceneManager.audio.isMuted();
+      this.sceneManager.audio.setMuted(nextMuted);
+      this.muteBtn.textContent = nextMuted ? '🔇' : '🔊';
+      this.muteBtn.classList.toggle('active', !nextMuted);
+      this.showToast(nextMuted ? 'ปิดเสียงปืน' : 'เปิดเสียงปืน');
     });
 
-    // Layers drawer
-    const layersBtn = this.root.querySelector<HTMLButtonElement>('#btn-layers')!;
-    layersBtn.addEventListener('click', () => {
-      const hidden = this.layersDrawerEl.classList.toggle('hidden');
-      layersBtn.classList.toggle('active', !hidden);
+    // Reset all shots
+    this.resetBtn.addEventListener('click', () => {
+      this.sceneManager.resetAllShots();
+      this.sceneManager.setXRayMode(false);
+      this.resetReportUi();
+      this.showToast('ล้างรอยกระสุนทั้งหมดแล้ว');
+    });
+
+    // Weapon selector buttons
+    this.root.querySelectorAll<HTMLButtonElement>('.weapon-card').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const wId = btn.dataset.weapon as WeaponId;
+        this.selectWeapon(wId);
+      });
+    });
+
+    // Firing distance slider (1m - 50m)
+    this.distSlider.addEventListener('input', () => {
+      const m = Number(this.distSlider.value);
+      this.sceneManager.setFiringDistance(m);
+      this.distValEl.textContent = `${m}m`;
+      this.updateWeaponSpecReadout();
+    });
+
+    // Report bottom sheet toggle
+    this.reportToggleBtn.addEventListener('click', () => {
+      this.setReportExpanded(!this.reportExpanded);
+    });
+
+    // Tools & Layers drawer
+    const toolsBtn = this.root.querySelector<HTMLButtonElement>('#btn-tools')!;
+    toolsBtn.addEventListener('click', () => {
+      const hidden = this.toolsDrawerEl.classList.toggle('hidden');
+      toolsBtn.classList.toggle('active', !hidden);
       if (!hidden) {
         this.calibDrawerEl.classList.add('hidden');
         this.root.querySelector('#btn-calib')?.classList.remove('active');
       }
     });
-    this.root.querySelector('#btn-close-layers')?.addEventListener('click', () => {
-      this.layersDrawerEl.classList.add('hidden');
-      layersBtn.classList.remove('active');
+    this.root.querySelector('#btn-close-tools')?.addEventListener('click', () => {
+      this.toolsDrawerEl.classList.add('hidden');
+      toolsBtn.classList.remove('active');
     });
 
-    // X-Ray Opacity slider
-    this.xrayOpacitySlider.addEventListener('input', () => {
-      const pct = Number(this.xrayOpacitySlider.value);
-      this.xrayOpacityNum.textContent = `${pct}%`;
-      this.sceneManager.setXRayMode(true, pct / 100);
+    // Background switcher
+    const bgCycle: BackgroundPreset[] = ['dark', 'neutral', 'light'];
+    this.bgBtn.addEventListener('click', () => {
+      const cur = this.sceneManager.getBackgroundPreset();
+      const next = bgCycle[(bgCycle.indexOf(cur) + 1) % bgCycle.length];
+      this.sceneManager.setBackgroundPreset(next);
     });
 
-    // Mesh Layer checkboxes
+    // Landmarks toggle
+    this.landmarksCheckbox.addEventListener('change', () => {
+      this.sceneManager.setLandmarksVisible(this.landmarksCheckbox.checked);
+    });
+
+    // Character mesh layer checkboxes
     this.root.querySelectorAll<HTMLInputElement>('.layer-checkbox').forEach((chk) => {
       chk.addEventListener('change', () => {
         const id = chk.dataset.layerId!;
         this.sceneManager.setMeshLayerVisible(id, chk.checked);
       });
     });
-
-    // Quick hide outerwear / show all
     this.root.querySelector('#btn-hide-outer')?.addEventListener('click', () => {
       this.sceneManager.getMeshLayers().forEach((l) => {
         if (l.category === 'hair' || l.category === 'clothing') {
@@ -551,7 +491,6 @@ export class GiHudController {
           if (chk) chk.checked = false;
         }
       });
-      this.showToast('ซ่อนผมและเครื่องแต่งกายชั้นนอกแล้ว');
     });
     this.root.querySelector('#btn-show-all-layers')?.addEventListener('click', () => {
       this.sceneManager.getMeshLayers().forEach((l) => {
@@ -561,27 +500,14 @@ export class GiHudController {
       });
     });
 
-    // Character animation pause toggle (if present)
-    const animBtn = this.root.querySelector<HTMLButtonElement>('#btn-anim-pause');
-    if (animBtn) {
-      let paused = false;
-      animBtn.addEventListener('click', () => {
-        paused = !paused;
-        this.sceneManager.setAnimationPaused(paused);
-        animBtn.classList.toggle('active', paused);
-        animBtn.textContent = paused ? 'เล่นแอนิเมชันตัวละคร' : 'หยุดแอนิเมชันตัวละคร';
-      });
-    }
-
-    // Calibration Drawer toggle (Gear icon + 'C' hotkey)
+    // Calibration Drawer (gear + shortcut 'C')
     const calibBtn = this.root.querySelector<HTMLButtonElement>('#btn-calib')!;
     const toggleCalib = () => {
       const hidden = this.calibDrawerEl.classList.toggle('hidden');
       calibBtn.classList.toggle('active', !hidden);
       if (!hidden) {
-        this.layersDrawerEl.classList.add('hidden');
-        layersBtn.classList.remove('active');
-        this.syncCalibrationInputs(this.sceneManager.getCalibration());
+        this.toolsDrawerEl.classList.add('hidden');
+        toolsBtn.classList.remove('active');
       }
     };
     calibBtn.addEventListener('click', toggleCalib);
@@ -592,138 +518,201 @@ export class GiHudController {
 
     window.addEventListener('keydown', (e) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (e.key === 'c' || e.key === 'C') {
+      if (e.key.toLowerCase() === 'c') {
         toggleCalib();
-      } else if (e.code === 'Space') {
+      } else if (e.key.toLowerCase() === 'r') {
+        this.sceneManager.resetAllShots();
+        this.resetReportUi();
+      } else if (e.key === ' ') {
         e.preventDefault();
-        this.togglePlayPause();
+        const nextMode = this.sceneManager.getInteractionMode() === 'aim' ? 'orbit' : 'aim';
+        this.sceneManager.setInteractionMode(nextMode);
       }
     });
 
-    // Landmarks toggle
-    this.landmarksCheckbox.addEventListener('change', () => {
-      this.sceneManager.setLandmarksVisible(this.landmarksCheckbox.checked);
-    });
+    this.bindCalibrationControls();
 
-    // Bind Calibration sliders
-    const bindCalibSlider = (id: string, onChange: (val: number, cfg: CalibrationConfig) => void) => {
-      const el = this.root.querySelector<HTMLInputElement>(`#${id}`)!;
-      const numEl = this.root.querySelector<HTMLElement>(`#${id}-num`)!;
-      el.addEventListener('input', () => {
-        const val = Number(el.value);
-        numEl.textContent = id.includes('rot') ? `${val.toFixed(1)}°` : val.toFixed(3);
-        const cfg = this.sceneManager.getCalibration();
-        onChange(val, cfg);
-        this.sceneManager.applyCalibration(cfg, true);
-      });
+    // Mobile Debug toggle
+    const debugBtn = this.root.querySelector<HTMLButtonElement>('#btn-debug-toggle')!;
+    debugBtn.addEventListener('click', () => {
+      const hidden = this.debugPanelEl.classList.toggle('hidden');
+      debugBtn.classList.toggle('active', !hidden);
+      if (!hidden) {
+        this.updateDebugPanel(this.sceneManager.getDebugTelemetry());
+      }
+    });
+    this.root.querySelector('#btn-close-debug')?.addEventListener('click', () => {
+      this.debugPanelEl.classList.add('hidden');
+      debugBtn.classList.remove('active');
+    });
+  }
+
+  private bindCalibrationControls(): void {
+    const updateFromSliders = () => {
+      const cfg = this.sceneManager.getCalibration();
+      const getVal = (id: string) => Number((this.root.querySelector(`#${id}`) as HTMLInputElement).value);
+
+      cfg.organRoot.position = {
+        x: getVal('calib-pos-x'),
+        y: getVal('calib-pos-y'),
+        z: getVal('calib-pos-z'),
+      };
+      cfg.organRoot.scale = {
+        x: getVal('calib-scl-x'),
+        y: getVal('calib-scl-y'),
+        z: getVal('calib-scl-z'),
+      };
+      cfg.perOrganOffsets[this.selectedCalibOrgan] = {
+        x: getVal('calib-org-x'),
+        y: getVal('calib-org-y'),
+        z: getVal('calib-org-z'),
+      };
+
+      this.sceneManager.applyCalibration(cfg, true);
+      this.updateCalibrationLabels(cfg);
     };
 
-    bindCalibSlider('calib-pos-x', (v, c) => (c.organRoot.position.x = v));
-    bindCalibSlider('calib-pos-y', (v, c) => (c.organRoot.position.y = v));
-    bindCalibSlider('calib-pos-z', (v, c) => (c.organRoot.position.z = v));
-    bindCalibSlider('calib-rot-x', (v, c) => (c.organRoot.rotation.x = (v * Math.PI) / 180));
-    bindCalibSlider('calib-rot-y', (v, c) => (c.organRoot.rotation.y = (v * Math.PI) / 180));
-    bindCalibSlider('calib-rot-z', (v, c) => (c.organRoot.rotation.z = (v * Math.PI) / 180));
-    bindCalibSlider('calib-scl-x', (v, c) => (c.organRoot.scale.x = v));
-    bindCalibSlider('calib-scl-y', (v, c) => (c.organRoot.scale.y = v));
-    bindCalibSlider('calib-scl-z', (v, c) => (c.organRoot.scale.z = v));
+    const sliderIds = [
+      'calib-pos-x',
+      'calib-pos-y',
+      'calib-pos-z',
+      'calib-scl-x',
+      'calib-scl-y',
+      'calib-scl-z',
+      'calib-org-x',
+      'calib-org-y',
+      'calib-org-z',
+    ];
+    for (const id of sliderIds) {
+      this.root.querySelector<HTMLInputElement>(`#${id}`)?.addEventListener('input', updateFromSliders);
+    }
 
-    const organSelect = this.root.querySelector<HTMLSelectElement>('#calib-organ-select')!;
-    organSelect.value = this.selectedCalibOrgan;
-    organSelect.addEventListener('change', () => {
+    const organSelect = this.root.querySelector<HTMLSelectElement>('#calib-organ-select');
+    organSelect?.addEventListener('change', () => {
       this.selectedCalibOrgan = organSelect.value as OrganId;
       this.syncCalibrationInputs(this.sceneManager.getCalibration());
     });
 
-    bindCalibSlider('calib-org-x', (v, c) => (c.perOrganOffsets[this.selectedCalibOrgan].x = v));
-    bindCalibSlider('calib-org-y', (v, c) => (c.perOrganOffsets[this.selectedCalibOrgan].y = v));
-    bindCalibSlider('calib-org-z', (v, c) => (c.perOrganOffsets[this.selectedCalibOrgan].z = v));
-
     this.root.querySelector('#btn-calib-reset')?.addEventListener('click', () => {
-      const def = this.sceneManager.resetCalibration();
-      this.syncCalibrationInputs(def);
-      this.showToast('รีเซ็ตค่า Calibration กลับเป็นค่าเริ่มต้นแล้ว');
+      const defaults = this.sceneManager.resetCalibration();
+      this.syncCalibrationInputs(defaults);
+      this.showToast('รีเซ็ตค่า Calibration เรียบร้อย');
     });
 
     this.root.querySelector('#btn-calib-copy')?.addEventListener('click', async () => {
       const json = JSON.stringify(this.sceneManager.getCalibration(), null, 2);
       try {
         await navigator.clipboard.writeText(json);
-        this.showToast('คัดลอก Calibration JSON ลงคลิปบอร์ดแล้ว');
+        this.showToast('คัดลอก Calibration JSON แล้ว');
       } catch {
-        console.info('Calibration JSON:\n', json);
-        this.showToast('พิมพ์ Calibration JSON ลงใน Console แล้ว');
+        this.showToast('ไม่สามารถคัดลอกอัตโนมัติได้');
       }
     });
-
-    // Timeline playback controls
-    this.playPauseBtn.addEventListener('click', () => this.togglePlayPause());
-    this.root.querySelector('#btn-reset-sim')?.addEventListener('click', () => {
-      this.engine.reset();
-      this.timelineSlider.value = '0';
-    });
-
-    this.root.querySelectorAll<HTMLButtonElement>('.speed-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sp = Number(btn.dataset.speed);
-        this.engine.setSpeed(sp);
-        this.root.querySelectorAll('.speed-btn').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-      });
-    });
-
-    this.timelineSlider.addEventListener('input', () => {
-      const p = Number(this.timelineSlider.value) / 1000;
-      this.engine.setProgress(p);
-    });
-  }
-
-  private setSliderVal(id: string, value: number, isDeg = false): void {
-    const el = this.root.querySelector<HTMLInputElement>(`#${id}`);
-    const numEl = this.root.querySelector<HTMLElement>(`#${id}-num`);
-    if (el) el.value = String(value);
-    if (numEl) numEl.textContent = isDeg ? `${value.toFixed(1)}°` : value.toFixed(3);
   }
 
   private syncCalibrationInputs(cfg: CalibrationConfig): void {
-    this.setSliderVal('calib-pos-x', cfg.organRoot.position.x);
-    this.setSliderVal('calib-pos-y', cfg.organRoot.position.y);
-    this.setSliderVal('calib-pos-z', cfg.organRoot.position.z);
-    this.setSliderVal('calib-rot-x', (cfg.organRoot.rotation.x * 180) / Math.PI, true);
-    this.setSliderVal('calib-rot-y', (cfg.organRoot.rotation.y * 180) / Math.PI, true);
-    this.setSliderVal('calib-rot-z', (cfg.organRoot.rotation.z * 180) / Math.PI, true);
-    this.setSliderVal('calib-scl-x', cfg.organRoot.scale.x);
-    this.setSliderVal('calib-scl-y', cfg.organRoot.scale.y);
-    this.setSliderVal('calib-scl-z', cfg.organRoot.scale.z);
+    const setSlider = (id: string, val: number) => {
+      const el = this.root.querySelector<HTMLInputElement>(`#${id}`);
+      if (el) el.value = String(val);
+    };
+    setSlider('calib-pos-x', cfg.organRoot.position.x);
+    setSlider('calib-pos-y', cfg.organRoot.position.y);
+    setSlider('calib-pos-z', cfg.organRoot.position.z);
+    setSlider('calib-scl-x', cfg.organRoot.scale.x);
+    setSlider('calib-scl-y', cfg.organRoot.scale.y);
+    setSlider('calib-scl-z', cfg.organRoot.scale.z);
 
-    const off = cfg.perOrganOffsets[this.selectedCalibOrgan];
-    this.setSliderVal('calib-org-x', off.x);
-    this.setSliderVal('calib-org-y', off.y);
-    this.setSliderVal('calib-org-z', off.z);
+    const org = cfg.perOrganOffsets[this.selectedCalibOrgan] || { x: 0, y: 0, z: 0 };
+    setSlider('calib-org-x', org.x);
+    setSlider('calib-org-y', org.y);
+    setSlider('calib-org-z', org.z);
+    this.updateCalibrationLabels(cfg);
   }
 
-  selectMeal(mealId: MealPresetId): void {
-    this.engine.setMeal(mealId);
-    this.engine.setProgress(0.06);
-    this.root.querySelectorAll<HTMLButtonElement>('.meal-btn').forEach((b) => {
-      b.classList.toggle('active', b.dataset.meal === mealId);
+  private updateCalibrationLabels(cfg: CalibrationConfig): void {
+    const setNum = (id: string, txt: string) => {
+      const el = this.root.querySelector(`#${id}-num`);
+      if (el) el.textContent = txt;
+    };
+    setNum('calib-pos-x', cfg.organRoot.position.x.toFixed(3));
+    setNum('calib-pos-y', cfg.organRoot.position.y.toFixed(3));
+    setNum('calib-pos-z', cfg.organRoot.position.z.toFixed(3));
+    setNum('calib-scl-x', cfg.organRoot.scale.x.toFixed(2));
+    setNum('calib-scl-y', cfg.organRoot.scale.y.toFixed(2));
+    setNum('calib-scl-z', cfg.organRoot.scale.z.toFixed(2));
+
+    const org = cfg.perOrganOffsets[this.selectedCalibOrgan] || { x: 0, y: 0, z: 0 };
+    setNum('calib-org-x', org.x.toFixed(3));
+    setNum('calib-org-y', org.y.toFixed(3));
+    setNum('calib-org-z', org.z.toFixed(3));
+  }
+
+  private triggerHitPulse(x: number, y: number): void {
+    this.hitPulseEl.style.left = `${x}px`;
+    this.hitPulseEl.style.top = `${y}px`;
+    this.hitPulseEl.classList.remove('active');
+    void this.hitPulseEl.offsetWidth; // trigger reflow
+    this.hitPulseEl.classList.add('active');
+  }
+
+  selectWeapon(weaponId: WeaponId): void {
+    this.sceneManager.setWeapon(weaponId);
+    this.root.querySelectorAll<HTMLButtonElement>('.weapon-card').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.weapon === weaponId);
     });
-    const meal = MEAL_PRESETS[mealId];
-    this.showToast(`เลือกเมนู: ${meal.nameTh} (${meal.subtitleTh})`);
+    this.updateWeaponSpecReadout();
+    const w = WEAPONS[weaponId];
+    this.showToast(`เปลี่ยนปืน: ${w.name}`);
   }
 
-  private togglePlayPause(): void {
-    const next = !this.engine.getIsPlaying();
-    this.engine.setPlaying(next);
-    this.playPauseBtn.classList.toggle('active', next);
-    this.playPauseBtn.textContent = next ? '⏸ หยุดชั่วคราว' : '▶ เล่นต่อ';
+  private updateWeaponSpecReadout(): void {
+    const weapon = WEAPONS[this.sceneManager.getWeaponId()];
+    const dist = this.sceneManager.getFiringDistance();
+    const b = computeBallisticsAtDistance(weapon, dist);
+    const closeBadge =
+      dist <= 1.5 ? '<span class="spec-badge spec-warn">ระยะประชิด (เขม่า/รอยไหม้)</span>' : '';
+    const extraBadge =
+      weapon.category === 'shotgun'
+        ? `<span class="spec-badge">กระจาย ±${b.effectiveSpreadDeg}° (×${weapon.pelletCount} เม็ด)</span>`
+        : weapon.highVelocityYaw
+          ? `<span class="spec-badge spec-hot">Shockwave ⌀${(b.effectiveTempCavityCm * 2).toFixed(1)}cm</span>`
+          : weapon.expandsOnImpact
+            ? `<span class="spec-badge spec-warn">หัวรูขยายตัว (JHP)</span>`
+            : '';
+
+    this.weaponSpecBarEl.innerHTML = `
+      <span class="spec-title" style="color:${weapon.accentHex}">${weapon.name}</span>
+      <span class="spec-mono">${b.impactVelocityMs} m/s</span>
+      <span class="spec-mono">${b.impactEnergyJ.toLocaleString()} J</span>
+      <span class="spec-mono">ทะลุ ~${b.effectivePenetrationCm} cm</span>
+      ${extraBadge}
+      ${closeBadge}
+    `;
+  }
+
+  // --- Sync UI from Scene Callbacks ---
+  syncModeUi(mode: InteractionMode): void {
+    const isAim = mode === 'aim';
+    this.modeOrbitBtn.classList.toggle('active', !isAim);
+    this.modeAimBtn.classList.toggle('active', isAim);
+    this.aimBannerEl.classList.toggle('hidden', !isAim);
+    this.crosshairEl.classList.toggle('hidden', !isAim);
+    document.body.classList.toggle('mode-aim-cursor', isAim);
+    if (isAim) {
+      this.crosshairEl.style.left = `${window.innerWidth * 0.5}px`;
+      this.crosshairEl.style.top = `${window.innerHeight * 0.44}px`;
+    }
   }
 
   syncXRayUi(enabled: boolean, opacity: number): void {
-    this.xrayToggleBtn.classList.toggle('active', enabled);
+    this.xrayBtn.classList.toggle('active', enabled);
     const pct = Math.round(opacity * 100);
-    this.xrayOpacitySlider.value = String(pct);
-    this.xrayOpacityNum.textContent = `${pct}%`;
+    this.xraySlider.value = String(pct);
+    this.xrayValEl.textContent = `${pct}%`;
+  }
+
+  syncSkeletonUi(visible: boolean): void {
+    this.skeletonBtn.classList.toggle('active', visible);
   }
 
   syncLandmarksUi(visible: boolean): void {
@@ -731,163 +720,167 @@ export class GiHudController {
   }
 
   syncBackgroundUi(preset: BackgroundPreset): void {
-    const labelMap: Record<BackgroundPreset, string> = {
-      dark: 'Dark',
-      neutral: 'Neutral',
-      light: 'Light',
-    };
-    this.bgSwitcherBtn.innerHTML = `<span class="bg-swatch bg-swatch-${preset}"></span>${labelMap[preset]}`;
+    const label = preset === 'light' ? 'Light' : preset === 'neutral' ? 'Neutral' : 'Dark';
+    this.bgBtn.innerHTML = `<span class="bg-swatch bg-swatch-${preset}"></span>พื้นหลัง: ${label}`;
   }
 
-  showOrganCard(organId: OrganId): void {
-    const info = ORGANS_DATA[organId];
-    const meal = MEAL_PRESETS[this.engine.getMealId()];
+  updateDebugPanel(telemetry: DebugTelemetry): void {
+    if (this.debugPanelEl.classList.contains('hidden')) return;
+    const errText =
+      telemetry.errors.length > 0 ? `\nErrors:\n- ${telemetry.errors.join('\n- ')}` : '\nErrors: none';
+    this.debugContentEl.textContent =
+      `FPS: ${telemetry.fps} | Shots: ${telemetry.totalShots}\n` +
+      `Mesh: ${telemetry.lastMeshName}\n` +
+      `Organ/Zone: ${telemetry.lastOrganId}\n` +
+      `World: ${telemetry.lastWorldPoint}\n` +
+      `Info: ${telemetry.lastHitSummary}${errText}`;
+  }
 
-    this.organCardEl.innerHTML = `
-      <div class="organ-card-header">
-        <div style="display:flex;gap:8px;align-items:flex-start;">
-          <span class="organ-dot" style="background:${info.accentColor}"></span>
-          <div class="organ-title-wrap">
-            <h2>${info.nameTh}</h2>
-            <div class="en-sub">${info.nameEn}</div>
-          </div>
-        </div>
-        <button type="button" id="btn-close-organ-card" class="close-btn" aria-label="ปิด">×</button>
-      </div>
+  setReportExpanded(expanded: boolean): void {
+    this.reportExpanded = expanded;
+    this.reportSheetEl.classList.toggle('collapsed', !expanded);
+    this.reportSheetEl.classList.toggle('expanded', expanded);
+    this.reportToggleBtn.setAttribute('aria-expanded', String(expanded));
+  }
 
-      <div class="organ-meta-grid">
-        <div>
-          <div style="color:var(--text-muted);font-size:0.67rem;">ตำแหน่งกายวิภาค (Anatomical Zone)</div>
-          <div style="color:var(--text-primary);">${info.anatomicalZoneTh}</div>
-          <div style="color:var(--text-muted);font-size:0.68rem;">${info.anatomicalZoneEn}</div>
-        </div>
-        <div style="text-align:right;">
-          <div style="color:var(--text-muted);font-size:0.67rem;">pH ปกติ</div>
-          <div style="font-family:var(--font-mono);color:var(--accent-teal);font-weight:600;">${info.phRange}</div>
-        </div>
-      </div>
-
-      <span class="section-label">หน้าที่หลักทางสรีรวิทยา</span>
-      <ul class="organ-list">
-        ${info.functionsTh.map((f) => `<li>${f}</li>`).join('')}
-      </ul>
-
-      <span class="section-label">สารคัดหลั่งและเอนไซม์สำคัญ</span>
-      <div class="tag-row">
-        ${info.keySecretions.map((s) => `<span class="chip">${s}</span>`).join('')}
-      </div>
-
-      <span class="section-label">ฮอร์โมนและกลไกควบคุม</span>
-      <div class="tag-row">
-        ${info.hormones.map((h) => `<span class="chip">${h}</span>`).join('')}
-      </div>
-
-      <div class="clinical-pearl">
-        <strong>ข้อสังเกตทางสรีรวิทยา (${meal.nameTh}):</strong> ${info.clinicalPearlTh}
+  private resetReportUi(): void {
+    this.reportHeaderBadgeEl.className = 'triage-pill triage-idle';
+    this.reportHeaderBadgeEl.textContent = 'พร้อมจำลอง';
+    this.reportHeaderSubEl.textContent = 'สลับเป็นโหมด "เล็งยิง" แล้วแตะบนตัวละคร';
+    this.reportBodyEl.innerHTML = `
+      <div class="report-empty">
+        <p>ล้างรอยกระสุนแล้ว — กด <strong>🎯 เล็งยิง</strong> เพื่อเริ่มจำลองนัดใหม่</p>
+        <p class="disclaimer-note">หมายเหตุ: แบบจำลองนี้จัดทำขึ้นเพื่อการศึกษาทางกายวิภาคศาสตร์และนิติวิทยาศาสตร์เท่านั้น ไม่ใช่คำแนะนำทางการแพทย์จริง</p>
       </div>
     `;
+    this.setReportExpanded(false);
+  }
 
-    this.organCardEl.classList.remove('hidden');
-    this.organCardEl.querySelector('#btn-close-organ-card')?.addEventListener('click', () => {
-      this.organCardEl.classList.add('hidden');
-      this.sceneManager.selectOrgan(null);
-    });
+  showShotReport(report: ShotReport): void {
+    const triageShortMap = {
+      green: 'Triage เขียว',
+      yellow: 'Triage เหลือง',
+      red: 'Triage แดง',
+      black: 'Triage ดำ',
+    };
+    this.reportHeaderBadgeEl.className = `triage-pill triage-${report.triageLevel}`;
+    this.reportHeaderBadgeEl.textContent = `นัด #${report.shotNumber} • ${triageShortMap[report.triageLevel]}`;
+
+    const hitTargetsSummary =
+      report.directOrgans.length > 0
+        ? report.directOrgans.map((id) => ORGAN_MEDICAL_DATA[id].nameTh.split(' (')[0]).join(', ')
+        : report.zonesHit.map((z) => ZONE_MEDICAL_DATA[z].nameTh).join(', ');
+    this.reportHeaderSubEl.textContent = `${report.weapon.shortName} (${report.ballistics.distanceMeters}m) → ${hitTargetsSummary || 'บาดเจ็บเนื้อเยื่ออ่อน'}`;
+
+    const statusText =
+      report.weapon.pelletCount > 1
+        ? `เข้าเป้า ${report.pelletsHitCount}/${report.weapon.pelletCount} เม็ด (ทะลุออก ${report.throughAndThroughCount} • ฝังใน ${report.retainedCount})`
+        : report.throughAndThroughCount > 0
+          ? 'ทะลุออก (Through-and-Through — พบแผลเข้า + แผลออก)'
+          : 'กระสุนฝังค้างในร่างกาย (Retained Bullet — ไม่มีแผลออก)';
+
+    const directChips = report.directOrgans
+      .map(
+        (id) =>
+          `<span class="injury-chip chip-direct">🔴 โดนตรง: ${ORGAN_MEDICAL_DATA[id].nameTh}</span>`
+      )
+      .join('');
+
+    const shockChips = report.shockwaveOrgans
+      .map(
+        (id) =>
+          `<span class="injury-chip chip-shock">🟠 แรงอัดช็อกเวฟ: ${ORGAN_MEDICAL_DATA[id].nameTh}</span>`
+      )
+      .join('');
+
+    const zoneCards = report.zonesHit
+      .map((zId) => {
+        const z = ZONE_MEDICAL_DATA[zId];
+        return `
+          <div class="zone-alert-box">
+            <div class="zone-alert-title">📍 โซนกายวิภาค: ${z.nameTh} (${z.nameEn})</div>
+            <div class="zone-alert-meta"><strong>ความเสี่ยงหลอดเลือด:</strong> ${z.majorVesselsTh}</div>
+            <div class="zone-alert-meta"><strong>ความเสี่ยงกระดูก/โครงสร้าง:</strong> ${z.boneRiskTh}</div>
+          </div>`;
+      })
+      .join('');
+
+    this.reportBodyEl.innerHTML = `
+      <!-- Triage & Survival Banner -->
+      <div class="triage-banner triage-banner-${report.triageLevel}">
+        <div class="triage-banner-title">${report.triageLabelTh}</div>
+        <div class="triage-banner-window">⏱ หน้าต่างเวลาวิกฤต (Survival Window): ${report.survivalWindowTh}</div>
+      </div>
+
+      <!-- 1. Ballistic & Forensic Summary -->
+      <div class="report-section">
+        <h3>1. สรุปวิถีกระสุนและนิติเวชศาสตร์</h3>
+        <div class="forensic-grid">
+          <div><span>อาวุธ / กระสุน</span><strong>${report.weapon.name}</strong></div>
+          <div><span>ระยะยิง</span><strong>${report.ballistics.distanceMeters} เมตร (${report.forensic.rangeClassTh.split(' (')[0]})</strong></div>
+          <div><span>ความเร็ว / พลังงานกระทบ</span><strong>${report.ballistics.impactVelocityMs} m/s • ${report.ballistics.impactEnergyJ.toLocaleString()} J</strong></div>
+          <div><span>สถานะการทะลุ</span><strong>${statusText}</strong></div>
+        </div>
+        <div class="forensic-note">
+          <strong>ลักษณะปากแผลทางนิติเวช:</strong> ${report.forensic.entryWoundCharacteristicsTh}
+        </div>
+      </div>
+
+      <!-- 2. Injured Organs / Zones -->
+      <div class="report-section">
+        <h3>2. อวัยวะและโครงสร้างที่บาดเจ็บ</h3>
+        ${
+          directChips || shockChips
+            ? `<div class="injury-chip-list">${directChips}${shockChips}</div>`
+            : ''
+        }
+        ${zoneCards}
+      </div>
+
+      <!-- 3. Pathophysiology -->
+      <div class="report-section">
+        <h3>3. กลไกพยาธิสรีรวิทยา (Pathophysiology)</h3>
+        <ul class="medical-list">
+          ${report.pathophysiologyTh.map((item) => `<li>${item}</li>`).join('')}
+        </ul>
+      </div>
+
+      <!-- 4. ATLS / TCCC First Aid -->
+      <div class="report-section">
+        <h3>4. แนวทางการกู้ชีพและปฐมพยาบาลเบื้องต้น (ATLS / TCCC)</h3>
+        <ul class="medical-list list-atls">
+          ${report.firstAidAtlsTh.map((item) => `<li>${item}</li>`).join('')}
+        </ul>
+      </div>
+
+      <p class="disclaimer-note">
+        ⚠️ ข้อจำกัดความรับผิดชอบ (Educational Disclaimer): ข้อมูลและแบบจำลองวิถีกระสุนนี้จัดทำขึ้นเพื่อการศึกษาทางกายวิภาคศาสตร์ สรีรวิทยา และนิติวิทยาศาสตร์เท่านั้น ไม่สามารถใช้แทนการวินิจฉัยหรือการรักษาทางการแพทย์จริงได้
+      </p>
+    `;
+
+    // On desktop open immediately; on mobile keep compact pill or open gently so user sees the 3D slow-mo first, then easily tap to expand!
+    const isMobile = window.innerWidth <= 900;
+    if (!isMobile) {
+      this.setReportExpanded(true);
+    } else {
+      // Auto-expand smoothly after the slow-motion bullet finishes so mobile user watches the impact first!
+      const delay = this.sceneManager.isSlowMoEnabled() ? 1350 : 250;
+      window.setTimeout(() => {
+        if (this.sceneManager.getDebugTelemetry().totalShots === report.shotNumber) {
+          this.setReportExpanded(true);
+        }
+      }, delay);
+    }
   }
 
   showToast(message: string): void {
     this.toastEl.textContent = message;
     this.toastEl.classList.add('visible');
-    if (this.toastTimer) window.clearTimeout(this.toastTimer);
+    if (this.toastTimer !== null) {
+      window.clearTimeout(this.toastTimer);
+    }
     this.toastTimer = window.setTimeout(() => {
       this.toastEl.classList.remove('visible');
-    }, 2400);
-  }
-
-  /** Throttled (~20Hz) smooth DOM telemetry update */
-  updateTelemetry(state: PhysiologyState): void {
-    const now = performance.now();
-    if (now - this.lastUiUpdateMs < 48) return;
-    this.lastUiUpdateMs = now;
-
-    this.statusTitleEl.textContent = state.statusTitleTh;
-    this.statusDetailEl.textContent = state.statusDetailTh;
-    this.phBadgeEl.textContent = `pH ${state.currentPh.toFixed(1)}`;
-    this.phBadgeEl.classList.toggle('acidic', state.currentPh < 4.2);
-
-    // Sync timeline scrubber when user isn't dragging it
-    if (document.activeElement !== this.timelineSlider) {
-      this.timelineSlider.value = String(Math.round(state.progress * 1000));
-    }
-    this.timeReadoutEl.innerHTML = `เวลาหลังรับประทาน: <strong>${Math.round(
-      state.elapsedMinutes
-    )} นาที</strong> / ${state.totalMinutes} นาที`;
-
-    for (const [seg, el] of Object.entries(this.phaseTickEls)) {
-      el.classList.toggle('active', seg === state.activeSegment);
-    }
-
-    // Update SVG pH graph (map pH 1..9 -> SVG y 78..14)
-    const phToY = (ph: number) => 78 - ((Math.max(1, Math.min(9, ph)) - 1) / 8) * 64;
-    const xs = [38, 92, 148, 204, 256];
-    const pts = state.phProfile.map((pt, i) => ({
-      x: xs[i],
-      y: phToY(pt.ph),
-      pt,
-    }));
-
-    // Build smooth cubic curve path
-    let d = `M ${pts[0].x} ${pts[0].y.toFixed(1)}`;
-    for (let i = 0; i < pts.length - 1; i++) {
-      const p0 = pts[i];
-      const p1 = pts[i + 1];
-      const cx = ((p0.x + p1.x) * 0.5).toFixed(1);
-      d += ` C ${cx} ${p0.y.toFixed(1)}, ${cx} ${p1.y.toFixed(1)}, ${p1.x} ${p1.y.toFixed(1)}`;
-    }
-    this.phPathEl.setAttribute('d', d);
-
-    for (const item of pts) {
-      const dot = this.phDotEls[item.pt.segment];
-      const lbl = this.phLabelValEls[item.pt.segment];
-      if (dot) dot.setAttribute('cy', item.y.toFixed(1));
-      if (lbl) {
-        lbl.setAttribute('y', Math.max(10, item.y - 7).toFixed(1));
-        lbl.textContent = item.pt.ph.toFixed(1);
-      }
-    }
-
-    // Live bolus pH cursor position along chart X
-    const cursorX = 38 + state.bolusSplineT * (256 - 38);
-    const cursorY = phToY(state.currentPh);
-    this.phCursorEl.setAttribute('cx', cursorX.toFixed(1));
-    this.phCursorEl.setAttribute('cy', cursorY.toFixed(1));
-
-    // Hormone bars
-    const gasPct = Math.round(Math.max(state.hormones.gastrin, state.hormones.hcl) * 100);
-    const cckPct = Math.round(state.hormones.cck * 100);
-    const secPct = Math.round(state.hormones.secretin * 100);
-
-    this.gastrinBarEl.style.width = `${gasPct}%`;
-    this.gastrinValEl.textContent = `${gasPct}%`;
-    this.cckBarEl.style.width = `${cckPct}%`;
-    this.cckValEl.textContent = `${cckPct}%`;
-    this.secretinBarEl.style.width = `${secPct}%`;
-    this.secretinValEl.textContent = `${secPct}%`;
-
-    // Nutrient bars
-    const n = state.nutrients;
-    this.carbDigEl.style.width = `${n.carbsDigested}%`;
-    this.carbAbsEl.style.width = `${n.carbsAbsorbed}%`;
-    this.carbValEl.textContent = `ย่อย ${n.carbsDigested}% / ดูดซึม ${n.carbsAbsorbed}%`;
-
-    this.protDigEl.style.width = `${n.proteinDigested}%`;
-    this.protAbsEl.style.width = `${n.proteinAbsorbed}%`;
-    this.protValEl.textContent = `ย่อย ${n.proteinDigested}% / ดูดซึม ${n.proteinAbsorbed}%`;
-
-    this.fatDigEl.style.width = `${n.fatDigested}%`;
-    this.fatAbsEl.style.width = `${n.fatAbsorbed}%`;
-    this.fatValEl.textContent = `ย่อย ${n.fatDigested}% / ดูดซึม ${n.fatAbsorbed}%`;
-
-    this.waterAbsEl.style.width = `${n.waterAbsorbed}%`;
-    this.waterValEl.textContent = `ดูดซึม ${n.waterAbsorbed}%`;
+    }, 2200);
   }
 }

@@ -10,6 +10,10 @@ import type { BackgroundPreset } from '../types';
 import { createTissueTextures, type TissueStyle } from './textures';
 
 export interface OrganMaterialSet {
+  brain: PBRMaterial;
+  heart: PBRMaterial;
+  lungs: PBRMaterial;
+  aorta: PBRMaterial;
   esophagus: PBRMaterial;
   stomach: PBRMaterial;
   stomachRugae: PBRMaterial;
@@ -17,10 +21,14 @@ export interface OrganMaterialSet {
   liver: PBRMaterial;
   gallbladder: PBRMaterial;
   bileDuct: PBRMaterial;
+  spleen: PBRMaterial;
   pancreas: PBRMaterial;
   duodenum: PBRMaterial;
   smallIntestine: PBRMaterial;
   largeIntestine: PBRMaterial;
+  kidneys: PBRMaterial;
+  spine: PBRMaterial;
+  ribcage: PBRMaterial;
 }
 
 function makeOrganPbr(
@@ -206,7 +214,112 @@ export function createOrganMaterialSet(scene: Scene): OrganMaterialSet {
     bumpLevel: 1.65,
   });
 
+  const brain = makeOrganPbr('mat_brain', 'brain', scene, {
+    albedoTint: new Color3(0.95, 0.76, 0.74),
+    roughness: 0.42,
+    clearCoatIntensity: 0.52,
+    clearCoatRoughness: 0.24,
+    subsurfaceTint: new Color3(0.9, 0.56, 0.58),
+    subsurfaceIntensity: 0.16,
+    uScale: 2,
+    vScale: 2,
+    bumpLevel: 1.7,
+  });
+
+  const heart = makeOrganPbr('mat_heart', 'heart', scene, {
+    albedoTint: new Color3(0.88, 0.22, 0.26),
+    roughness: 0.34,
+    clearCoatIntensity: 0.85,
+    clearCoatRoughness: 0.14,
+    subsurfaceTint: new Color3(0.82, 0.12, 0.16),
+    subsurfaceIntensity: 0.16,
+    uScale: 2,
+    vScale: 2,
+    bumpLevel: 1.5,
+  });
+
+  const lungs = makeOrganPbr('mat_lungs', 'lungs', scene, {
+    albedoTint: new Color3(0.94, 0.62, 0.66),
+    roughness: 0.46,
+    clearCoatIntensity: 0.48,
+    clearCoatRoughness: 0.26,
+    subsurfaceTint: new Color3(0.9, 0.42, 0.48),
+    subsurfaceIntensity: 0.18,
+    uScale: 2.2,
+    vScale: 2.2,
+    bumpLevel: 1.35,
+  });
+
+  const aorta = makeOrganPbr('mat_aorta', 'aorta', scene, {
+    albedoTint: new Color3(0.92, 0.18, 0.22),
+    roughness: 0.3,
+    clearCoatIntensity: 0.84,
+    clearCoatRoughness: 0.14,
+    subsurfaceTint: new Color3(0.9, 0.12, 0.14),
+    subsurfaceIntensity: 0.18,
+    uScale: 1.5,
+    vScale: 6,
+    bumpLevel: 1.1,
+  });
+
+  const spleen = makeOrganPbr('mat_spleen', 'spleen', scene, {
+    albedoTint: new Color3(0.56, 0.2, 0.38),
+    roughness: 0.34,
+    clearCoatIntensity: 0.82,
+    clearCoatRoughness: 0.16,
+    subsurfaceTint: new Color3(0.48, 0.12, 0.3),
+    subsurfaceIntensity: 0.14,
+    uScale: 2,
+    vScale: 2,
+    bumpLevel: 1.4,
+  });
+
+  const kidneys = makeOrganPbr('mat_kidneys', 'kidneys', scene, {
+    albedoTint: new Color3(0.76, 0.28, 0.24),
+    roughness: 0.36,
+    clearCoatIntensity: 0.78,
+    clearCoatRoughness: 0.16,
+    subsurfaceTint: new Color3(0.68, 0.16, 0.14),
+    subsurfaceIntensity: 0.14,
+    uScale: 2,
+    vScale: 2,
+    bumpLevel: 1.3,
+  });
+
+  const spine = makeOrganPbr('mat_spine', 'bone', scene, {
+    albedoTint: new Color3(0.92, 0.9, 0.84),
+    roughness: 0.56,
+    clearCoatIntensity: 0.2,
+    clearCoatRoughness: 0.4,
+    subsurfaceTint: new Color3(0.84, 0.8, 0.72),
+    subsurfaceIntensity: 0.06,
+    uScale: 1.5,
+    vScale: 6,
+    bumpLevel: 1.1,
+  });
+
+  // Translucent bony ribcage so heart, lungs, and aorta remain clearly visible inside
+  const ribcage = makeOrganPbr('mat_ribcage', 'bone', scene, {
+    albedoTint: new Color3(0.92, 0.92, 0.88),
+    roughness: 0.48,
+    clearCoatIntensity: 0.28,
+    clearCoatRoughness: 0.34,
+    subsurfaceTint: new Color3(0.86, 0.86, 0.8),
+    subsurfaceIntensity: 0.06,
+    uScale: 1.5,
+    vScale: 3,
+    bumpLevel: 0.9,
+    doubleSided: true,
+  });
+  ribcage.alpha = 0.34;
+  ribcage.transparencyMode = Material.MATERIAL_ALPHABLEND;
+  ribcage.needDepthPrePass = false;
+
   return {
+    brain,
+    heart,
+    lungs,
+    aorta,
     esophagus,
     stomach,
     stomachRugae,
@@ -214,10 +327,14 @@ export function createOrganMaterialSet(scene: Scene): OrganMaterialSet {
     liver,
     gallbladder,
     bileDuct,
+    spleen,
     pancreas,
     duodenum,
     smallIntestine,
     largeIntestine,
+    kidneys,
+    spine,
+    ribcage,
   };
 }
 

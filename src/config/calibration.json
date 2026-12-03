@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "notes": "Aligned & visually verified across Front, Right Lateral, and Back views. Shifted Z +0.010m anteriorly to center organs cleanly inside AP torso thickness; hid back hair, flowing sleeves, and detached cuff rings by default (toggleable in Mesh Layers).",
+  "notes": "Aligned & visually verified across Front, Right Lateral, and Back views for character.glb. Shifted Z +0.010m anteriorly to center organs cleanly inside AP torso thickness; hid back hair, flowing sleeves, and detached cuff rings by default.",
   "spineReferenceBone": "Spine_08",
   "organRoot": {
     "position": {
@@ -26,46 +26,22 @@
     "umbilicus": 1.027
   },
   "perOrganOffsets": {
-    "esophagus": {
-      "x": 0,
-      "y": 0,
-      "z": 0
-    },
-    "stomach": {
-      "x": 0,
-      "y": 0,
-      "z": 0
-    },
-    "liver": {
-      "x": 0,
-      "y": 0,
-      "z": 0
-    },
-    "gallbladder": {
-      "x": 0,
-      "y": 0,
-      "z": 0
-    },
-    "pancreas": {
-      "x": 0,
-      "y": 0,
-      "z": 0
-    },
-    "duodenum": {
-      "x": 0,
-      "y": 0,
-      "z": 0
-    },
-    "smallIntestine": {
-      "x": 0,
-      "y": 0,
-      "z": 0
-    },
-    "largeIntestine": {
-      "x": 0,
-      "y": 0,
-      "z": 0
-    }
+    "brain": { "x": 0, "y": 0, "z": 0 },
+    "heart": { "x": 0, "y": 0, "z": 0 },
+    "lungs": { "x": 0, "y": 0, "z": 0 },
+    "aorta": { "x": 0, "y": 0, "z": 0 },
+    "esophagus": { "x": 0, "y": 0, "z": 0 },
+    "stomach": { "x": 0, "y": 0, "z": 0 },
+    "liver": { "x": 0, "y": 0, "z": 0 },
+    "gallbladder": { "x": 0, "y": 0, "z": 0 },
+    "spleen": { "x": 0, "y": 0, "z": 0 },
+    "pancreas": { "x": 0, "y": 0, "z": 0 },
+    "duodenum": { "x": 0, "y": 0, "z": 0 },
+    "smallIntestine": { "x": 0, "y": 0, "z": 0 },
+    "largeIntestine": { "x": 0, "y": 0, "z": 0 },
+    "kidneys": { "x": 0, "y": 0, "z": 0 },
+    "spine": { "x": 0, "y": 0, "z": 0 },
+    "ribcage": { "x": 0, "y": 0, "z": 0 }
   },
   "hiddenMeshesByDefault": [
     "Object_556",

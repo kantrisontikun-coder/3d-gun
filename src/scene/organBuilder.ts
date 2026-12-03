@@ -1,8 +1,10 @@
 import {
+  Color3,
   Curve3,
   Mesh,
   MeshBuilder,
   Path3D,
+  PBRMaterial,
   Scene,
   TransformNode,
   Vector3,
@@ -10,30 +12,24 @@ import {
 import type { OrganId } from '../types';
 import { createOrganMaterialSet, type OrganMaterialSet } from './materials';
 
+export type OrganDamageLevel = 'none' | 'direct' | 'shockwave';
+
 export interface BuiltOrgansRig {
   organRoot: TransformNode;
   organGroups: Record<OrganId, TransformNode>;
   organMeshes: Record<OrganId, Mesh[]>;
+  allOrganMeshes: Mesh[];
   materials: OrganMaterialSet;
-  /** Unified 3D GI transit spline in organRoot local space */
-  transitPath: Path3D;
-  transitPoints: Vector3[];
-  /** Auxiliary paths for hormone/secretion animations in organRoot local space */
-  bileDuctPath: Vector3[];
-  pancreaticDuctPath: Vector3[];
-  stomachCenterLocal: Vector3;
-  duodenumEntryLocal: Vector3;
-  /** Interactive controls */
-  setStomachCutaway: (enabled: boolean) => void;
-  setLiverTransparent: (enabled: boolean) => void;
-  setGallbladderContraction: (amount01: number) => void;
-  setStomachChymeLevel: (level01: number, mealHexColor?: string) => void;
-  highlightOrgan: (organId: OrganId | null) => void;
+  setSkeletonVisible: (visible: boolean) => void;
+  isSkeletonVisible: () => boolean;
+  setOrganDamageState: (organId: OrganId, level: OrganDamageLevel) => void;
+  clearAllDamageHighlights: () => void;
+  updateDamagePulse: (timeSec: number) => void;
 }
 
 /**
  * Helper to create an anatomical tubular organ along a Catmull-Rom spline with
- * custom cross-section radius modulation (supports haustra, tapering, elliptical flattening).
+ * custom cross-section radius modulation.
  */
 function buildSculptedTube(
   name: string,
@@ -60,7 +56,6 @@ function buildSculptedTube(
     const b = binormals[i];
     const ring: Vector3[] = [];
 
-    // Smooth cap taper at extreme ends if requested
     let endScale = 1;
     if (capEnds) {
       if (i === 0 || i === total - 1) endScale = 0.08;
@@ -98,29 +93,20 @@ function buildSculptedTube(
 }
 
 /**
- * Build anatomically sculpted Stomach shell (both full & open anterior cutaway) +
- * internal corrugated Rugae mucosal wall + dynamic Chyme pool.
+ * Full closed Stomach shell (organ_stomach_full) shown intact by default.
  */
-function buildStomachAssembly(
+function buildStomachMesh(
   parent: TransformNode,
   materials: OrganMaterialSet,
   scene: Scene
-): {
-  fullMesh: Mesh;
-  cutawayMesh: Mesh;
-  rugaeMesh: Mesh;
-  chymeMesh: Mesh;
-  centerline: Vector3[];
-} {
-  // J-shaped stomach centerline in canonical Babylon LH space:
-  //   -X = anatomical left (viewer right from front), +Z = anterior, +Y = superior
+): Mesh {
   const stomachCtrl = [
-    new Vector3(-0.015, 0.156, -0.010), // Cardia (joins esophagus)
+    new Vector3(-0.015, 0.156, -0.010), // Cardia
     new Vector3(-0.044, 0.168, -0.008), // Fundus dome
     new Vector3(-0.056, 0.132, 0.006),  // Upper body
     new Vector3(-0.046, 0.096, 0.014),  // Lower body / greater curvature
     new Vector3(-0.022, 0.084, 0.014),  // Pyloric antrum
-    new Vector3(0.004, 0.095, 0.005),   // Pyloric sphincter -> duodenum
+    new Vector3(0.004, 0.095, 0.005),   // Pylorus
   ];
 
   const curve = Curve3.CreateCatmullRomSpline(stomachCtrl, 10, false);
@@ -128,173 +114,95 @@ function buildStomachAssembly(
   const path3d = new Path3D(pts);
   const tangents = path3d.getTangents();
 
-  // Build stable anatomical frame (anterior-posterior Z vs lateral-vertical perpendicular)
-  const buildStomachRibbon = (
-    name: string,
-    startAngle: number,
-    endAngle: number,
-    radiusScale: number,
-    addRugaeCorrugation: boolean
-  ): Mesh => {
-    const rings: Vector3[][] = [];
-    const radialSteps = 28;
-    const total = pts.length;
+  const rings: Vector3[][] = [];
+  const radialSteps = 26;
+  const total = pts.length;
 
-    for (let i = 0; i < total; i++) {
-      const t = i / (total - 1);
-      const c = pts[i];
-      const tan = tangents[i];
+  for (let i = 0; i < total; i++) {
+    const t = i / (total - 1);
+    const c = pts[i];
+    const tan = tangents[i];
 
-      // Construct orthonormal basis where vAnt points roughly +Z (anterior)
-      const refAnt = new Vector3(0, 0, 1);
-      let vSide = Vector3.Cross(tan, refAnt);
-      if (vSide.lengthSquared() < 1e-5) vSide = new Vector3(1, 0, 0);
-      vSide.normalize();
-      const vAnt = Vector3.Cross(vSide, tan).normalize();
+    const refAnt = new Vector3(0, 0, 1);
+    let vSide = Vector3.Cross(tan, refAnt);
+    if (vSide.lengthSquared() < 1e-5) vSide = new Vector3(1, 0, 0);
+    vSide.normalize();
+    const vAnt = Vector3.Cross(vSide, tan).normalize();
 
-      // Asymmetric stomach profile: widest at fundus/body (t=0.22..0.55), narrows cleanly at cardia & pylorus
-      const bodyBulge = Math.sin(Math.pow(t, 0.72) * Math.PI);
-      const baseR = (0.0082 + 0.0205 * Math.pow(bodyBulge, 0.85)) * radiusScale;
-      const apFlatten = 0.76; // Slightly flattened front-to-back so it fits cleanly inside ribcage!
+    const bodyBulge = Math.sin(Math.pow(t, 0.72) * Math.PI);
+    const baseR = 0.0082 + 0.0205 * Math.pow(bodyBulge, 0.85);
+    const apFlatten = 0.76;
 
-      const ring: Vector3[] = [];
-      for (let j = 0; j <= radialSteps; j++) {
-        const u = j / radialSteps;
-        const angle = startAngle + u * (endAngle - startAngle);
-        // Greater curvature bulge toward lateral/inferior side
-        const greaterBulge = 1 + 0.24 * Math.max(0, Math.cos(angle)) * bodyBulge;
-        const rugaeWave = addRugaeCorrugation
-          ? 1 - 0.12 * Math.sin(angle * 10 + t * 14) * bodyBulge
-          : 1;
+    const ring: Vector3[] = [];
+    for (let j = 0; j <= radialSteps; j++) {
+      const angle = (j / radialSteps) * Math.PI * 2;
+      const greaterBulge = 1 + 0.24 * Math.max(0, Math.cos(angle)) * bodyBulge;
+      const rSide = baseR * greaterBulge;
+      const rAnt = baseR * apFlatten;
 
-        const rSide = baseR * greaterBulge * rugaeWave;
-        const rAnt = baseR * apFlatten * rugaeWave;
+      const ca = Math.cos(angle) * rSide;
+      const sa = Math.sin(angle) * rAnt;
 
-        const ca = Math.cos(angle) * rSide;
-        const sa = Math.sin(angle) * rAnt;
-
-        ring.push(
-          new Vector3(
-            c.x + vSide.x * ca + vAnt.x * sa,
-            c.y + vSide.y * ca + vAnt.y * sa,
-            c.z + vSide.z * ca + vAnt.z * sa
-          )
-        );
-      }
-      rings.push(ring);
+      ring.push(
+        new Vector3(
+          c.x + vSide.x * ca + vAnt.x * sa,
+          c.y + vSide.y * ca + vAnt.y * sa,
+          c.z + vSide.z * ca + vAnt.z * sa
+        )
+      );
     }
+    rings.push(ring);
+  }
 
-    const m = MeshBuilder.CreateRibbon(
-      name,
-      {
-        pathArray: rings,
-        closeArray: false,
-        closePath: false,
-        sideOrientation: Mesh.DOUBLESIDE,
-      },
-      scene
-    );
-    m.createNormals(false);
-    m.parent = parent;
-    return m;
-  };
-
-  // Full closed outer stomach shell
-  const fullMesh = buildStomachRibbon('organ_stomach_full', 0, Math.PI * 2, 1.0, false);
-  fullMesh.material = materials.stomach;
-
-  // Cutaway outer shell (removes anterior window where sin(angle) > 0, i.e., leaves posterior 220° shell)
-  const cutawayMesh = buildStomachRibbon(
-    'organ_stomach_cutaway',
-    Math.PI * 0.88,
-    Math.PI * 2.12,
-    1.0,
-    false
-  );
-  cutawayMesh.material = materials.stomach;
-  cutawayMesh.isVisible = false;
-
-  // Inner corrugated Rugae lining visible when Cutaway is enabled
-  const rugaeMesh = buildStomachRibbon(
-    'organ_stomach_rugae',
-    Math.PI * 0.92,
-    Math.PI * 2.08,
-    0.86,
-    true
-  );
-  rugaeMesh.material = materials.stomachRugae;
-  rugaeMesh.isVisible = false;
-
-  // Dynamic Chyme liquid pool resting inside the lower stomach body/antrum
-  const chymeMesh = MeshBuilder.CreateSphere(
-    'organ_stomach_chyme',
-    { diameterX: 0.044, diameterY: 0.036, diameterZ: 0.024, segments: 18 },
+  const fullMesh = MeshBuilder.CreateRibbon(
+    'organ_stomach_full',
+    {
+      pathArray: rings,
+      closeArray: false,
+      closePath: false,
+      sideOrientation: Mesh.DOUBLESIDE,
+    },
     scene
   );
-  chymeMesh.position = new Vector3(-0.040, 0.104, 0.009);
-  chymeMesh.rotation.z = 0.25;
-  chymeMesh.material = materials.chyme;
-  chymeMesh.parent = parent;
-  chymeMesh.isVisible = false;
-
-  return {
-    fullMesh,
-    cutawayMesh,
-    rugaeMesh,
-    chymeMesh,
-    centerline: pts,
-  };
+  fullMesh.createNormals(false);
+  fullMesh.material = materials.stomach;
+  fullMesh.parent = parent;
+  return fullMesh;
 }
 
 /**
- * Build anatomically sculpted Liver wedge (large Right Lobe under +X costal margin +
- * tapered Left Lobe crossing midline toward -X) via parametric sculpted loft.
+ * Anatomically sculpted Liver wedge (large Right Lobe under +X costal margin + Left Lobe).
  */
 function buildLiverMesh(parent: TransformNode, scene: Scene): Mesh {
-  const slices = 28;
-  const ringSteps = 30;
+  const slices = 26;
+  const ringSteps = 28;
   const pathArray: Vector3[][] = [];
 
-  // Span from fuller Right Lobe tucked under right costal margin (+0.092)
-  // to tapered Left Lobe draping slightly over the upper anterior stomach (-0.052)
   for (let i = 0; i <= slices; i++) {
-    const u = i / slices; // 0 = far right lateral lobe (+X), 1 = tapered left lobe tip (-X)
+    const u = i / slices;
     const x = 0.092 - u * 0.144;
 
-    // Anatomical diaphragmatic dome: broad, tall right lobe sloping smoothly across midline to left lobe
     const rightRound = Math.pow(Math.max(0, 0.15 - u) / 0.15, 2);
     const domeTopY = 0.214 - 0.024 * Math.pow(u, 1.18) - 0.028 * rightRound;
-    // Inferior border slopes obliquely upward along the costal margin from RLQ (+0.088) to left tip (+0.172)
     const baseBotY = 0.088 + 0.084 * Math.pow(u, 0.94);
     const centerY = (domeTopY + baseBotY) * 0.5;
     const halfY = Math.max(0.0045, (domeTopY - baseBotY) * 0.5);
 
-    // Fuller AP volume on right lobe, tapering sleekly into thin left lobe wedge over anterior stomach
     const endTaper = Math.sin(Math.pow(u, 0.72) * Math.PI);
     const halfZ = Math.max(0.0045, 0.039 * Math.pow(endTaper, 0.58) * (1 - 0.34 * u));
-
-    // Right lobe curves posteriorly with ribcage; left lobe sweeps gently anteriorly over upper stomach
     const centerZ = 0.009 - 0.017 * Math.pow(1 - u, 2.1) + 0.016 * Math.pow(u, 1.35);
-
-    // Anatomical falciform ligament fissure separating right & left lobes around u = 0.60
     const falciformNotch = 1 - 0.15 * Math.exp(-Math.pow((u - 0.60) / 0.048, 2));
 
     const ring: Vector3[] = [];
     for (let j = 0; j <= ringSteps; j++) {
       const a = (j / ringSteps) * Math.PI * 2;
-      const ca = Math.cos(a); // +1 anterior, -1 posterior
-      const sa = Math.sin(a); // +1 superior dome, -1 visceral inferior concavity
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
 
       let yOff = sa * halfY * falciformNotch;
       let zOff = ca * halfZ * falciformNotch;
-      if (sa < 0) {
-        // Concave visceral surface cradling gallbladder & gastric impression
-        yOff *= 0.84;
-      }
-      if (ca > 0 && sa < -0.15) {
-        // Crisp anatomical anterior inferior border
-        zOff *= 0.8;
-      }
+      if (sa < 0) yOff *= 0.84;
+      if (ca > 0 && sa < -0.15) zOff *= 0.8;
 
       ring.push(new Vector3(x, centerY + yOff, centerZ + zOff));
     }
@@ -317,132 +225,489 @@ function buildLiverMesh(parent: TransformNode, scene: Scene): Mesh {
 }
 
 /**
- * Build Gallbladder (pear-shaped sac nestled in inferior right hepatic fossa) +
- * Cystic Duct & Common Bile Duct entering the descending Duodenum.
+ * Brain: Left & Right cerebral hemispheres + cerebellum + brainstem nestled inside cranial vault.
  */
-function buildGallbladderAssembly(
+function buildBrainAssembly(
   parent: TransformNode,
   materials: OrganMaterialSet,
   scene: Scene
-): {
-  sacMesh: Mesh;
-  ductMesh: Mesh;
-  bileDuctPath: Vector3[];
-} {
-  // Pear-shaped gallbladder sac
-  const sacCtrl = [
-    new Vector3(0.042, 0.104, 0.016), // Fundus (peeking slightly near inferior liver edge)
-    new Vector3(0.036, 0.112, 0.008), // Body
-    new Vector3(0.028, 0.116, -0.002), // Neck
-  ];
-  const { mesh: sacMesh } = buildSculptedTube(
-    'organ_gallbladder_sac',
-    sacCtrl,
-    8,
-    18,
+): Mesh[] {
+  const meshes: Mesh[] = [];
+
+  const leftHemi = MeshBuilder.CreateSphere(
+    'organ_brain_left',
+    { diameterX: 0.072, diameterY: 0.088, diameterZ: 0.106, segments: 20 },
+    scene
+  );
+  leftHemi.position = new Vector3(-0.030, 0.486, -0.022);
+  leftHemi.rotation.z = 0.06;
+  leftHemi.material = materials.brain;
+  leftHemi.parent = parent;
+  meshes.push(leftHemi);
+
+  const rightHemi = MeshBuilder.CreateSphere(
+    'organ_brain_right',
+    { diameterX: 0.072, diameterY: 0.088, diameterZ: 0.106, segments: 20 },
+    scene
+  );
+  rightHemi.position = new Vector3(0.030, 0.486, -0.022);
+  rightHemi.rotation.z = -0.06;
+  rightHemi.material = materials.brain;
+  rightHemi.parent = parent;
+  meshes.push(rightHemi);
+
+  const cerebellum = MeshBuilder.CreateSphere(
+    'organ_brain_cerebellum',
+    { diameterX: 0.074, diameterY: 0.036, diameterZ: 0.044, segments: 14 },
+    scene
+  );
+  cerebellum.position = new Vector3(0, 0.436, -0.056);
+  cerebellum.material = materials.brain;
+  cerebellum.parent = parent;
+  meshes.push(cerebellum);
+
+  const { mesh: brainStem } = buildSculptedTube(
+    'organ_brain_stem',
+    [
+      new Vector3(0, 0.450, -0.030),
+      new Vector3(0, 0.415, -0.036),
+      new Vector3(0, 0.376, -0.046),
+    ],
+    5,
+    12,
     (t) => {
-      // Wide rounded fundus at t=0.25, tapering smoothly to neck at t=1
-      const r = 0.003 + 0.0095 * Math.sin(Math.pow(1 - t, 0.72) * Math.PI);
-      return { rx: r, rz: r * 0.9 };
+      const r = 0.0145 * (1 - 0.32 * t);
+      return { rx: r, rz: r * 0.92 };
     },
     scene,
     true
   );
-  sacMesh.material = materials.gallbladder;
-  sacMesh.parent = parent;
+  brainStem.material = materials.brain;
+  brainStem.parent = parent;
+  meshes.push(brainStem);
 
-  // Cystic duct + Common Bile Duct -> Ampulla of Vater in descending duodenum
-  const ductCtrl = [
-    new Vector3(0.028, 0.116, -0.002),
-    new Vector3(0.021, 0.108, -0.009),
-    new Vector3(0.018, 0.090, -0.013),
-    new Vector3(0.022, 0.072, -0.014),
-    new Vector3(0.024, 0.066, -0.013), // Joins descending duodenum
-  ];
-  const { mesh: ductMesh, curvePoints: bileDuctPath } = buildSculptedTube(
-    'organ_common_bile_duct',
-    ductCtrl,
-    6,
-    12,
-    () => ({ rx: 0.0024, rz: 0.0024 }),
-    scene,
-    false
-  );
-  ductMesh.material = materials.bileDuct;
-  ductMesh.parent = parent;
-
-  return { sacMesh, ductMesh, bileDuctPath };
+  return meshes;
 }
 
 /**
- * Build Pancreas (Head nestled inside Duodenal C-loop, Neck, Body, Tail extending behind stomach)
- * plus subtle internal pancreatic duct reference path.
+ * Heart: anatomically tilted conical myocardium with apex pointing inferior-left-anterior.
  */
-function buildPancreasAssembly(
+function buildHeartAssembly(
   parent: TransformNode,
   materials: OrganMaterialSet,
   scene: Scene
-): {
-  pancreasMesh: Mesh;
-  pancreaticDuctPath: Vector3[];
-} {
-  const pancCtrl = [
-    new Vector3(0.013, 0.058, -0.014),  // Uncinate / lower Head nestled in duodenal C-loop
-    new Vector3(0.008, 0.070, -0.014),  // Head
-    new Vector3(-0.008, 0.076, -0.015), // Neck
-    new Vector3(-0.032, 0.085, -0.018), // Body
-    new Vector3(-0.055, 0.098, -0.021), // Tail behind stomach
+): Mesh[] {
+  const heartCtrl = [
+    new Vector3(0.008, 0.270, 0.005),   // Base / Right atrium superior
+    new Vector3(-0.008, 0.250, 0.015),  // Mid ventricles
+    new Vector3(-0.026, 0.226, 0.024),  // Lower left ventricle
+    new Vector3(-0.042, 0.204, 0.028),  // Cardiac apex (left 5th intercostal space)
   ];
 
-  const { mesh: pancreasMesh, curvePoints } = buildSculptedTube(
-    'organ_pancreas_main',
-    pancCtrl,
+  const { mesh: heartMesh } = buildSculptedTube(
+    'organ_heart_main',
+    heartCtrl,
     8,
-    18,
+    22,
     (t, angle) => {
-      // Broad lobulated head (t=0..0.3), slender tapered tail (t=1)
-      const headBoost = 1 + 0.48 * Math.exp(-Math.pow((t - 0.14) / 0.18, 2));
-      const taper = 1 - 0.52 * Math.pow(t, 1.3);
-      const lobule = 1 + 0.09 * Math.sin(t * 28 + Math.cos(angle * 3) * 1.4);
-      const rx = 0.011 * headBoost * taper * lobule;
-      const rz = 0.0072 * headBoost * taper * lobule;
+      // Broad muscular ventricles around t=0.35..0.6, tapering toward apex
+      const profile = Math.sin(Math.pow(t, 0.72) * Math.PI);
+      const bulge = 0.008 + 0.028 * Math.pow(profile, 0.78);
+      const groove = 1 - 0.05 * Math.abs(Math.sin(angle * 2));
+      return { rx: bulge * 1.08 * groove, rz: bulge * 0.86 * groove };
+    },
+    scene,
+    true
+  );
+  heartMesh.material = materials.heart;
+  heartMesh.parent = parent;
+
+  return [heartMesh];
+}
+
+/**
+ * Lungs: Sculpted Right & Left lungs draping over diaphragm/liver/stomach with medial cardiac notch.
+ */
+function buildLungsAssembly(
+  parent: TransformNode,
+  materials: OrganMaterialSet,
+  scene: Scene
+): Mesh[] {
+  const buildSingleLung = (side: 'right' | 'left'): Mesh => {
+    const sign = side === 'right' ? 1 : -1; // +X anatomical right, -X anatomical left
+    const slices = 22;
+    const ringSteps = 24;
+    const pathArray: Vector3[][] = [];
+
+    for (let i = 0; i <= slices; i++) {
+      const u = i / slices; // 0 = diaphragmatic base, 1 = pulmonary apex near clavicle
+      const y = (side === 'right' ? 0.194 : 0.188) + u * 0.126;
+
+      // Broad at base, smoothly tapering to apex
+      const taper = Math.sin(Math.pow(u, 0.65) * Math.PI);
+      const topNarrow = 1 - 0.45 * Math.pow(u, 1.5);
+      const halfX = Math.max(0.003, 0.036 * Math.pow(taper, 0.52) * topNarrow);
+      const halfZ = Math.max(0.003, 0.042 * Math.pow(taper, 0.55) * (1 - 0.3 * u));
+
+      // Slight shift outward at base to hug ribcage, curving medially toward apex
+      const cx = sign * (0.062 - 0.022 * Math.pow(u, 1.25));
+      const cz = -0.008 - 0.010 * u;
+
+      const ring: Vector3[] = [];
+      for (let j = 0; j <= ringSteps; j++) {
+        const a = (j / ringSteps) * Math.PI * 2;
+        const ca = Math.cos(a); // +1 lateral/medial
+        const sa = Math.sin(a); // +1 anterior, -1 posterior
+
+        let xOff = ca * halfX;
+        const zOff = sa * halfZ;
+
+        // Flatten medial mediastinal surface and carve cardiac notch on Left lung
+        const isMedial = sign * xOff < 0;
+        if (isMedial) {
+          xOff *= 0.62;
+          if (side === 'left' && u < 0.62 && sa > -0.2) {
+            // Cardiac notch makes room for heart on anatomical left (-X)
+            xOff *= 0.48;
+          }
+        }
+
+        // Gentle diaphragmatic concavity at inferior base
+        let yAdj = y;
+        if (u < 0.18) {
+          const baseCup = (1 - u / 0.18) * 0.012 * (1 - Math.abs(ca));
+          yAdj += baseCup;
+        }
+
+        ring.push(new Vector3(cx + xOff, yAdj, cz + zOff));
+      }
+      pathArray.push(ring);
+    }
+
+    const mesh = MeshBuilder.CreateRibbon(
+      side === 'right' ? 'organ_lung_right' : 'organ_lung_left',
+      {
+        pathArray,
+        closeArray: false,
+        closePath: false,
+        sideOrientation: Mesh.DOUBLESIDE,
+      },
+      scene
+    );
+    mesh.createNormals(false);
+    mesh.material = materials.lungs;
+    mesh.parent = parent;
+    return mesh;
+  };
+
+  return [buildSingleLung('right'), buildSingleLung('left')];
+}
+
+/**
+ * Aorta: Ascending aorta, aortic arch, descending thoracic & abdominal aorta, and iliac bifurcation.
+ */
+function buildAortaAssembly(
+  parent: TransformNode,
+  materials: OrganMaterialSet,
+  scene: Scene
+): Mesh[] {
+  const aortaCtrl = [
+    new Vector3(-0.004, 0.255, 0.010),  // Aortic root
+    new Vector3(0.005, 0.282, 0.004),   // Ascending aorta
+    new Vector3(-0.004, 0.296, -0.014), // Aortic arch crest
+    new Vector3(-0.012, 0.272, -0.036), // Upper descending thoracic aorta
+    new Vector3(-0.010, 0.180, -0.038), // Diaphragmatic aortic hiatus
+    new Vector3(-0.007, 0.075, -0.032), // Suprarenal abdominal aorta
+    new Vector3(-0.004, -0.036, -0.028), // Aortic bifurcation (L4)
+  ];
+
+  const { mesh: mainAorta } = buildSculptedTube(
+    'organ_aorta_main',
+    aortaCtrl,
+    7,
+    14,
+    (t) => {
+      const r = 0.0086 * (1 - 0.18 * t);
+      return { rx: r, rz: r };
+    },
+    scene,
+    true
+  );
+  mainAorta.material = materials.aorta;
+  mainAorta.parent = parent;
+
+  const { mesh: iliacRight } = buildSculptedTube(
+    'organ_aorta_iliac_right',
+    [
+      new Vector3(-0.004, -0.036, -0.028),
+      new Vector3(0.018, -0.068, -0.024),
+      new Vector3(0.042, -0.105, -0.020),
+    ],
+    5,
+    10,
+    () => ({ rx: 0.0052, rz: 0.0052 }),
+    scene,
+    true
+  );
+  iliacRight.material = materials.aorta;
+  iliacRight.parent = parent;
+
+  const { mesh: iliacLeft } = buildSculptedTube(
+    'organ_aorta_iliac_left',
+    [
+      new Vector3(-0.004, -0.036, -0.028),
+      new Vector3(-0.024, -0.068, -0.024),
+      new Vector3(-0.046, -0.105, -0.020),
+    ],
+    5,
+    10,
+    () => ({ rx: 0.0052, rz: 0.0052 }),
+    scene,
+    true
+  );
+  iliacLeft.material = materials.aorta;
+  iliacLeft.parent = parent;
+
+  return [mainAorta, iliacRight, iliacLeft];
+}
+
+/**
+ * Spleen: tucked in left upper quadrant (-X) posterolateral to stomach fundus.
+ */
+function buildSpleenMesh(
+  parent: TransformNode,
+  materials: OrganMaterialSet,
+  scene: Scene
+): Mesh {
+  const spleenCtrl = [
+    new Vector3(-0.068, 0.172, -0.030),
+    new Vector3(-0.078, 0.148, -0.022),
+    new Vector3(-0.072, 0.120, -0.014),
+  ];
+  const { mesh } = buildSculptedTube(
+    'organ_spleen_main',
+    spleenCtrl,
+    6,
+    16,
+    (t) => {
+      const profile = Math.sin(t * Math.PI);
+      return { rx: 0.014 * profile + 0.003, rz: 0.021 * profile + 0.004 };
+    },
+    scene,
+    true
+  );
+  mesh.material = materials.spleen;
+  mesh.parent = parent;
+  return mesh;
+}
+
+/**
+ * Kidneys: Retroperitoneal left & right bean-shaped kidneys flanking lumbar spine.
+ */
+function buildKidneysAssembly(
+  parent: TransformNode,
+  materials: OrganMaterialSet,
+  scene: Scene
+): Mesh[] {
+  const buildKidney = (side: 'right' | 'left'): Mesh => {
+    const sign = side === 'right' ? 1 : -1;
+    const baseY = side === 'right' ? 0.064 : 0.078; // Right kidney slightly lower under liver
+    const ctrl = [
+      new Vector3(sign * 0.038, baseY + 0.034, -0.036),
+      new Vector3(sign * 0.048, baseY, -0.038),
+      new Vector3(sign * 0.040, baseY - 0.034, -0.034),
+    ];
+    const { mesh } = buildSculptedTube(
+      side === 'right' ? 'organ_kidney_right' : 'organ_kidney_left',
+      ctrl,
+      6,
+      16,
+      (t) => {
+        const profile = Math.sin(Math.pow(t, 0.88) * Math.PI);
+        return { rx: 0.016 * profile + 0.004, rz: 0.0125 * profile + 0.003 };
+      },
+      scene,
+      true
+    );
+    mesh.material = materials.kidneys;
+    mesh.parent = parent;
+    return mesh;
+  };
+
+  return [buildKidney('right'), buildKidney('left')];
+}
+
+/**
+ * Spine: Cervical -> Thoracic -> Lumbar -> Sacrum vertebral column with sculpted vertebral bodies.
+ */
+function buildSpineAssembly(
+  parent: TransformNode,
+  materials: OrganMaterialSet,
+  scene: Scene
+): Mesh[] {
+  const spineCtrl = [
+    new Vector3(0, 0.374, -0.048),  // C1 / skull base
+    new Vector3(0, 0.320, -0.046),  // C7
+    new Vector3(0, 0.255, -0.058),  // Mid-thoracic kyphosis (T6)
+    new Vector3(0, 0.155, -0.054),  // T12
+    new Vector3(0, 0.055, -0.044),  // Lumbar lordosis (L3)
+    new Vector3(0, -0.042, -0.048), // L5 / Promontory
+    new Vector3(0, -0.118, -0.056), // Sacrum / Coccyx
+  ];
+
+  const { mesh: columnMesh } = buildSculptedTube(
+    'organ_spine_column',
+    spineCtrl,
+    8,
+    14,
+    (t, angle) => {
+      // Segmented vertebral body rings + posterior spinous ridge
+      const segWave = 1 + 0.16 * Math.sin(t * Math.PI * 42);
+      const lumbarBoost = 1 + 0.32 * Math.exp(-Math.pow((t - 0.72) / 0.22, 2));
+      const sacrumTaper = t > 0.88 ? Math.max(0.35, 1 - (t - 0.88) * 5) : 1;
+      const spinousBump = Math.sin(angle) < -0.5 ? 1.24 : 1.0;
+      const rx = 0.0125 * lumbarBoost * sacrumTaper * segWave;
+      const rz = 0.0115 * lumbarBoost * sacrumTaper * segWave * spinousBump;
       return { rx, rz };
     },
     scene,
     true
   );
-  pancreasMesh.material = materials.pancreas;
-  pancreasMesh.parent = parent;
+  columnMesh.material = materials.spine;
+  columnMesh.parent = parent;
 
-  // Pancreatic duct runs from tail -> head -> duodenum entry
-  const pancreaticDuctPath = [...curvePoints].reverse();
-  pancreaticDuctPath.push(new Vector3(0.024, 0.066, -0.013));
-
-  return { pancreasMesh, pancreaticDuctPath };
+  return [columnMesh];
 }
 
 /**
- * Build all 8 GI organs aligned in canonical Babylon LH space:
+ * Translucent Ribcage: Sternum + 10 pairs of curved rib arcs + Clavicles.
+ * Merged into compact meshes for crisp rendering & fast raycasting.
+ */
+function buildRibcageAssembly(
+  parent: TransformNode,
+  materials: OrganMaterialSet,
+  scene: Scene
+): Mesh[] {
+  const parts: Mesh[] = [];
+
+  // Sternum (manubrium + body + xiphoid)
+  const { mesh: sternum } = buildSculptedTube(
+    'organ_ribcage_sternum',
+    [
+      new Vector3(0, 0.302, 0.036),
+      new Vector3(0, 0.268, 0.048),
+      new Vector3(0, 0.215, 0.054),
+      new Vector3(0, 0.172, 0.048),
+    ],
+    6,
+    12,
+    (t) => {
+      const topWide = 1 + 0.45 * Math.exp(-Math.pow(t / 0.22, 2));
+      const xiphoidTaper = t > 0.82 ? Math.max(0.35, 1 - (t - 0.82) * 3.5) : 1;
+      return { rx: 0.013 * topWide * xiphoidTaper, rz: 0.0042 };
+    },
+    scene,
+    true
+  );
+  parts.push(sternum);
+
+  // Clavicles (Left & Right)
+  for (const sign of [1, -1]) {
+    const { mesh: clav } = buildSculptedTube(
+      `organ_clavicle_${sign > 0 ? 'r' : 'l'}`,
+      [
+        new Vector3(sign * 0.012, 0.304, 0.034),
+        new Vector3(sign * 0.056, 0.312, 0.022),
+        new Vector3(sign * 0.104, 0.308, -0.022),
+      ],
+      5,
+      8,
+      () => ({ rx: 0.0042, rz: 0.0038 }),
+      scene,
+      true
+    );
+    parts.push(clav);
+  }
+
+  // 10 pairs of curved thoracic ribs (Ribs 1–7 true, 8–10 costal margin arch)
+  for (let rIdx = 0; rIdx < 10; rIdx++) {
+    const u = rIdx / 9; // 0 = rib 1 (top), 1 = rib 10 (lower costal margin)
+    const yBack = 0.302 - u * 0.156;
+    const yFront = 0.292 - u * 0.168;
+    const widthProfile = Math.sin(Math.pow(0.18 + u * 0.72, 0.85) * Math.PI);
+    const maxX = 0.072 + 0.036 * widthProfile;
+    const frontZ = 0.038 + 0.017 * Math.sin(u * Math.PI);
+    const backZ = -0.054;
+    const frontGapX = rIdx < 6 ? 0.012 : 0.018 + (rIdx - 5) * 0.013;
+
+    for (const sign of [1, -1]) {
+      const ribCtrl = [
+        new Vector3(sign * 0.012, yBack, backZ),
+        new Vector3(sign * maxX * 0.76, yBack - 0.005, backZ - 0.004),
+        new Vector3(sign * maxX, (yBack + yFront) * 0.5, 0.0),
+        new Vector3(sign * maxX * 0.72, yFront - 0.004, frontZ * 0.84),
+        new Vector3(sign * frontGapX, yFront + (rIdx >= 6 ? 0.012 : 0), frontZ),
+      ];
+      const { mesh: rib } = buildSculptedTube(
+        `organ_rib_${rIdx + 1}_${sign > 0 ? 'r' : 'l'}`,
+        ribCtrl,
+        5,
+        8,
+        () => ({ rx: 0.0034, rz: 0.0024 }),
+        scene,
+        true
+      );
+      parts.push(rib);
+    }
+  }
+
+  // Merge ribcage parts into a single clean translucent mesh for crisp alpha blending & fast raycasting
+  const merged = Mesh.MergeMeshes(parts, true, true, undefined, false, false);
+  if (merged) {
+    merged.name = 'organ_ribcage_mesh';
+    merged.material = materials.ribcage;
+    merged.parent = parent;
+    return [merged];
+  }
+
+  for (const p of parts) {
+    p.material = materials.ribcage;
+    p.parent = parent;
+  }
+  return parts;
+}
+
+/**
+ * Build all 16 full-body anatomical organs aligned in canonical Babylon LH space:
  *   Origin (0, 0, 0) = Umbilicus center
  *   +Y = Superior, +Z = Anterior, +X = Anatomical Right, -X = Anatomical Left
  */
-export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
-  const organRoot = new TransformNode('gi_organ_root', scene);
+export function buildFullBodyOrgansRig(scene: Scene): BuiltOrgansRig {
+  const organRoot = new TransformNode('anatomical_organ_root', scene);
   const materials = createOrganMaterialSet(scene);
 
   const organIds: OrganId[] = [
+    'brain',
+    'heart',
+    'lungs',
+    'aorta',
     'esophagus',
     'stomach',
     'liver',
     'gallbladder',
+    'spleen',
     'pancreas',
     'duodenum',
     'smallIntestine',
     'largeIntestine',
+    'kidneys',
+    'spine',
+    'ribcage',
   ];
 
   const organGroups = {} as Record<OrganId, TransformNode>;
   const organMeshes = {} as Record<OrganId, Mesh[]>;
+  const allOrganMeshes: Mesh[] = [];
 
   for (const id of organIds) {
     const grp = new TransformNode(`organ_group_${id}`, scene);
@@ -452,25 +717,55 @@ export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
   }
 
   const registerMesh = (id: OrganId, mesh: Mesh) => {
-    mesh.metadata = { organId: id };
+    const isSkeleton = id === 'spine' || id === 'ribcage';
+    mesh.metadata = {
+      organId: id,
+      isOrgan: true,
+      isSkeleton,
+    };
     mesh.isPickable = true;
     mesh.renderingGroupId = 0;
     organMeshes[id].push(mesh);
+    allOrganMeshes.push(mesh);
   };
 
-  // 1. ESOPHAGUS (tracks cervical/thoracic mediastinum cleanly with generous back & front clearance)
-  const esoCtrl = [
-    new Vector3(0.0, 0.308, -0.028),    // Upper cervical esophagus (centered inside neck)
-    new Vector3(-0.003, 0.258, -0.022), // Upper thoracic
-    new Vector3(-0.005, 0.205, -0.016), // Mid thoracic
-    new Vector3(-0.011, 0.172, -0.012), // Diaphragmatic hiatus
-    new Vector3(-0.015, 0.156, -0.010), // Cardia junction into stomach
-  ];
-  const { mesh: esoMesh, curvePoints: esoPts } = buildSculptedTube(
+  // --- NEW FULL-BODY ORGANS & SKELETON ---
+  for (const m of buildBrainAssembly(organGroups.brain, materials, scene)) {
+    registerMesh('brain', m);
+  }
+  for (const m of buildHeartAssembly(organGroups.heart, materials, scene)) {
+    registerMesh('heart', m);
+  }
+  for (const m of buildLungsAssembly(organGroups.lungs, materials, scene)) {
+    registerMesh('lungs', m);
+  }
+  for (const m of buildAortaAssembly(organGroups.aorta, materials, scene)) {
+    registerMesh('aorta', m);
+  }
+  registerMesh('spleen', buildSpleenMesh(organGroups.spleen, materials, scene));
+  for (const m of buildKidneysAssembly(organGroups.kidneys, materials, scene)) {
+    registerMesh('kidneys', m);
+  }
+  for (const m of buildSpineAssembly(organGroups.spine, materials, scene)) {
+    registerMesh('spine', m);
+  }
+  for (const m of buildRibcageAssembly(organGroups.ribcage, materials, scene)) {
+    registerMesh('ribcage', m);
+  }
+
+  // --- ORIGINAL 8 GI ORGANS (INTACT) ---
+  // 1. Esophagus
+  const { mesh: esoMesh } = buildSculptedTube(
     'organ_esophagus_tube',
-    esoCtrl,
+    [
+      new Vector3(0.0, 0.308, -0.028),
+      new Vector3(-0.003, 0.258, -0.022),
+      new Vector3(-0.005, 0.205, -0.016),
+      new Vector3(-0.011, 0.172, -0.012),
+      new Vector3(-0.015, 0.156, -0.010),
+    ],
     8,
-    16,
+    14,
     (t) => {
       const lesPinch = 1 - 0.18 * Math.exp(-Math.pow((t - 0.92) / 0.06, 2));
       return { rx: 0.0072 * lesPinch, rz: 0.0064 * lesPinch };
@@ -482,41 +777,92 @@ export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
   esoMesh.parent = organGroups.esophagus;
   registerMesh('esophagus', esoMesh);
 
-  // 2. STOMACH (Full + Cutaway + Rugae + Chyme)
-  const stomachBuilt = buildStomachAssembly(organGroups.stomach, materials, scene);
-  registerMesh('stomach', stomachBuilt.fullMesh);
-  registerMesh('stomach', stomachBuilt.cutawayMesh);
-  registerMesh('stomach', stomachBuilt.rugaeMesh);
-  registerMesh('stomach', stomachBuilt.chymeMesh);
+  // 2. Stomach (full solid mesh by default)
+  registerMesh('stomach', buildStomachMesh(organGroups.stomach, materials, scene));
 
-  // 3. LIVER (Subcostal Right Upper Quadrant + Left Lobe)
+  // 3. Liver
   const liverMesh = buildLiverMesh(organGroups.liver, scene);
   liverMesh.material = materials.liver;
   registerMesh('liver', liverMesh);
 
-  // 4. GALLBLADDER & COMMON BILE DUCT
-  const gbBuilt = buildGallbladderAssembly(organGroups.gallbladder, materials, scene);
-  registerMesh('gallbladder', gbBuilt.sacMesh);
-  registerMesh('gallbladder', gbBuilt.ductMesh);
-
-  // 5. PANCREAS (Nestled inside duodenal C-loop)
-  const pancBuilt = buildPancreasAssembly(organGroups.pancreas, materials, scene);
-  registerMesh('pancreas', pancBuilt.pancreasMesh);
-
-  // 6. DUODENUM (C-Loop wrapping right around pancreatic head)
-  const duoCtrl = [
-    new Vector3(0.004, 0.095, 0.005),   // Pyloric bulb (D1)
-    new Vector3(0.022, 0.093, -0.005),  // Superior flexure
-    new Vector3(0.027, 0.068, -0.013),  // Descending duodenum (D2 - Ampulla of Vater)
-    new Vector3(0.021, 0.048, -0.013),  // Inferior flexure
-    new Vector3(0.000, 0.044, -0.011),  // Horizontal duodenum (D3)
-    new Vector3(-0.022, 0.052, -0.008), // Duodenojejunal flexure (D4)
-  ];
-  const { mesh: duoMesh, curvePoints: duoPts } = buildSculptedTube(
-    'organ_duodenum_cloop',
-    duoCtrl,
+  // 4. Gallbladder & Common Bile Duct
+  const { mesh: gbSac } = buildSculptedTube(
+    'organ_gallbladder_sac',
+    [
+      new Vector3(0.042, 0.104, 0.016),
+      new Vector3(0.036, 0.112, 0.008),
+      new Vector3(0.028, 0.116, -0.002),
+    ],
     7,
-    16,
+    14,
+    (t) => {
+      const r = 0.003 + 0.0095 * Math.sin(Math.pow(1 - t, 0.72) * Math.PI);
+      return { rx: r, rz: r * 0.9 };
+    },
+    scene,
+    true
+  );
+  gbSac.material = materials.gallbladder;
+  gbSac.parent = organGroups.gallbladder;
+  registerMesh('gallbladder', gbSac);
+
+  const { mesh: gbDuct } = buildSculptedTube(
+    'organ_common_bile_duct',
+    [
+      new Vector3(0.028, 0.116, -0.002),
+      new Vector3(0.021, 0.108, -0.009),
+      new Vector3(0.018, 0.090, -0.013),
+      new Vector3(0.022, 0.072, -0.014),
+      new Vector3(0.024, 0.066, -0.013),
+    ],
+    5,
+    10,
+    () => ({ rx: 0.0024, rz: 0.0024 }),
+    scene,
+    false
+  );
+  gbDuct.material = materials.bileDuct;
+  gbDuct.parent = organGroups.gallbladder;
+  registerMesh('gallbladder', gbDuct);
+
+  // 5. Pancreas
+  const { mesh: pancMesh } = buildSculptedTube(
+    'organ_pancreas_main',
+    [
+      new Vector3(0.013, 0.058, -0.014),
+      new Vector3(0.008, 0.070, -0.014),
+      new Vector3(-0.008, 0.076, -0.015),
+      new Vector3(-0.032, 0.085, -0.018),
+      new Vector3(-0.055, 0.098, -0.021),
+    ],
+    7,
+    14,
+    (t, angle) => {
+      const headBoost = 1 + 0.48 * Math.exp(-Math.pow((t - 0.14) / 0.18, 2));
+      const taper = 1 - 0.52 * Math.pow(t, 1.3);
+      const lobule = 1 + 0.09 * Math.sin(t * 28 + Math.cos(angle * 3) * 1.4);
+      return { rx: 0.011 * headBoost * taper * lobule, rz: 0.0072 * headBoost * taper * lobule };
+    },
+    scene,
+    true
+  );
+  pancMesh.material = materials.pancreas;
+  pancMesh.parent = organGroups.pancreas;
+  registerMesh('pancreas', pancMesh);
+
+  // 6. Duodenum
+  const { mesh: duoMesh } = buildSculptedTube(
+    'organ_duodenum_cloop',
+    [
+      new Vector3(0.004, 0.095, 0.005),
+      new Vector3(0.022, 0.093, -0.005),
+      new Vector3(0.027, 0.068, -0.013),
+      new Vector3(0.021, 0.048, -0.013),
+      new Vector3(0.000, 0.044, -0.011),
+      new Vector3(-0.022, 0.052, -0.008),
+    ],
+    6,
+    14,
     (t) => {
       const r = 0.0088 * (1 + 0.06 * Math.sin(t * 20));
       return { rx: r, rz: r * 0.92 };
@@ -528,36 +874,9 @@ export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
   duoMesh.parent = organGroups.duodenum;
   registerMesh('duodenum', duoMesh);
 
-  // 7. SMALL INTESTINE (Jejunum & Ileum)
-  //    Preserve original bolus transit control path (siPts) untouched, while building
-  //    dense, tightly packed, multi-layered organic meandering coils strictly inside the colon frame.
-  const siCtrl: Vector3[] = [
-    new Vector3(-0.022, 0.052, -0.008),
-    new Vector3(-0.036, 0.042, 0.008),
-    new Vector3(-0.008, 0.036, 0.018),
-    new Vector3(0.032, 0.032, 0.012),
-    new Vector3(0.042, 0.018, 0.000),
-    new Vector3(0.012, 0.015, 0.018),
-    new Vector3(-0.032, 0.016, 0.014),
-    new Vector3(-0.044, 0.002, 0.000),
-    new Vector3(-0.016, -0.004, 0.019),
-    new Vector3(0.026, -0.004, 0.016),
-    new Vector3(0.042, -0.018, 0.002),
-    new Vector3(0.014, -0.022, 0.018),
-    new Vector3(-0.028, -0.022, 0.012),
-    new Vector3(-0.040, -0.038, -0.002),
-    new Vector3(-0.010, -0.042, 0.015),
-    new Vector3(0.024, -0.046, 0.008),
-    new Vector3(0.042, -0.056, -0.002),
-    new Vector3(0.055, -0.058, -0.006), // Ileocecal junction on RLQ (+X)
-  ];
-  const siPts = Curve3.CreateCatmullRomSpline(siCtrl, 6, false).getPoints();
-
-  // Dense, tightly packed multi-layered organic meandering coils filling umbilical cavity
-  // Strictly bounded inside colon medial wall (|x| <= 0.041 + r ~0.0074 = 0.0484) and torso AP depth (z ∈ [-0.015, +0.020])
+  // 7. Small Intestine (multi-layered organic coils)
   const siDenseCoilsCtrl: Vector3[] = [
-    // Deep posterior jejunal loops (z ≈ -0.013 .. +0.003)
-    new Vector3(-0.022, 0.050, -0.008), // Joins duodenojejunal flexure
+    new Vector3(-0.022, 0.050, -0.008),
     new Vector3(-0.040, 0.041, -0.006),
     new Vector3(-0.026, 0.029, -0.012),
     new Vector3(-0.004, 0.038, -0.010),
@@ -582,7 +901,6 @@ export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
     new Vector3(0.028, -0.052, 0.000),
     new Vector3(0.002, -0.054, 0.006),
     new Vector3(-0.026, -0.052, 0.004),
-    // Transition forward into dense anterior/superficial meandering jejunum & ileum coils (z ≈ +0.005 .. +0.019)
     new Vector3(-0.038, -0.042, 0.011),
     new Vector3(-0.018, -0.030, 0.017),
     new Vector3(-0.039, -0.016, 0.012),
@@ -610,16 +928,15 @@ export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
     new Vector3(-0.008, -0.048, 0.014),
     new Vector3(0.014, -0.056, 0.008),
     new Vector3(0.038, -0.055, 0.002),
-    new Vector3(0.054, -0.058, -0.006), // Ileocecal junction into Cecum (+X)
+    new Vector3(0.054, -0.058, -0.006),
   ];
 
   const { mesh: siMesh } = buildSculptedTube(
     'organ_small_intestine_coils',
     siDenseCoilsCtrl,
     4,
-    12,
+    10,
     (t) => {
-      // Natural tapering from jejunum to distal ileum with subtle peristaltic/plicae undulation
       const taper = 1 - 0.14 * t;
       const ripple = 1 + 0.08 * Math.sin(t * 165);
       const r = 0.0076 * taper * ripple;
@@ -632,40 +949,34 @@ export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
   siMesh.parent = organGroups.smallIntestine;
   registerMesh('smallIntestine', siMesh);
 
-  // 8. LARGE INTESTINE (Cecum + Appendix, Ascending, Transverse, Descending, Sigmoid, Rectum)
-  //    Sculpted with realistic Haustra sacculations!
-  const colonCtrl: Vector3[] = [
-    new Vector3(0.058, -0.068, -0.006),  // Cecum pouch (RLQ)
-    new Vector3(0.062, -0.040, -0.008),  // Lower Ascending colon
-    new Vector3(0.063, 0.008, -0.008),   // Mid Ascending colon
-    new Vector3(0.061, 0.056, -0.004),   // Upper Ascending colon
-    new Vector3(0.054, 0.078, 0.005),    // Hepatic flexure (under right liver)
-    new Vector3(0.026, 0.064, 0.022),    // Right Transverse colon
-    new Vector3(0.000, 0.056, 0.025),    // Mid Transverse colon (gently draping anteriorly)
-    new Vector3(-0.028, 0.064, 0.020),   // Left Transverse colon
-    new Vector3(-0.056, 0.082, 0.002),   // Splenic flexure (higher on left)
-    new Vector3(-0.062, 0.046, -0.008),  // Upper Descending colon
-    new Vector3(-0.062, -0.004, -0.010), // Mid Descending colon
-    new Vector3(-0.058, -0.050, -0.010), // Lower Descending colon
-    new Vector3(-0.046, -0.072, -0.006), // Sigmoid colon entry
-    new Vector3(-0.022, -0.082, -0.004), // Sigmoid loop
-    new Vector3(-0.004, -0.088, -0.018), // Rectosigmoid junction
-    new Vector3(0.000, -0.114, -0.024),  // Upper Rectum
-    new Vector3(0.000, -0.142, -0.026),  // Distal Rectum / Anal canal
-  ];
-
-  const { mesh: colonMesh, curvePoints: colonPts } = buildSculptedTube(
+  // 8. Large Intestine + Appendix
+  const { mesh: colonMesh } = buildSculptedTube(
     'organ_large_intestine_colon',
-    colonCtrl,
-    7,
-    18,
+    [
+      new Vector3(0.058, -0.068, -0.006),
+      new Vector3(0.062, -0.040, -0.008),
+      new Vector3(0.063, 0.008, -0.008),
+      new Vector3(0.061, 0.056, -0.004),
+      new Vector3(0.054, 0.078, 0.005),
+      new Vector3(0.026, 0.064, 0.022),
+      new Vector3(0.000, 0.056, 0.025),
+      new Vector3(-0.028, 0.064, 0.020),
+      new Vector3(-0.056, 0.082, 0.002),
+      new Vector3(-0.062, 0.046, -0.008),
+      new Vector3(-0.062, -0.004, -0.010),
+      new Vector3(-0.058, -0.050, -0.010),
+      new Vector3(-0.046, -0.072, -0.006),
+      new Vector3(-0.022, -0.082, -0.004),
+      new Vector3(-0.004, -0.088, -0.018),
+      new Vector3(0.000, -0.114, -0.024),
+      new Vector3(0.000, -0.142, -0.026),
+    ],
+    6,
+    16,
     (t, angle) => {
-      // Haustra sacculations along colon (smooth out at rectum t > 0.88)
       const haustraFade = t > 0.86 ? Math.max(0, 1 - (t - 0.86) / 0.12) : 1;
       const haustraWave = 1 + 0.19 * Math.sin(t * Math.PI * 46) * haustraFade;
-      // Subtle tri-lobed taenia coli indentation
       const taeniaIndent = 1 - 0.08 * Math.pow(Math.abs(Math.sin(angle * 1.5)), 4) * haustraFade;
-      // Wider cecum at start, tapering smoothly along descending/sigmoid, slight rectal ampulla
       const cecumBoost = 1 + 0.28 * Math.exp(-Math.pow(t / 0.06, 2));
       const rectalAmpulla = 1 + 0.16 * Math.exp(-Math.pow((t - 0.93) / 0.04, 2));
       const baseR = 0.0122 * (1 - 0.12 * t) * cecumBoost * rectalAmpulla * haustraWave * taeniaIndent;
@@ -678,16 +989,14 @@ export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
   colonMesh.parent = organGroups.largeIntestine;
   registerMesh('largeIntestine', colonMesh);
 
-  // Vermiform Appendix dangling medially from Cecum
-  const appendixCtrl = [
-    new Vector3(0.056, -0.072, -0.006),
-    new Vector3(0.049, -0.084, -0.008),
-    new Vector3(0.039, -0.088, -0.005),
-  ];
   const { mesh: appendixMesh } = buildSculptedTube(
     'organ_appendix',
-    appendixCtrl,
-    5,
+    [
+      new Vector3(0.056, -0.072, -0.006),
+      new Vector3(0.049, -0.084, -0.008),
+      new Vector3(0.039, -0.088, -0.005),
+    ],
+    4,
     10,
     () => ({ rx: 0.0034, rz: 0.0034 }),
     scene,
@@ -697,106 +1006,77 @@ export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
   appendixMesh.parent = organGroups.largeIntestine;
   registerMesh('largeIntestine', appendixMesh);
 
-  // Build unified GI Transit Path (normalized piecewise so spline parameter matches physiology engine):
-  //   0.00..0.14 Esophagus
-  //   0.14..0.28 Stomach
-  //   0.28..0.38 Duodenum
-  //   0.38..0.72 Small Intestine
-  //   0.72..1.00 Large Intestine
-  const resample = (pts: Vector3[], count: number): Vector3[] => {
-    const out: Vector3[] = [];
-    for (let i = 0; i < count; i++) {
-      const idxF = (i / (count - 1)) * (pts.length - 1);
-      const i0 = Math.floor(idxF);
-      const i1 = Math.min(pts.length - 1, i0 + 1);
-      const frac = idxF - i0;
-      out.push(Vector3.Lerp(pts[i0], pts[i1], frac));
-    }
-    return out;
-  };
-
-  const transitPoints: Vector3[] = [
-    ...resample(esoPts, 28),             // 0..27   (~14%)
-    ...resample(stomachBuilt.centerline, 28).slice(1), // (~14%)
-    ...resample(duoPts, 20).slice(1),    // (~10%)
-    ...resample(siPts, 68).slice(1),     // (~34%)
-    ...resample(colonPts, 56).slice(1),  // (~28%)
-  ];
-  const transitPath = new Path3D(transitPoints);
-
-  // --- Interactive controls ---
-  const setStomachCutaway = (enabled: boolean) => {
-    stomachBuilt.fullMesh.isVisible = !enabled;
-    stomachBuilt.cutawayMesh.isVisible = enabled;
-    stomachBuilt.rugaeMesh.isVisible = enabled;
-    stomachBuilt.chymeMesh.isVisible = enabled;
-  };
-
-  const setLiverTransparent = (enabled: boolean) => {
-    materials.liver.alpha = enabled ? 0.34 : 1.0;
-    materials.liver.transparencyMode = enabled ? 2 : 0; // ALPHABLEND vs OPAQUE
-    materials.liver.needDepthPrePass = enabled;
-  };
-
-  // Gallbladder contraction animation (visibly shrinks & pulses emerald glow under CCK!)
-  const gbPivotPos = new Vector3(0.032, 0.112, 0.005);
-  const setGallbladderContraction = (amount01: number) => {
-    const squeeze = 1 - 0.34 * amount01;
-    gbBuilt.sacMesh.scaling.set(squeeze, 1 - 0.18 * amount01, squeeze);
-    // Keep sac anchored near neck pivot while contracting
-    const offsetScale = 1 - squeeze;
-    gbBuilt.sacMesh.position.set(
-      gbPivotPos.x * offsetScale * 0.25,
-      gbPivotPos.y * offsetScale * 0.08,
-      0
-    );
-    materials.gallbladder.emissiveColor.set(
-      0.04 * amount01,
-      0.34 * amount01,
-      0.18 * amount01
-    );
-    materials.bileDuct.emissiveColor.set(
-      0.04 * amount01,
-      0.42 * amount01,
-      0.22 * amount01
-    );
-  };
-
-  const setStomachChymeLevel = (level01: number, mealHexColor?: string) => {
-    const s = 0.25 + 0.85 * level01;
-    stomachBuilt.chymeMesh.scaling.set(s, 0.2 + 0.9 * level01, s);
-    stomachBuilt.chymeMesh.position.y = 0.092 + 0.015 * level01;
-    if (mealHexColor) {
-      const hex = mealHexColor.replace('#', '');
-      const r = parseInt(hex.slice(0, 2), 16) / 255;
-      const g = parseInt(hex.slice(2, 4), 16) / 255;
-      const b = parseInt(hex.slice(4, 6), 16) / 255;
-      materials.chyme.albedoColor.set(r, g, b);
-      materials.chyme.emissiveColor.set(r * 0.22, g * 0.22, b * 0.22);
+  // --- Skeleton visibility & ballistic damage pulse ---
+  let skeletonVisible = true;
+  const setSkeletonVisible = (visible: boolean) => {
+    skeletonVisible = visible;
+    for (const m of [...organMeshes.spine, ...organMeshes.ribcage]) {
+      // Hide from camera rendering while keeping isVisible=true so ballistic raycasting still respects bone density
+      m.layerMask = visible ? 0x0fffffff : 0;
     }
   };
 
-  let currentlyHighlighted: OrganId | null = null;
-  const organMatMap: Record<OrganId, typeof materials.stomach> = {
-    esophagus: materials.esophagus,
-    stomach: materials.stomach,
-    liver: materials.liver,
-    gallbladder: materials.gallbladder,
-    pancreas: materials.pancreas,
-    duodenum: materials.duodenum,
-    smallIntestine: materials.smallIntestine,
-    largeIntestine: materials.largeIntestine,
+  const organMatMap: Record<OrganId, PBRMaterial[]> = {
+    brain: [materials.brain],
+    heart: [materials.heart],
+    lungs: [materials.lungs],
+    aorta: [materials.aorta],
+    esophagus: [materials.esophagus],
+    stomach: [materials.stomach],
+    liver: [materials.liver],
+    gallbladder: [materials.gallbladder, materials.bileDuct],
+    spleen: [materials.spleen],
+    pancreas: [materials.pancreas],
+    duodenum: [materials.duodenum],
+    smallIntestine: [materials.smallIntestine],
+    largeIntestine: [materials.largeIntestine],
+    kidneys: [materials.kidneys],
+    spine: [materials.spine],
+    ribcage: [materials.ribcage],
   };
 
-  const highlightOrgan = (organId: OrganId | null) => {
-    if (currentlyHighlighted && currentlyHighlighted !== organId) {
-      if (currentlyHighlighted !== 'gallbladder') {
-        organMatMap[currentlyHighlighted].emissiveColor.set(0, 0, 0);
+  const damageStates = new Map<OrganId, OrganDamageLevel>();
+
+  const setOrganDamageState = (organId: OrganId, level: OrganDamageLevel) => {
+    const prev = damageStates.get(organId) ?? 'none';
+    // Never downgrade a direct hit to shockwave when accumulating multiple shots
+    if (prev === 'direct' && level === 'shockwave') return;
+    if (level === 'none') {
+      damageStates.delete(organId);
+      for (const mat of organMatMap[organId]) {
+        mat.emissiveColor.copyFrom(Color3.Black());
+      }
+    } else {
+      damageStates.set(organId, level);
+    }
+  };
+
+  const clearAllDamageHighlights = () => {
+    damageStates.clear();
+    for (const id of organIds) {
+      for (const mat of organMatMap[id]) {
+        mat.emissiveColor.copyFrom(Color3.Black());
       }
     }
-    currentlyHighlighted = organId;
-    if (organId && organId !== 'gallbladder') {
-      organMatMap[organId].emissiveColor.set(0.14, 0.26, 0.30);
+  };
+
+  const updateDamagePulse = (timeSec: number) => {
+    if (damageStates.size === 0) return;
+    const pulse = 0.55 + 0.45 * Math.sin(timeSec * 6.5);
+    const softPulse = 0.5 + 0.5 * Math.sin(timeSec * 4.2 + 1.1);
+
+    for (const [id, level] of damageStates.entries()) {
+      const mats = organMatMap[id];
+      if (!mats) continue;
+      for (const mat of mats) {
+        if (level === 'direct') {
+          // Vivid crimson-red alert pulse for direct ballistic perforation
+          mat.emissiveColor.set(0.95 * pulse, 0.08 * pulse, 0.08 * pulse);
+        } else if (level === 'shockwave') {
+          // Bright amber-orange pulse for temporary cavity shockwave contusion
+          mat.emissiveColor.set(0.92 * softPulse, 0.48 * softPulse, 0.04 * softPulse);
+        }
+      }
     }
   };
 
@@ -804,17 +1084,12 @@ export function buildGiOrgansRig(scene: Scene): BuiltOrgansRig {
     organRoot,
     organGroups,
     organMeshes,
+    allOrganMeshes,
     materials,
-    transitPath,
-    transitPoints,
-    bileDuctPath: gbBuilt.bileDuctPath,
-    pancreaticDuctPath: pancBuilt.pancreaticDuctPath,
-    stomachCenterLocal: new Vector3(-0.040, 0.118, 0.008),
-    duodenumEntryLocal: new Vector3(0.024, 0.066, -0.012),
-    setStomachCutaway,
-    setLiverTransparent,
-    setGallbladderContraction,
-    setStomachChymeLevel,
-    highlightOrgan,
+    setSkeletonVisible,
+    isSkeletonVisible: () => skeletonVisible,
+    setOrganDamageState,
+    clearAllDamageHighlights,
+    updateDamagePulse,
   };
 }

@@ -1,14 +1,51 @@
 export type OrganId =
+  | 'brain'
+  | 'heart'
+  | 'lungs'
+  | 'aorta'
   | 'esophagus'
   | 'stomach'
   | 'liver'
   | 'gallbladder'
+  | 'spleen'
   | 'pancreas'
   | 'duodenum'
   | 'smallIntestine'
-  | 'largeIntestine';
+  | 'largeIntestine'
+  | 'kidneys'
+  | 'spine'
+  | 'ribcage';
 
-export type MealPresetId = 'pork_leg_rice' | 'sticky_rice_sweet' | 'water';
+export type AnatomicalZoneId =
+  | 'head_face'
+  | 'neck'
+  | 'shoulder_left'
+  | 'shoulder_right'
+  | 'upper_arm_left'
+  | 'upper_arm_right'
+  | 'forearm_left'
+  | 'forearm_right'
+  | 'thorax_wall'
+  | 'abdomen_wall'
+  | 'pelvis_hip'
+  | 'thigh_left'
+  | 'thigh_right'
+  | 'lower_leg_left'
+  | 'lower_leg_right';
+
+export type WeaponId =
+  | 'glock19_fmj'
+  | 'glock19_jhp'
+  | 'colt_m1911'
+  | 'm4a1_556'
+  | 'm24_762'
+  | 'remington_870';
+
+export type WeaponCategory = 'pistol' | 'rifle' | 'shotgun';
+
+export type TriageLevel = 'green' | 'yellow' | 'red' | 'black';
+
+export type InteractionMode = 'orbit' | 'aim';
 
 export type CameraPreset = 'front' | 'right' | 'back' | 'iso';
 
@@ -35,117 +72,133 @@ export interface CalibrationConfig {
     transpyloric: number;
     umbilicus: number;
   };
-  perOrganOffsets: Record<OrganId, Vec3Config>;
+  perOrganOffsets: Partial<Record<OrganId, Vec3Config>>;
   hiddenMeshesByDefault: string[];
 }
 
-export interface MealPreset {
-  id: MealPresetId;
-  nameTh: string;
-  nameEn: string;
-  subtitleTh: string;
-  caloriesKcal: number;
-  /** Percentages summing to 100 for display / physiological weighting */
-  composition: {
-    carbs: number;
-    protein: number;
-    fat: number;
-    water: number;
-  };
-  /** Relative gastric emptying speed multiplier (>1 faster, <1 slower) */
-  gastricEmptyingRate: number;
-  /** Relative total transit duration in simulated minutes */
-  totalDurationMin: number;
-  /** Peak hormone responses (0..1) */
-  hormoneProfile: {
-    gastrinPeak: number;
-    hclPeak: number;
-    cckPeak: number;
-    secretinPeak: number;
-  };
-  /** Base stomach luminal pH at peak acid secretion */
-  peakAcidPh: number;
-  /** Initial buffering effect of food on gastric pH */
-  initialGastricPh: number;
-  /** Bolus tint color (hex) */
-  bolusColorHex: string;
+export interface WeaponSpec {
+  id: WeaponId;
+  name: string;
+  shortName: string;
+  caliber: string;
+  ammoTypeTh: string;
+  category: WeaponCategory;
+  /** Muzzle velocity in m/s */
+  muzzleVelocityMs: number;
+  /** Single projectile mass in grams (per pellet for shotgun) */
+  projectileMassGrams: number;
+  /** Total muzzle energy in Joules (sum of all pellets for shotgun) */
+  muzzleEnergyJ: number;
+  /** Velocity retention decay factor per meter (exponential drag approx) */
+  velocityDecayPerMeter: number;
+  /** Penetration depth in standard 10% ballistic gelatin (cm) at point-blank */
+  basePenetrationCm: number;
+  /** Permanent wound cavity diameter (mm) */
+  permanentCavityMm: number;
+  /** Temporary cavity shockwave radius (cm) for high-velocity cavitation */
+  temporaryCavityRadiusCm: number;
+  /** Number of projectiles per shot (1 or 8 for 00 buckshot) */
+  pelletCount: number;
+  /** Angular spread half-angle in degrees (mainly for shotgun) */
+  spreadDeg: number;
+  /** Whether projectile expands on impact (JHP) increasing drag/cavity */
+  expandsOnImpact: boolean;
+  /** Whether projectile tends to yaw/fragment at high velocity */
+  highVelocityYaw: boolean;
+  /** Summary description in Thai */
   summaryTh: string;
+  /** Accent color for tracers/UI */
+  accentHex: string;
 }
 
-export type GiSegmentId =
-  | 'esophagus'
-  | 'stomach'
-  | 'duodenum'
-  | 'smallIntestine'
-  | 'largeIntestine';
-
-export interface SegmentPhPoint {
-  segment: GiSegmentId;
-  labelTh: string;
-  labelEn: string;
-  normalizedPos: number; // 0..1 along chart
-  ph: number;
+export interface DistanceBallistics {
+  distanceMeters: number;
+  impactVelocityMs: number;
+  impactEnergyJ: number;
+  effectivePenetrationCm: number;
+  effectiveTempCavityCm: number;
+  effectiveSpreadDeg: number;
 }
 
-export interface PhysiologyState {
-  mealId: MealPresetId;
-  /** Overall normalized timeline progress 0..1 */
-  progress: number;
-  /** Simulated elapsed time in minutes */
-  elapsedMinutes: number;
-  /** Total duration in minutes */
-  totalMinutes: number;
-  /** Current active segment where bolus/chyme front sits */
-  activeSegment: GiSegmentId;
-  /** Normalized position along the 3D GI spline (0..1) */
-  bolusSplineT: number;
-  /** Active organ ID matching the current phase */
-  activeOrganId: OrganId;
-  /** Current local luminal pH at the bolus front */
-  currentPh: number;
-  /** Full GI pH curve across segments at current time */
-  phProfile: SegmentPhPoint[];
-  /** Hormone & secretion levels (0..1) */
-  hormones: {
-    gastrin: number;
-    hcl: number;
-    cck: number;
-    bileRelease: number;
-    gallbladderContraction: number;
-    secretin: number;
-    bicarbonate: number;
-  };
-  /** Peristalsis intensity (0..1) */
-  peristalsisIntensity: number;
-  /** Stomach fill ratio (0..1) for cutaway chyme pool */
-  stomachFillLevel: number;
-  /** Macronutrient digestion & absorption percentages (0..100) */
-  nutrients: {
-    carbsDigested: number;
-    carbsAbsorbed: number;
-    proteinDigested: number;
-    proteinAbsorbed: number;
-    fatDigested: number;
-    fatAbsorbed: number;
-    waterAbsorbed: number;
-  };
-  /** Dynamic narrative in Thai + English medical terms */
-  statusTitleTh: string;
-  statusDetailTh: string;
-}
-
-export interface OrganInfo {
+export interface OrganMedicalSpec {
   id: OrganId;
   nameTh: string;
   nameEn: string;
-  anatomicalZoneTh: string;
-  anatomicalZoneEn: string;
-  phRange: string;
-  keySecretions: string[];
-  hormones: string[];
-  functionsTh: string[];
-  clinicalPearlTh: string;
+  regionTh: string;
+  /** Penetration resistance multiplier relative to soft muscle (1.0 = muscle, >2.5 = dense bone) */
+  tissueResistance: number;
+  directTriage: TriageLevel;
+  shockwaveTriage: TriageLevel;
+  directPathophysiologyTh: string[];
+  shockwavePathophysiologyTh: string[];
+  survivalWindowDirectTh: string;
+  survivalWindowShockwaveTh: string;
+  firstAidAtlsTh: string[];
   accentColor: string;
+}
+
+export interface ZoneMedicalSpec {
+  id: AnatomicalZoneId;
+  nameTh: string;
+  nameEn: string;
+  majorVesselsTh: string;
+  boneRiskTh: string;
+  triage: TriageLevel;
+  pathophysiologyTh: string[];
+  survivalWindowTh: string;
+  firstAidAtlsTh: string[];
+}
+
+export interface OrganHitRecord {
+  organId: OrganId;
+  hitType: 'direct' | 'shockwave';
+  entryPoint: Vec3Config;
+  distanceFromRayCm: number;
+}
+
+export interface ProjectileResult {
+  pelletIndex: number;
+  hitCharacter: boolean;
+  entryPoint: Vec3Config | null;
+  entryNormal: Vec3Config | null;
+  exitPoint: Vec3Config | null;
+  exitNormal: Vec3Config | null;
+  endPoint: Vec3Config | null;
+  isThroughAndThrough: boolean;
+  isRetained: boolean;
+  penetrationUsedCm: number;
+  maxPenetrationCm: number;
+  organHits: OrganHitRecord[];
+  fallbackZone: AnatomicalZoneId | null;
+  hitMeshNames: string[];
+}
+
+export interface ForensicDistanceAssessment {
+  rangeClassTh: string;
+  entryWoundCharacteristicsTh: string;
+  hasSootOrBurns: boolean;
+}
+
+export interface ShotReport {
+  shotNumber: number;
+  timestampIso: string;
+  weapon: WeaponSpec;
+  ballistics: DistanceBallistics;
+  forensic: ForensicDistanceAssessment;
+  projectiles: ProjectileResult[];
+  pelletsHitCount: number;
+  throughAndThroughCount: number;
+  retainedCount: number;
+  directOrgans: OrganId[];
+  shockwaveOrgans: OrganId[];
+  zonesHit: AnatomicalZoneId[];
+  pathophysiologyTh: string[];
+  triageLevel: TriageLevel;
+  triageLabelTh: string;
+  survivalWindowTh: string;
+  firstAidAtlsTh: string[];
+  hitMeshNames: string[];
+  primaryHitWorldPos: Vec3Config | null;
 }
 
 export interface MeshLayerItem {
@@ -165,15 +218,27 @@ export interface OrganBoundEntry {
   size: [number, number, number];
 }
 
-export interface GiDebugApi {
+export interface DebugTelemetry {
+  lastMeshName: string;
+  lastOrganId: string;
+  lastWorldPoint: string;
+  lastHitSummary: string;
+  totalShots: number;
+  fps: number;
+  errors: string[];
+}
+
+export interface BallisticsDebugApi {
   setCameraPreset: (preset: CameraPreset) => void;
   setBackgroundPreset: (preset: BackgroundPreset) => void;
   setXRayMode: (enabled: boolean, opacity?: number) => void;
+  setSkeletonVisible: (visible: boolean) => void;
   setLandmarksVisible: (visible: boolean) => void;
-  setStomachCutaway: (enabled: boolean) => void;
-  setLiverTransparent: (enabled: boolean) => void;
-  setMeal: (mealId: MealPresetId) => void;
-  setProgress: (progress: number) => void;
+  setInteractionMode: (mode: InteractionMode) => void;
+  setWeapon: (weaponId: WeaponId) => void;
+  setDistance: (meters: number) => void;
+  fireAtScreenPoint: (clientX: number, clientY: number) => ShotReport | null;
+  resetShots: () => void;
   getOrganBoundsReport: () => {
     characterBounds: { min: number[]; max: number[]; size: number[] } | null;
     organRootTransform: CalibrationConfig['organRoot'];
@@ -183,6 +248,6 @@ export interface GiDebugApi {
 
 declare global {
   interface Window {
-    __GI_DEBUG__?: GiDebugApi;
+    __BALLISTICS_DEBUG__?: BallisticsDebugApi;
   }
 }
