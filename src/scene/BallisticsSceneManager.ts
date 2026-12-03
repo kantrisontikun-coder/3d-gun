@@ -78,6 +78,10 @@ export function loadStoredCalibration(charId: CharacterId = 'char1'): Calibratio
         ...defaults.perOrganOffsets,
         ...(parsed.perOrganOffsets || {}),
       },
+      perOrganScales: {
+        ...(defaults.perOrganScales || {}),
+        ...(parsed.perOrganScales || {}),
+      },
     };
   } catch {
     return defaults;
@@ -1040,19 +1044,15 @@ export class BallisticsSceneManager {
     this.organsRig.organRoot.rotation.set(rotation.x, rotation.y, rotation.z);
     this.organsRig.organRoot.scaling.set(scale.x, scale.y, scale.z);
 
-    // Apply independent brain scale so cranial anatomy fits each character's skull precisely
+    // Apply independent per-organ offsets and scales (resetting defaults so switching characters stays isolated)
     const bs = this.calibration.brainScale ?? { x: 1, y: 1, z: 1 };
-    const brainGrp = this.organsRig.organGroups.brain;
-    if (brainGrp) {
-      brainGrp.scaling.set(bs.x, bs.y, bs.z);
-    }
-
-    for (const [id, offset] of Object.entries(this.calibration.perOrganOffsets)) {
-      if (!offset) continue;
-      const grp = this.organsRig.organGroups[id as OrganId];
-      if (grp) {
-        grp.position.set(offset.x, offset.y, offset.z);
-      }
+    const scales = this.calibration.perOrganScales ?? {};
+    const offsets = this.calibration.perOrganOffsets ?? {};
+    for (const [id, grp] of Object.entries(this.organsRig.organGroups) as [OrganId, TransformNode][]) {
+      const off = offsets[id];
+      grp.position.set(off?.x ?? 0, off?.y ?? 0, off?.z ?? 0);
+      const sc = scales[id] ?? (id === 'brain' ? bs : undefined);
+      grp.scaling.set(sc?.x ?? 1, sc?.y ?? 1, sc?.z ?? 1);
     }
 
     this.landmarksRig?.updatePositions(

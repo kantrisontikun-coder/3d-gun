@@ -105,6 +105,8 @@ export class LivingAnatomyController {
   private readonly leftLungBasePos: Vector3;
   private readonly heartBasePos: Vector3;
   private readonly ribcageBasePos: Vector3;
+  private readonly heartBaseScale: Vector3;
+  private readonly ribcageBaseScale: Vector3;
 
   // Accumulated injury flags
   private rightLungInjured = false;
@@ -139,6 +141,8 @@ export class LivingAnatomyController {
     this.leftLungBasePos = this.leftLungMesh?.position.clone() ?? Vector3.Zero();
     this.heartBasePos = organsRig.organGroups.heart.position.clone();
     this.ribcageBasePos = organsRig.organGroups.ribcage.position.clone();
+    this.heartBaseScale = organsRig.organGroups.heart.scaling.clone();
+    this.ribcageBaseScale = organsRig.organGroups.ribcage.scaling.clone();
 
     // Shared materials
     this.matInternalBlood = new PBRMaterial('mat_internal_cavity_blood', scene);
@@ -321,7 +325,11 @@ export class LivingAnatomyController {
 
     // Apply subtle chest ribcage expansion around thoracic center (0, 0.24, 0)
     const ribGroup = this.organsRig.organGroups.ribcage;
-    ribGroup.scaling.set(ribBreathScale, 1 + breathWave * 0.01, ribBreathScale);
+    ribGroup.scaling.set(
+      this.ribcageBaseScale.x * ribBreathScale,
+      this.ribcageBaseScale.y * (1 + breathWave * 0.01),
+      this.ribcageBaseScale.z * ribBreathScale
+    );
     ribGroup.position.set(
       this.ribcageBasePos.x,
       this.ribcageBasePos.y + breathWave * 0.002,
@@ -392,12 +400,16 @@ export class LivingAnatomyController {
     const heartAmp = 0.048 * tamponadeDamping;
     const hs = 1 + rawBeat * heartAmp;
     const heartGroup = this.organsRig.organGroups.heart;
-    heartGroup.scaling.set(hs, hs, hs);
-    // Keep heart anchored around its centroid (-0.016, 0.238, 0.018)
+    heartGroup.scaling.set(
+      this.heartBaseScale.x * hs,
+      this.heartBaseScale.y * hs,
+      this.heartBaseScale.z * hs
+    );
+    // Keep heart anchored around its centroid (-0.016, 0.238, 0.018) in scaled space
     heartGroup.position.set(
-      this.heartBasePos.x + -0.016 * (1 - hs),
-      this.heartBasePos.y + 0.238 * (1 - hs),
-      this.heartBasePos.z + 0.018 * (1 - hs)
+      this.heartBasePos.x + -0.016 * this.heartBaseScale.x * (1 - hs),
+      this.heartBasePos.y + 0.238 * this.heartBaseScale.y * (1 - hs),
+      this.heartBasePos.z + 0.018 * this.heartBaseScale.z * (1 - hs)
     );
 
     if (this.cardiacTamponadeSeverity > 0.05) {
@@ -437,10 +449,12 @@ export class LivingAnatomyController {
     return { recommendedSkinPallor };
   }
 
-  /** Re-capture base organ offsets after calibration changes */
+  /** Re-capture base organ offsets & scales after calibration changes */
   syncBasePositionsFromCalibration(): void {
     this.heartBasePos.copyFrom(this.organsRig.organGroups.heart.position);
     this.ribcageBasePos.copyFrom(this.organsRig.organGroups.ribcage.position);
+    this.heartBaseScale.copyFrom(this.organsRig.organGroups.heart.scaling);
+    this.ribcageBaseScale.copyFrom(this.organsRig.organGroups.ribcage.scaling);
   }
 
   reset(): void {
@@ -460,9 +474,9 @@ export class LivingAnatomyController {
       this.leftLungMesh.scaling.set(1, 1, 1);
       this.leftLungMesh.position.copyFrom(this.leftLungBasePos);
     }
-    this.organsRig.organGroups.heart.scaling.set(1, 1, 1);
+    this.organsRig.organGroups.heart.scaling.copyFrom(this.heartBaseScale);
     this.organsRig.organGroups.heart.position.copyFrom(this.heartBasePos);
-    this.organsRig.organGroups.ribcage.scaling.set(1, 1, 1);
+    this.organsRig.organGroups.ribcage.scaling.copyFrom(this.ribcageBaseScale);
     this.organsRig.organGroups.ribcage.position.copyFrom(this.ribcageBasePos);
 
     this.pleuralFluidRight.setEnabled(false);

@@ -78,6 +78,7 @@ export interface CalibrationConfig {
     umbilicus: number;
   };
   perOrganOffsets: Partial<Record<OrganId, Vec3Config>>;
+  perOrganScales?: Partial<Record<OrganId, Vec3Config>>;
   hiddenMeshesByDefault: string[];
 }
 
