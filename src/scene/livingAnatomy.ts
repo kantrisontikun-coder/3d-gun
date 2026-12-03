@@ -316,15 +316,15 @@ export class LivingAnatomyController {
     }
     // Natural inhalation curve: smooth expansion, gentle exhale pause
     const breathWave = rr > 0 ? 0.5 + 0.5 * Math.sin(this.breathPhase) : 0;
-    const ribBreathScale = 1 + breathWave * 0.026;
-    const lungBreathScale = 1 + breathWave * 0.045;
+    const ribBreathScale = 1 + breathWave * 0.018;
+    const lungBreathScale = 1 + breathWave * 0.028;
 
     // Apply subtle chest ribcage expansion around thoracic center (0, 0.24, 0)
     const ribGroup = this.organsRig.organGroups.ribcage;
-    ribGroup.scaling.set(ribBreathScale, 1 + breathWave * 0.012, ribBreathScale);
+    ribGroup.scaling.set(ribBreathScale, 1 + breathWave * 0.01, ribBreathScale);
     ribGroup.position.set(
       this.ribcageBasePos.x,
-      this.ribcageBasePos.y + breathWave * 0.003,
+      this.ribcageBasePos.y + breathWave * 0.002,
       this.ribcageBasePos.z
     );
 
@@ -389,7 +389,7 @@ export class LivingAnatomyController {
     // Sharp systolic lub-dub pulse shape
     const rawBeat = hr > 0 ? Math.pow(Math.max(0, Math.sin(this.heartPhase)), 6) : 0;
     const tamponadeDamping = 1 - this.cardiacTamponadeSeverity * 0.72 * progress;
-    const heartAmp = 0.068 * tamponadeDamping;
+    const heartAmp = 0.048 * tamponadeDamping;
     const hs = 1 + rawBeat * heartAmp;
     const heartGroup = this.organsRig.organGroups.heart;
     heartGroup.scaling.set(hs, hs, hs);
