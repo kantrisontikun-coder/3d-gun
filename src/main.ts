@@ -44,6 +44,9 @@ async function bootstrap(): Promise<void> {
     onTimeLapseChanged: (state) => {
       hud?.syncTimeLapseUi(state);
     },
+    onGraphicsQualityChanged: (mode) => {
+      hud?.syncGraphicsQualityUi(mode);
+    },
     onCharacterChanged: (charId) => {
       hud?.syncCharacterUi(charId);
     },

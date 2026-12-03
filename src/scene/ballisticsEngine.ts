@@ -22,6 +22,7 @@ import {
 import { computeBallisticsAtDistance } from '../data/weapons';
 import type {
   BoneFragmentResult,
+  GraphicsQualityMode,
   OrganHitRecord,
   OrganId,
   ProjectileResult,
@@ -96,6 +97,8 @@ interface AnimatedPelletVisual {
   boneShards: BoneFragmentVisual[];
   snowstormMeshes: Mesh[];
   machConeMesh: Mesh | null;
+  entryRippleMesh: Mesh | null;
+  exitTentMesh: Mesh | null;
   yawStartFrac: number;
   organHits: OrganHitRecord[];
 }
@@ -103,6 +106,7 @@ interface AnimatedPelletVisual {
 interface ShotVisualRecord {
   shotNumber: number;
   root: TransformNode;
+  bodyRoot: TransformNode;
   pellets: AnimatedPelletVisual[];
   pins: PinItem[];
   progress: number; // 0..1
@@ -308,6 +312,7 @@ export class BallisticsEngine {
   private readonly glowLayer: GlowLayer;
   private readonly hooks: BallisticsEngineHooks;
   private readonly shotsRoot: TransformNode;
+  private readonly bodyShotsRoot: TransformNode;
   private readonly muzzleFlashLight: PointLight;
   private readonly pinsOverlayEl: HTMLDivElement;
 
@@ -315,6 +320,7 @@ export class BallisticsEngine {
   private readonly shotHistory: ShotReport[] = [];
   private shotCounter = 0;
   private slowMoSpeed: SlowMoSpeed = 'slow'; // Default 2.0s Slow-Mo so users see every phase clearly
+  private graphicsMode: GraphicsQualityMode = 'high';
   private pinsVisible = true;
   private flashTimer = 0;
   private autoXRayTriggeredForLatest = false;
@@ -338,19 +344,28 @@ export class BallisticsEngine {
   private readonly matBoneTrail: StandardMaterial;
   private readonly matLeadSnowstorm: StandardMaterial;
   private readonly matMachCone: StandardMaterial;
+  private readonly matSkinRipple: StandardMaterial;
+  private readonly matSkinTent: StandardMaterial;
 
   constructor(
     scene: Scene,
     organsRig: BuiltOrgansRig,
     glowLayer: GlowLayer,
-    hooks: BallisticsEngineHooks = {}
+    hooks: BallisticsEngineHooks = {},
+    subjectRig?: TransformNode
   ) {
     this.scene = scene;
     this.organsRig = organsRig;
     this.glowLayer = glowLayer;
     this.hooks = hooks;
 
+    // World-space shot root (air trails, bullet flight, airborne spatter)
     this.shotsRoot = new TransformNode('ballistics_shots_root', scene);
+    // Body-attached shot root parented to subjectRig so decals/channels/retained bullets lock 100% to recoil!
+    this.bodyShotsRoot = new TransformNode('ballistics_body_shots_root', scene);
+    if (subjectRig) {
+      this.bodyShotsRoot.parent = subjectRig;
+    }
 
     // Retina HTML overlay container for [เข้า] / [ออก] / [ฝังใน] pins
     const existingOverlay = document.getElementById('ballistics-pins-overlay');
@@ -462,6 +477,24 @@ export class BallisticsEngine {
     this.matMachCone.backFaceCulling = false;
     this.matMachCone.disableLighting = true;
     this.matMachCone.disableDepthWrite = true;
+
+    // Phase 4: Slow-Mo Skin Kinetic Ripple & Exit Skin Tenting materials
+    this.matSkinRipple = new StandardMaterial('mat_ballistics_skin_ripple', scene);
+    this.matSkinRipple.emissiveColor = new Color3(1.0, 0.62, 0.48);
+    this.matSkinRipple.diffuseColor = new Color3(1.0, 0.62, 0.48);
+    this.matSkinRipple.alpha = 0.34;
+    this.matSkinRipple.disableLighting = true;
+    this.matSkinRipple.disableDepthWrite = true;
+
+    this.matSkinTent = new StandardMaterial('mat_ballistics_skin_tent', scene);
+    this.matSkinTent.diffuseColor = new Color3(0.86, 0.52, 0.46);
+    this.matSkinTent.emissiveColor = new Color3(0.32, 0.08, 0.08);
+    this.matSkinTent.alpha = 0.56;
+    this.matSkinTent.backFaceCulling = false;
+  }
+
+  setGraphicsMode(mode: GraphicsQualityMode): void {
+    this.graphicsMode = mode;
   }
 
   setSlowMoSpeed(speed: SlowMoSpeed): void {
@@ -1384,6 +1417,9 @@ export class BallisticsEngine {
     const shotRoot = new TransformNode(`shot_visual_${report.shotNumber}`, this.scene);
     shotRoot.parent = this.shotsRoot;
 
+    const bodyShotRoot = new TransformNode(`shot_body_visual_${report.shotNumber}`, this.scene);
+    bodyShotRoot.parent = this.bodyShotsRoot;
+
     const pellets: AnimatedPelletVisual[] = [];
     const pins: PinItem[] = [];
     const weapon = report.weapon;
@@ -1414,7 +1450,14 @@ export class BallisticsEngine {
 
     const rangeTier = report.forensic.rangeTier;
     const isSupersonic = report.ballistics.impactVelocityMs > 343;
-    const maxDetailedPellets = weapon.ammoId === 'shotgun_birdshot' ? 10 : 12;
+    const maxDetailedPellets =
+      this.graphicsMode === 'smooth'
+        ? weapon.ammoId === 'shotgun_birdshot'
+          ? 6
+          : 8
+        : weapon.ammoId === 'shotgun_birdshot'
+          ? 10
+          : 12;
 
     hitProjectiles.forEach((proj, idx) => {
       const isDetailed = idx < maxDetailedPellets;
@@ -1449,7 +1492,7 @@ export class BallisticsEngine {
       const airDir = airVec.lengthSquared() > 1e-6 ? airVec.normalize() : tissueDir.clone();
       const exitOut = end.add(seg2Dir.scale(0.36));
 
-      // 1. Weapon-specific 3D Bullet
+      // 1. Weapon-specific 3D Bullet (world space)
       const { root: bulletRoot, core: bulletCore, jhpPetals } = this.buildBulletModel(
         weapon,
         `bullet_${report.shotNumber}_${proj.pelletIndex}`,
@@ -1460,7 +1503,7 @@ export class BallisticsEngine {
 
       // 1b. Faint Supersonic Mach Shock Cone (> 343 m/s) attached to primary projectile during air flight
       let machConeMesh: Mesh | null = null;
-      if (isSupersonic && idx === 0) {
+      if (isSupersonic && idx === 0 && this.graphicsMode === 'high') {
         machConeMesh = MeshBuilder.CreateCylinder(
           `mach_cone_${report.shotNumber}`,
           { diameterTop: 0.004, diameterBottom: 0.095, height: 0.14, tessellation: 14 },
@@ -1473,7 +1516,7 @@ export class BallisticsEngine {
         machConeMesh.isVisible = false;
       }
 
-      // 2. Crisp Air Flight Tracer Wake (shows trajectory from muzzle -> entry, especially shotgun cone!)
+      // 2. Crisp Air Flight Tracer Wake (world space)
       const airTracerMesh = MeshBuilder.CreateCylinder(
         `air_tracer_${report.shotNumber}_${proj.pelletIndex}`,
         { height: 1, diameterTop: 0.0028, diameterBottom: 0.0012, tessellation: 8 },
@@ -1485,13 +1528,13 @@ export class BallisticsEngine {
       airTracerMesh.isVisible = false;
       alignUpAxis(airTracerMesh, airDir);
 
-      // 3. Tapered Semi-Translucent Permanent Wound Channel (splits into 2 bent segments on bone deflection!)
+      // 3. Tapered Semi-Translucent Permanent Wound Channel (body-attached -> moves with subjectRig!)
       const channelMesh = this.buildTaperedChannelMesh(
         `channel_${report.shotNumber}_${proj.pelletIndex}`,
         weapon,
         deflectionPoint ? false : proj.isThroughAndThrough,
         deflectionPoint ? 1.4 : proj.exitToEntryRatio,
-        shotRoot
+        bodyShotRoot
       );
       channelMesh.position.copyFrom(entry);
       alignUpAxis(channelMesh, tissueDir);
@@ -1505,7 +1548,7 @@ export class BallisticsEngine {
           weapon,
           proj.isThroughAndThrough,
           proj.exitToEntryRatio,
-          shotRoot
+          bodyShotRoot
         );
         channelMesh2.position.copyFrom(deflectionPoint);
         alignUpAxis(channelMesh2, seg2Dir);
@@ -1513,9 +1556,9 @@ export class BallisticsEngine {
         channelMesh2.isVisible = false;
       }
 
-      // 4. Procedural Forensic Entry Wound Decal (4 distinct range tiers!)
+      // 4. Procedural Forensic Entry Wound Decal (body-attached -> moves with subjectRig!)
       const entryMarker = new TransformNode(`entry_mk_${report.shotNumber}_${proj.pelletIndex}`, this.scene);
-      entryMarker.parent = shotRoot;
+      entryMarker.parent = bodyShotRoot;
       const eNorm = proj.entryNormal
         ? new Vector3(proj.entryNormal.x, proj.entryNormal.y, proj.entryNormal.z).normalize()
         : tissueDir.scale(-1);
@@ -1554,8 +1597,24 @@ export class BallisticsEngine {
       }
       entryMarker.setEnabled(false);
 
+      // 4b. Phase 4 Slow-Mo Skin Kinetic Ripple at Entry (High graphics mode only)
+      let entryRippleMesh: Mesh | null = null;
+      if (this.graphicsMode === 'high' && idx === 0) {
+        entryRippleMesh = MeshBuilder.CreateTorus(
+          `entry_ripple_${report.shotNumber}`,
+          { diameter: 0.036, thickness: 0.0032, tessellation: 24 },
+          this.scene
+        );
+        entryRippleMesh.material = this.matSkinRipple;
+        entryRippleMesh.parent = entryMarker;
+        entryRippleMesh.position.y = 0.0025;
+        entryRippleMesh.isPickable = false;
+        entryRippleMesh.isVisible = false;
+      }
+
       // 5. Exit Wound Decal + Post-Exit Tail + Blood Spray OR Deformed Retained Bullet
       let exitMarker: TransformNode | null = null;
+      let exitTentMesh: Mesh | null = null;
       let postExitTailMesh: Mesh | null = null;
       let retainedMarker: TransformNode | null = null;
       let retainedBeacon: Mesh | null = null;
@@ -1565,7 +1624,7 @@ export class BallisticsEngine {
 
       if (proj.isThroughAndThrough && proj.exitPoint && isDetailed) {
         exitMarker = new TransformNode(`exit_mk_${report.shotNumber}_${proj.pelletIndex}`, this.scene);
-        exitMarker.parent = shotRoot;
+        exitMarker.parent = bodyShotRoot;
         const xNorm = proj.exitNormal
           ? new Vector3(proj.exitNormal.x, proj.exitNormal.y, proj.exitNormal.z).normalize()
           : seg2Dir.clone();
@@ -1585,7 +1644,27 @@ export class BallisticsEngine {
         exitDisc.isPickable = false;
         exitMarker.setEnabled(false);
 
-        // Post-Exit Trajectory Tail (~32 cm flying into air behind exit skin along seg2Dir!)
+        // 5a. Phase 4 Slow-Mo Skin Tenting bulge right before exit rupture (High graphics mode only)
+        if (this.graphicsMode === 'high' && idx === 0) {
+          exitTentMesh = MeshBuilder.CreateCylinder(
+            `exit_tent_${report.shotNumber}`,
+            {
+              height: 0.022,
+              diameterTop: 0.005,
+              diameterBottom: Math.max(0.036, exitDiam * 0.92),
+              tessellation: 16,
+            },
+            this.scene
+          );
+          exitTentMesh.material = this.matSkinTent;
+          exitTentMesh.parent = bodyShotRoot;
+          exitTentMesh.position.copyFrom(end).addInPlace(xNorm.scale(0.004));
+          alignUpAxis(exitTentMesh, xNorm);
+          exitTentMesh.isPickable = false;
+          exitTentMesh.isVisible = false;
+        }
+
+        // Post-Exit Trajectory Tail (world space)
         postExitTailMesh = MeshBuilder.CreateCylinder(
           `post_exit_tail_${report.shotNumber}_${proj.pelletIndex}`,
           { height: 1, diameterTop: 0.0018, diameterBottom: 0.0052, tessellation: 10 },
@@ -1598,12 +1677,13 @@ export class BallisticsEngine {
         alignUpAxis(postExitTailMesh, seg2Dir);
         postExitTailMesh.isVisible = false;
 
-        // Post-exit outward blood/tissue mist spray droplets (capped to first 3 pellets for mobile FPS)
-        if (idx < 3) {
+        // Post-exit outward blood/tissue mist spray droplets (world space, capped for mobile FPS)
+        if (idx < (this.graphicsMode === 'smooth' ? 1 : 3)) {
           const refUp = Math.abs(seg2Dir.y) > 0.9 ? new Vector3(1, 0, 0) : Vector3.Up();
           const spRight = Vector3.Cross(refUp, seg2Dir).normalize();
           const spUp = Vector3.Cross(seg2Dir, spRight).normalize();
-          const dropletCount = weapon.category === 'rifle' || weapon.isSlug ? 10 : 6;
+          const baseDrops = weapon.category === 'rifle' || weapon.isSlug ? 10 : 6;
+          const dropletCount = this.graphicsMode === 'smooth' ? Math.max(3, Math.floor(baseDrops / 2)) : baseDrops;
           for (let d = 0; d < dropletCount; d++) {
             const ang = (d / dropletCount) * Math.PI * 2 + d * 0.4;
             const spread = 0.14 + (d % 4) * 0.11;
@@ -1624,9 +1704,9 @@ export class BallisticsEngine {
           }
         }
       } else if (proj.isRetained && isDetailed) {
-        // Deformed / Mushroomed Retained Bullet embedded at exact stopping point + subtle beacon ring
+        // Deformed / Mushroomed Retained Bullet embedded at exact stopping point (body-attached!)
         retainedMarker = new TransformNode(`retained_mk_${report.shotNumber}_${proj.pelletIndex}`, this.scene);
-        retainedMarker.parent = shotRoot;
+        retainedMarker.parent = bodyShotRoot;
         retainedMarker.position.copyFrom(end);
         alignUpAxis(retainedMarker, seg2Dir);
 
@@ -1656,7 +1736,7 @@ export class BallisticsEngine {
         retainedMarker.setEnabled(false);
       }
 
-      // 5b. Secondary Bone Fragment Shards (2–3 jagged ivory shards ejected from bone impact!)
+      // 5b. Secondary Bone Fragment Shards (body-attached!)
       if (isDetailed) {
         proj.boneFragments.forEach((frag, fIdx) => {
           const fOrig = new Vector3(frag.origin.x, frag.origin.y, frag.origin.z);
@@ -1671,7 +1751,7 @@ export class BallisticsEngine {
             this.scene
           );
           shardMesh.material = this.matBoneShard;
-          shardMesh.parent = shotRoot;
+          shardMesh.parent = bodyShotRoot;
           shardMesh.isPickable = false;
           shardMesh.isVisible = false;
           shardMesh.position.copyFrom(fOrig);
@@ -1683,7 +1763,7 @@ export class BallisticsEngine {
             this.scene
           );
           trailMesh.material = this.matBoneTrail;
-          trailMesh.parent = shotRoot;
+          trailMesh.parent = bodyShotRoot;
           trailMesh.isPickable = false;
           trailMesh.isVisible = false;
           trailMesh.position.copyFrom(fOrig);
@@ -1700,12 +1780,13 @@ export class BallisticsEngine {
         });
       }
 
-      // 5c. Lead Snowstorm Metallic Micro-Fragments (Frangible/RIP, Rifle FMJ/SP, 12G Slug — crisp in X-Ray!)
+      // 5c. Lead Snowstorm Metallic Micro-Fragments (body-attached!)
       if (weapon.fragmentsOnImpact && idx === 0) {
         const refUp = Math.abs(tissueDir.y) > 0.9 ? new Vector3(1, 0, 0) : Vector3.Up();
         const sRight = Vector3.Cross(refUp, tissueDir).normalize();
         const sUp = Vector3.Cross(tissueDir, sRight).normalize();
-        const fleckCount = weapon.ammoId === 'pistol_frangible' ? 10 : 7;
+        const rawCount = weapon.ammoId === 'pistol_frangible' ? 10 : 7;
+        const fleckCount = this.graphicsMode === 'smooth' ? Math.max(4, Math.floor(rawCount / 2)) : rawCount;
         for (let k = 0; k < fleckCount; k++) {
           const fracAlong =
             weapon.ammoId === 'pistol_frangible'
@@ -1723,7 +1804,7 @@ export class BallisticsEngine {
             this.scene
           );
           fleck.material = this.matLeadSnowstorm;
-          fleck.parent = shotRoot;
+          fleck.parent = bodyShotRoot;
           fleck.isPickable = false;
           fleck.isVisible = false;
           fleck.position.copyFrom(pos);
@@ -1733,7 +1814,7 @@ export class BallisticsEngine {
         }
       }
 
-      // 6. Real-Time Rifle / Slug Temporary Cavity Shockwave Mesh
+      // 6. Real-Time Rifle / Slug Temporary Cavity Shockwave Mesh (body-attached!)
       let tempCavityMesh: Mesh | null = null;
       const tempCavityTargetRadius = report.ballistics.effectiveTempCavityCm / 100;
       const tempCavityHalfLen = Math.max(0.032, channelLength * 0.48);
@@ -1745,7 +1826,7 @@ export class BallisticsEngine {
           this.scene
         );
         tempCavityMesh.material = this.matTempCavity;
-        tempCavityMesh.parent = shotRoot;
+        tempCavityMesh.parent = bodyShotRoot;
         tempCavityMesh.isPickable = false;
         tempCavityMesh.position.copyFrom(Vector3.Lerp(entry, end, 0.5));
         alignUpAxis(tempCavityMesh, tissueDir);
@@ -1814,6 +1895,8 @@ export class BallisticsEngine {
         boneShards,
         snowstormMeshes,
         machConeMesh,
+        entryRippleMesh,
+        exitTentMesh,
         yawStartFrac,
         organHits: proj.organHits,
       });
@@ -1822,6 +1905,7 @@ export class BallisticsEngine {
     const record: ShotVisualRecord = {
       shotNumber: report.shotNumber,
       root: shotRoot,
+      bodyRoot: bodyShotRoot,
       pellets,
       pins,
       progress: 0,
@@ -1892,6 +1976,8 @@ export class BallisticsEngine {
         p.airTracerMesh.position.copyFrom(Vector3.Lerp(p.muzzleOrigin, curPos, 0.5));
 
         p.entryMarker.setEnabled(false);
+        if (p.entryRippleMesh) p.entryRippleMesh.isVisible = false;
+        if (p.exitTentMesh) p.exitTentMesh.isVisible = false;
         p.channelMesh.isVisible = false;
         if (p.channelMesh2) p.channelMesh2.isVisible = false;
         p.exitMarker?.setEnabled(false);
@@ -1909,6 +1995,30 @@ export class BallisticsEngine {
         const t = (u - 0.35) / 0.50;
         const easedT = p.isRetained ? 1 - Math.pow(1 - t, 1.55) : t;
         if (p.machConeMesh) p.machConeMesh.isVisible = false;
+
+        // Phase 4: Slow-Mo Entry Skin Kinetic Ripple (u in 0.35..0.54)
+        if (p.entryRippleMesh) {
+          const rippleU = (u - 0.35) / 0.19;
+          if (rippleU > 0 && rippleU < 1) {
+            p.entryRippleMesh.isVisible = true;
+            const rs = 0.4 + rippleU * 2.4;
+            p.entryRippleMesh.scaling.set(rs, 1, rs);
+            p.entryRippleMesh.visibility = 1 - rippleU;
+          } else {
+            p.entryRippleMesh.isVisible = false;
+          }
+        }
+
+        // Phase 4: Slow-Mo Exit Skin Tenting bulge right before exit rupture (u in 0.74..0.85)
+        if (p.exitTentMesh) {
+          const tentU = (u - 0.74) / 0.11;
+          if (tentU > 0 && tentU <= 1) {
+            p.exitTentMesh.isVisible = true;
+            p.exitTentMesh.scaling.set(0.7 + 0.4 * tentU, 0.25 + 1.25 * tentU, 0.7 + 0.4 * tentU);
+          } else {
+            p.exitTentMesh.isVisible = false;
+          }
+        }
 
         let curPos: Vector3;
         let curDir: Vector3;
@@ -2005,6 +2115,8 @@ export class BallisticsEngine {
         // PHASE 3: Terminal Exit OR Embedded Retained Bullet
         const t = (u - 0.85) / 0.15;
         if (p.machConeMesh) p.machConeMesh.isVisible = false;
+        if (p.entryRippleMesh) p.entryRippleMesh.isVisible = false;
+        if (p.exitTentMesh) p.exitTentMesh.isVisible = false;
         p.entryMarker.setEnabled(true);
         if (p.deflectionPoint && p.channelMesh2) {
           p.channelMesh.isVisible = true;
@@ -2088,11 +2200,17 @@ export class BallisticsEngine {
           this.glowLayer.removeIncludedOnlyMesh(childMesh);
         }
       }
+      for (const childMesh of sv.bodyRoot.getChildMeshes(false)) {
+        if (childMesh instanceof Mesh) {
+          this.glowLayer.removeIncludedOnlyMesh(childMesh);
+        }
+      }
       for (const pin of sv.pins) {
         pin.el.remove();
       }
       // Dispose shot geometries/nodes ONLY (shared materials remain intact!)
       sv.root.dispose(false, false);
+      sv.bodyRoot.dispose(false, false);
     }
     this.shotVisuals.length = 0;
     this.shotHistory.length = 0;

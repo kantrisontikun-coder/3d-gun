@@ -10,6 +10,7 @@ import type {
   CameraPreset,
   CharacterId,
   DebugTelemetry,
+  GraphicsQualityMode,
   InteractionMode,
   OrganId,
   ReplayScrubberState,
@@ -191,6 +192,14 @@ export class BallisticsHudController {
               <button type="button" class="btn speed-btn" data-speed="normal">ปกติ 0.4s</button>
               <button type="button" class="btn speed-btn active" data-speed="slow">Slow 2.0s</button>
               <button type="button" class="btn speed-btn" data-speed="ultra">Ultra 4.0s</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <span class="section-label">โหมดกราฟิก (Graphics Mode)</span>
+            <div class="segmented-group char-group" role="group" aria-label="โหมดกราฟิก">
+              <button type="button" class="btn gfx-btn active" data-gfx="high">✨ สมจริง (High)</button>
+              <button type="button" class="btn gfx-btn" data-gfx="smooth">⚡ ลื่นไหล (Smooth)</button>
             </div>
           </div>
 
@@ -647,6 +656,19 @@ export class BallisticsHudController {
         const speed = btn.dataset.speed as SlowMoSpeed;
         this.sceneManager.setSlowMoSpeed(speed);
         this.showToast(`ความเร็วภาพช้า: ${SPEED_SHORT_LABEL[speed]}`);
+      });
+    });
+
+    // Graphics Mode selector inside Menu (สมจริง / ลื่นไหล)
+    this.root.querySelectorAll<HTMLButtonElement>('.gfx-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.gfx as GraphicsQualityMode;
+        this.sceneManager.setGraphicsQuality(mode);
+        this.showToast(
+          mode === 'high'
+            ? 'โหมดกราฟิก: สมจริง (High — เอฟเฟกต์ครบ)'
+            : 'โหมดกราฟิก: ลื่นไหล (Smooth — ประหยัด GPU มือถือ)'
+        );
       });
     });
 
@@ -1114,6 +1136,12 @@ export class BallisticsHudController {
       monEl.innerHTML = this.renderTraumaMonitorHtml(state.vitals.timeframeMin, state.minutes);
       this.bindTraumaMonitorButtons();
     }
+  }
+
+  syncGraphicsQualityUi(mode: GraphicsQualityMode): void {
+    this.root.querySelectorAll<HTMLButtonElement>('.gfx-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.gfx === mode);
+    });
   }
 
   syncBackgroundUi(preset: BackgroundPreset): void {

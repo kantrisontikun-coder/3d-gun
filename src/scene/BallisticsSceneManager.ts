@@ -46,6 +46,7 @@ import { BallisticsEngine } from './ballisticsEngine';
 import { BloodSimulationSystem } from './bloodSystem';
 import { loadCharacterModel, type LoadedCharacter } from './characterLoader';
 import { AnatomicalLandmarksRig } from './landmarks';
+import { LivingAnatomyController } from './livingAnatomy';
 import { buildFullBodyOrgansRig, type BuiltOrgansRig } from './organBuilder';
 import { WeaponRigController } from './weaponBuilder';
 
@@ -109,6 +110,7 @@ export interface BallisticsSceneCallbacks {
   onPinsChanged?: (visible: boolean) => void;
   onScrubberChanged?: (state: ReplayScrubberState) => void;
   onTimeLapseChanged?: (state: TimeLapseState) => void;
+  onGraphicsQualityChanged?: (mode: GraphicsQualityMode) => void;
   onCharacterChanged?: (charId: CharacterId) => void;
   onBackgroundChanged?: (preset: BackgroundPreset) => void;
   onModeChanged?: (mode: InteractionMode) => void;
@@ -132,6 +134,7 @@ export class BallisticsSceneManager {
   private organsRig: BuiltOrgansRig | null = null;
   private ballistics: BallisticsEngine | null = null;
   private bloodSystem: BloodSimulationSystem | null = null;
+  private livingAnatomy: LivingAnatomyController | null = null;
   private landmarksRig: AnatomicalLandmarksRig | null = null;
   private weaponRig: WeaponRigController | null = null;
 
@@ -147,6 +150,16 @@ export class BallisticsSceneManager {
   private timeLapseMinutes = 0;
   private timeLapsePlaying = false;
   private graphicsQuality: GraphicsQualityMode = 'high';
+
+  // Phase 4: Safe Unified Kinetic Impact Recoil & Shudder on subjectRig
+  private readonly recoilPos = Vector3.Zero();
+  private readonly recoilVel = Vector3.Zero();
+  private recoilRotX = 0;
+  private recoilRotZ = 0;
+  private recoilRotVelX = 0;
+  private recoilRotVelZ = 0;
+  private shudderTimer = 0;
+  private shudderAmp = 0;
 
   private camLerpTarget: { alpha: number; beta: number; radius: number; target: Vector3 } | null = null;
   private elapsedTotalSec = 0;
@@ -406,21 +419,32 @@ export class BallisticsSceneManager {
 
     this.organsRig = buildFullBodyOrgansRig(this.scene);
     this.organsRig.organRoot.parent = this.subjectRig;
-    this.ballistics = new BallisticsEngine(this.scene, this.organsRig, this.glowLayer, {
-      onPenetrationAutoXRay: () => {
-        const xray = this.getXRayState();
-        if (!xray.enabled) {
-          this.setXRayMode(true, Math.max(0.26, xray.opacity));
-        }
+    this.ballistics = new BallisticsEngine(
+      this.scene,
+      this.organsRig,
+      this.glowLayer,
+      {
+        onPenetrationAutoXRay: () => {
+          const xray = this.getXRayState();
+          if (!xray.enabled) {
+            this.setXRayMode(true, Math.max(0.26, xray.opacity));
+          }
+        },
+        onScrubberStateChanged: (state) => {
+          this.callbacks.onScrubberChanged?.(state);
+        },
       },
-      onScrubberStateChanged: (state) => {
-        this.callbacks.onScrubberChanged?.(state);
-      },
-    });
+      this.subjectRig
+    );
     this.bloodSystem = new BloodSimulationSystem(
       this.scene,
       this.subjectRig,
       (meshName) => this.resolveSurfaceType(meshName)
+    );
+    this.livingAnatomy = new LivingAnatomyController(
+      this.scene,
+      this.organsRig,
+      this.subjectRig
     );
     this.landmarksRig = new AnatomicalLandmarksRig(
       this.scene,
@@ -481,6 +505,85 @@ export class BallisticsSceneManager {
     this.callbacks.onCharacterChanged?.(charId);
   }
 
+  private triggerSubjectRecoil(report: ShotReport, rayDir: Vector3): void {
+    // Momentum in N*s (mass_kg * velocity_m_s * effective pellets)
+    const effectivePellets = Math.min(report.pelletsHitCount || 1, 10);
+    const momentumNs =
+      (report.weapon.projectileMassGrams / 1000) *
+      report.ballistics.impactVelocityMs *
+      effectivePellets;
+    // Normalized impulse: 9mm ~0.35, 5.56 ~0.48, 7.62 ~0.82, 12G Buck/Slug ~1.0
+    const impulse = Math.max(0.28, Math.min(1.0, momentumNs / 11.5));
+
+    const horiz = new Vector3(rayDir.x, 0, rayDir.z);
+    if (horiz.lengthSquared() < 1e-4) {
+      horiz.set(0, 0, -1);
+    } else {
+      horiz.normalize();
+    }
+
+    // Spring-damped knockback velocity on subjectRig (moves character + organs + body-attached decals together!)
+    const pushSpeed = 0.08 + impulse * 0.22;
+    this.recoilVel.addInPlace(horiz.scale(pushSpeed));
+
+    // Subtle upper-body tilt away from impact direction (clamped cleanly so feet stay near floor)
+    const hitY = report.primaryHitWorldPos?.y ?? 1.1;
+    const heightLeverage = Math.max(0.35, Math.min(1.15, (hitY - 0.55) / 0.85));
+    const tiltStrength = (0.18 + impulse * 0.44) * heightLeverage;
+    this.recoilRotVelX += horiz.z * tiltStrength;
+    this.recoilRotVelZ -= horiz.x * tiltStrength;
+
+    // Brief high-frequency kinetic micro-shudder
+    this.shudderTimer = 0.24 + impulse * 0.14;
+    this.shudderAmp = 0.0022 + impulse * 0.0045;
+  }
+
+  private resetSubjectRecoil(): void {
+    this.recoilPos.set(0, 0, 0);
+    this.recoilVel.set(0, 0, 0);
+    this.recoilRotX = 0;
+    this.recoilRotZ = 0;
+    this.recoilRotVelX = 0;
+    this.recoilRotVelZ = 0;
+    this.shudderTimer = 0;
+    this.shudderAmp = 0;
+    this.subjectRig.position.set(0, 0, 0);
+    this.subjectRig.rotation.set(0, 0, 0);
+  }
+
+  private updateSubjectRecoil(dt: number): void {
+    const stiffness = 135;
+    const damping = 18;
+
+    // Translational spring back to (0, 0, 0)
+    const ax = -stiffness * this.recoilPos.x - damping * this.recoilVel.x;
+    const az = -stiffness * this.recoilPos.z - damping * this.recoilVel.z;
+    this.recoilVel.x += ax * dt;
+    this.recoilVel.z += az * dt;
+    this.recoilPos.x = Math.max(-0.032, Math.min(0.032, this.recoilPos.x + this.recoilVel.x * dt));
+    this.recoilPos.z = Math.max(-0.032, Math.min(0.032, this.recoilPos.z + this.recoilVel.z * dt));
+
+    // Rotational spring back to (0, 0)
+    const arx = -stiffness * this.recoilRotX - damping * this.recoilRotVelX;
+    const arz = -stiffness * this.recoilRotZ - damping * this.recoilRotVelZ;
+    this.recoilRotVelX += arx * dt;
+    this.recoilRotVelZ += arz * dt;
+    this.recoilRotX = Math.max(-0.06, Math.min(0.06, this.recoilRotX + this.recoilRotVelX * dt));
+    this.recoilRotZ = Math.max(-0.06, Math.min(0.06, this.recoilRotZ + this.recoilRotVelZ * dt));
+
+    let sx = 0;
+    let sz = 0;
+    if (this.shudderTimer > 0) {
+      this.shudderTimer = Math.max(0, this.shudderTimer - dt);
+      const decay = this.shudderTimer / 0.35;
+      sx = Math.sin(this.elapsedTotalSec * 78) * this.shudderAmp * decay;
+      sz = Math.cos(this.elapsedTotalSec * 64) * this.shudderAmp * decay;
+    }
+
+    this.subjectRig.position.set(this.recoilPos.x + sx, 0, this.recoilPos.z + sz);
+    this.subjectRig.rotation.set(this.recoilRotX, 0, this.recoilRotZ);
+  }
+
   startRenderLoop(): void {
     let fpsAccum = 0;
     let fpsFrames = 0;
@@ -519,16 +622,22 @@ export class BallisticsSceneManager {
       if (this.timeLapsePlaying && this.vitals.getTotalShots() > 0) {
         this.timeLapseMinutes = Math.min(30, this.timeLapseMinutes + dt * 5.0);
         this.bloodSystem?.setTimeLapseMinutes(this.timeLapseMinutes);
+        this.livingAnatomy?.setTimeLapseMinutes(this.timeLapseMinutes);
         if (this.timeLapseMinutes >= 30) {
           this.timeLapsePlaying = false;
         }
         this.emitTimeLapseState();
       }
 
+      this.updateSubjectRecoil(dt);
       const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
       this.weaponRig?.update(this.camera, dt, this.camera.target);
       this.ballistics?.update(dt, this.elapsedTotalSec);
       this.bloodSystem?.update(dt, liveVitals);
+      if (this.livingAnatomy) {
+        const { recommendedSkinPallor } = this.livingAnatomy.update(dt, liveVitals);
+        this.character?.setSkinPallor(recommendedSkinPallor);
+      }
       this.scene.render();
       this.landmarksRig?.updateScreenLabels(this.camera, this.canvas);
       this.ballistics?.updateScreenPins(this.camera, this.canvas);
@@ -607,9 +716,11 @@ export class BallisticsSceneManager {
       return null;
     }
 
-    // Record cumulative trauma & bleeding for ATLS Vitals Monitor + 3D Blood Simulation
+    // Record cumulative trauma, 3D Blood Simulation, Living Anatomy pathology & Kinetic Subject Recoil
     this.vitals.recordShot(report);
     this.bloodSystem?.recordShotBlood(report);
+    this.livingAnatomy?.recordShotPathology(report);
+    this.triggerSubjectRecoil(report, ray.direction);
     this.emitTimeLapseState();
 
     // Play procedural Web Audio gunshot & 3D weapon recoil/muzzle flash/shell ejection
@@ -653,9 +764,14 @@ export class BallisticsSceneManager {
   setTimeLapseMinutes(minutes: number): void {
     this.timeLapseMinutes = Math.max(0, Math.min(30, minutes));
     this.bloodSystem?.setTimeLapseMinutes(this.timeLapseMinutes);
-    // Immediately reflect blood pool growth even in non-looped debug screenshots
+    this.livingAnatomy?.setTimeLapseMinutes(this.timeLapseMinutes);
+    // Immediately reflect blood pool growth, lung collapse, fluids & skin pallor even in static frames
     const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
     this.bloodSystem?.update(0.5, liveVitals);
+    if (this.livingAnatomy) {
+      const { recommendedSkinPallor } = this.livingAnatomy.update(0.016, liveVitals);
+      this.character?.setSkinPallor(recommendedSkinPallor);
+    }
     this.emitTimeLapseState();
   }
 
@@ -663,6 +779,7 @@ export class BallisticsSceneManager {
     if (playing && this.timeLapseMinutes >= 29.8) {
       this.timeLapseMinutes = 0;
       this.bloodSystem?.setTimeLapseMinutes(0);
+      this.livingAnatomy?.setTimeLapseMinutes(0);
     }
     this.timeLapsePlaying = playing;
     this.emitTimeLapseState();
@@ -683,8 +800,10 @@ export class BallisticsSceneManager {
   setGraphicsQuality(mode: GraphicsQualityMode): void {
     this.graphicsQuality = mode;
     this.bloodSystem?.setGraphicsMode(mode);
+    this.ballistics?.setGraphicsMode(mode);
     this.glowLayer.blurKernelSize = mode === 'smooth' ? 14 : 28;
     this.glowLayer.intensity = mode === 'smooth' ? 0.55 : 0.9;
+    this.callbacks.onGraphicsQualityChanged?.(mode);
   }
 
   getGraphicsQuality(): GraphicsQualityMode {
@@ -754,6 +873,9 @@ export class BallisticsSceneManager {
   resetAllShots(): void {
     this.ballistics?.clearAllShots();
     this.bloodSystem?.clearAll();
+    this.livingAnatomy?.reset();
+    this.character?.setSkinPallor(0);
+    this.resetSubjectRecoil();
     this.weaponRig?.clearShells();
     this.vitals.reset();
     this.timeLapseMinutes = 0;
@@ -918,6 +1040,7 @@ export class BallisticsSceneManager {
       this.calibration.landmarksNormalizedY,
       this.calibration.organRoot.position.z
     );
+    this.livingAnatomy?.syncBasePositionsFromCalibration();
   }
 
   resetCalibration(): CalibrationConfig {
