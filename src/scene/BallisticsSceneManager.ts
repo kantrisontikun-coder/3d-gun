@@ -27,6 +27,7 @@ import type {
   CharacterId,
   CharacterProfileConfig,
   DebugTelemetry,
+  GraphicsQualityMode,
   InteractionMode,
   MeshLayerItem,
   OrganBoundEntry,
@@ -34,12 +35,15 @@ import type {
   ReplayScrubberState,
   ShotReport,
   SlowMoSpeed,
+  SurfaceType,
+  TimeLapseState,
   VitalsSnapshot,
   VitalsTimeframeMin,
   WeaponId,
   WeaponSpec,
 } from '../types';
 import { BallisticsEngine } from './ballisticsEngine';
+import { BloodSimulationSystem } from './bloodSystem';
 import { loadCharacterModel, type LoadedCharacter } from './characterLoader';
 import { AnatomicalLandmarksRig } from './landmarks';
 import { buildFullBodyOrgansRig, type BuiltOrgansRig } from './organBuilder';
@@ -104,6 +108,7 @@ export interface BallisticsSceneCallbacks {
   onLandmarksChanged?: (visible: boolean) => void;
   onPinsChanged?: (visible: boolean) => void;
   onScrubberChanged?: (state: ReplayScrubberState) => void;
+  onTimeLapseChanged?: (state: TimeLapseState) => void;
   onCharacterChanged?: (charId: CharacterId) => void;
   onBackgroundChanged?: (preset: BackgroundPreset) => void;
   onModeChanged?: (mode: InteractionMode) => void;
@@ -126,6 +131,7 @@ export class BallisticsSceneManager {
   private character: LoadedCharacter | null = null;
   private organsRig: BuiltOrgansRig | null = null;
   private ballistics: BallisticsEngine | null = null;
+  private bloodSystem: BloodSimulationSystem | null = null;
   private landmarksRig: AnatomicalLandmarksRig | null = null;
   private weaponRig: WeaponRigController | null = null;
 
@@ -138,6 +144,9 @@ export class BallisticsSceneManager {
   private activeWeaponId: WeaponId = 'glock19_fmj';
   private activeAmmoId: AmmoTypeId = 'pistol_fmj';
   private firingDistanceMeters = 5;
+  private timeLapseMinutes = 0;
+  private timeLapsePlaying = false;
+  private graphicsQuality: GraphicsQualityMode = 'high';
 
   private camLerpTarget: { alpha: number; beta: number; radius: number; target: Vector3 } | null = null;
   private elapsedTotalSec = 0;
@@ -408,6 +417,11 @@ export class BallisticsSceneManager {
         this.callbacks.onScrubberChanged?.(state);
       },
     });
+    this.bloodSystem = new BloodSimulationSystem(
+      this.scene,
+      this.subjectRig,
+      (meshName) => this.resolveSurfaceType(meshName)
+    );
     this.landmarksRig = new AnatomicalLandmarksRig(
       this.scene,
       this.calibration.landmarksNormalizedY,
@@ -418,6 +432,13 @@ export class BallisticsSceneManager {
     this.weaponRig.setVisible(this.interactionMode === 'aim');
 
     this.applyCalibration(this.calibration, false);
+  }
+
+  private resolveSurfaceType(meshName: string): SurfaceType {
+    if (!this.character) return 'skin';
+    const found = this.character.meshes.find((m) => m.name === meshName);
+    const metaSurf = found?.metadata?.surfaceType as SurfaceType | undefined;
+    return metaSurf ?? 'skin';
   }
 
   getCharacterId(): CharacterId {
@@ -494,8 +515,20 @@ export class BallisticsSceneManager {
         }
       }
 
+      // Time-Lapse auto-play (0 -> 30 minutes over ~6 seconds)
+      if (this.timeLapsePlaying && this.vitals.getTotalShots() > 0) {
+        this.timeLapseMinutes = Math.min(30, this.timeLapseMinutes + dt * 5.0);
+        this.bloodSystem?.setTimeLapseMinutes(this.timeLapseMinutes);
+        if (this.timeLapseMinutes >= 30) {
+          this.timeLapsePlaying = false;
+        }
+        this.emitTimeLapseState();
+      }
+
+      const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
       this.weaponRig?.update(this.camera, dt, this.camera.target);
       this.ballistics?.update(dt, this.elapsedTotalSec);
+      this.bloodSystem?.update(dt, liveVitals);
       this.scene.render();
       this.landmarksRig?.updateScreenLabels(this.camera, this.canvas);
       this.ballistics?.updateScreenPins(this.camera, this.canvas);
@@ -574,8 +607,10 @@ export class BallisticsSceneManager {
       return null;
     }
 
-    // Record cumulative trauma & bleeding for ATLS Vitals Monitor
+    // Record cumulative trauma & bleeding for ATLS Vitals Monitor + 3D Blood Simulation
     this.vitals.recordShot(report);
+    this.bloodSystem?.recordShotBlood(report);
+    this.emitTimeLapseState();
 
     // Play procedural Web Audio gunshot & 3D weapon recoil/muzzle flash/shell ejection
     this.audio.playShot(weapon, this.firingDistanceMeters);
@@ -609,6 +644,51 @@ export class BallisticsSceneManager {
 
   getVitalsSnapshot(minutes: VitalsTimeframeMin): VitalsSnapshot {
     return this.vitals.computeAtTime(minutes);
+  }
+
+  getVitalsAtContinuousMinutes(minutes: number): VitalsSnapshot {
+    return this.vitals.computeAtContinuousMinutes(minutes);
+  }
+
+  setTimeLapseMinutes(minutes: number): void {
+    this.timeLapseMinutes = Math.max(0, Math.min(30, minutes));
+    this.bloodSystem?.setTimeLapseMinutes(this.timeLapseMinutes);
+    // Immediately reflect blood pool growth even in non-looped debug screenshots
+    const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
+    this.bloodSystem?.update(0.5, liveVitals);
+    this.emitTimeLapseState();
+  }
+
+  setTimeLapsePlaying(playing: boolean): void {
+    if (playing && this.timeLapseMinutes >= 29.8) {
+      this.timeLapseMinutes = 0;
+      this.bloodSystem?.setTimeLapseMinutes(0);
+    }
+    this.timeLapsePlaying = playing;
+    this.emitTimeLapseState();
+  }
+
+  getTimeLapseState(): TimeLapseState {
+    return {
+      minutes: this.timeLapseMinutes,
+      playing: this.timeLapsePlaying,
+      vitals: this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes),
+    };
+  }
+
+  private emitTimeLapseState(): void {
+    this.callbacks.onTimeLapseChanged?.(this.getTimeLapseState());
+  }
+
+  setGraphicsQuality(mode: GraphicsQualityMode): void {
+    this.graphicsQuality = mode;
+    this.bloodSystem?.setGraphicsMode(mode);
+    this.glowLayer.blurKernelSize = mode === 'smooth' ? 14 : 28;
+    this.glowLayer.intensity = mode === 'smooth' ? 0.55 : 0.9;
+  }
+
+  getGraphicsQuality(): GraphicsQualityMode {
+    return this.graphicsQuality;
   }
 
   setSlowMoSpeed(speed: SlowMoSpeed): void {
@@ -673,8 +753,12 @@ export class BallisticsSceneManager {
 
   resetAllShots(): void {
     this.ballistics?.clearAllShots();
+    this.bloodSystem?.clearAll();
     this.weaponRig?.clearShells();
     this.vitals.reset();
+    this.timeLapseMinutes = 0;
+    this.timeLapsePlaying = false;
+    this.emitTimeLapseState();
     this.debugState.totalShots = 0;
     this.debugState.lastHitSummary = 'ล้างรอยกระสุนทั้งหมดแล้ว';
     this.callbacks.onDebugUpdated?.({ ...this.debugState });

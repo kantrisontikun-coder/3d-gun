@@ -386,6 +386,14 @@ export interface ReplayScrubberState {
   phaseLabelTh: string;
 }
 
+export interface TimeLapseState {
+  minutes: number;
+  playing: boolean;
+  vitals: VitalsSnapshot;
+}
+
+export type GraphicsQualityMode = 'high' | 'smooth';
+
 export interface MeshLayerItem {
   id: string;
   meshName: string;
@@ -427,6 +435,8 @@ export interface BallisticsDebugApi {
   fireAtScreenPoint: (clientX: number, clientY: number) => ShotReport | null;
   setSlowMoSpeed: (speed: SlowMoSpeed) => void;
   setPlaybackProgress: (u01: number) => void;
+  setTimeLapseMinutes: (minutes: number) => void;
+  setGraphicsQuality: (mode: GraphicsQualityMode) => void;
   setPinsVisible: (visible: boolean) => void;
   resetShots: () => void;
   getOrganBoundsReport: () => {

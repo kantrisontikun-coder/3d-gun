@@ -41,6 +41,9 @@ async function bootstrap(): Promise<void> {
     onScrubberChanged: (state) => {
       hud?.syncScrubberUi(state);
     },
+    onTimeLapseChanged: (state) => {
+      hud?.syncTimeLapseUi(state);
+    },
     onCharacterChanged: (charId) => {
       hud?.syncCharacterUi(charId);
     },
@@ -113,6 +116,14 @@ async function bootstrap(): Promise<void> {
       },
       setPlaybackProgress: (u01) => {
         sceneManager.setPlaybackProgress(u01);
+        sceneManager.scene.render();
+      },
+      setTimeLapseMinutes: (minutes) => {
+        sceneManager.setTimeLapseMinutes(minutes);
+        sceneManager.scene.render();
+      },
+      setGraphicsQuality: (mode) => {
+        sceneManager.setGraphicsQuality(mode);
         sceneManager.scene.render();
       },
       setPinsVisible: (visible) => {

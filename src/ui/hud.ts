@@ -15,6 +15,7 @@ import type {
   ReplayScrubberState,
   ShotReport,
   SlowMoSpeed,
+  TimeLapseState,
   VitalsTimeframeMin,
   WeaponId,
 } from '../types';
@@ -45,6 +46,8 @@ const SPEED_SHORT_LABEL: Record<SlowMoSpeed, string> = {
   ultra: '4.0s',
 };
 
+const TIMELAPSE_SNAPS: VitalsTimeframeMin[] = [0, 5, 15, 30];
+
 const FEATURED_LAYER_ORDER = ['Object_556', 'Object_560', 'Object_561'];
 
 export class BallisticsHudController {
@@ -61,15 +64,17 @@ export class BallisticsHudController {
   private resetBtn!: HTMLButtonElement;
   private menuBtn!: HTMLButtonElement;
 
-  // Collapsible Replay Scrubber Bar
+  // Collapsible Dual-Mode Replay Scrubber & Time-Lapse Bar (Single Bar!)
   private scrubberWrapEl!: HTMLElement;
   private scrubberExpandedEl!: HTMLElement;
   private scrubberCollapsedBtn!: HTMLButtonElement;
+  private scrubberModeBtn!: HTMLButtonElement;
   private scrubberPlayBtn!: HTMLButtonElement;
   private scrubberSlider!: HTMLInputElement;
   private scrubberPhaseEl!: HTMLElement;
   private scrubberSpeedBtn!: HTMLButtonElement;
   private scrubberCollapsed = false;
+  private scrubberMode: 'slowmo' | 'timelapse' = 'slowmo';
 
   // Compact Bottom Bar
   private weaponPillBtn!: HTMLButtonElement;
@@ -336,10 +341,11 @@ export class BallisticsHudController {
           <div id="report-body" class="report-body"></div>
         </section>
 
-        <!-- Collapsible Slow-Motion Replay Scrubber (Appears after firing) -->
+        <!-- Collapsible Dual-Mode Replay Scrubber & Blood Time-Lapse Bar (Single Bar) -->
         <div id="replay-scrubber-wrap" class="replay-scrubber-wrap hidden">
           <div id="replay-scrubber-bar" class="replay-scrubber glass-panel hud-interactive">
-            <button type="button" id="btn-scrubber-play" class="scrubber-icon-btn" title="เล่น / หยุดภาพช้า">▶</button>
+            <button type="button" id="btn-scrubber-mode" class="scrubber-mode-btn" title="สลับระหว่าง ภาพช้าวิถีกระสุน กับ ไทม์แลปส์เลือด/ชีพจร (+เวลา)">⏱ วิถี</button>
+            <button type="button" id="btn-scrubber-play" class="scrubber-icon-btn" title="เล่น / หยุด">▶</button>
             <div class="scrubber-track-col">
               <div class="scrubber-meta-row">
                 <span id="scrubber-phase" class="scrubber-phase">1/3 พุ่งผ่านอากาศ</span>
@@ -352,13 +358,13 @@ export class BallisticsHudController {
                 max="1000"
                 step="1"
                 value="0"
-                aria-label="เลื่อนดูวิถีกระสุนทีละเฟรม"
+                aria-label="เลื่อนดูวิถีกระสุนหรือไทม์แลปส์การเสียเลือด"
               />
             </div>
-            <button type="button" id="btn-scrubber-speed" class="scrubber-speed-btn" title="สลับความเร็วภาพช้า">2.0s</button>
+            <button type="button" id="btn-scrubber-speed" class="scrubber-speed-btn" title="สลับความเร็วภาพช้า / ข้ามเวลา">2.0s</button>
             <button type="button" id="btn-scrubber-collapse" class="scrubber-collapse-btn" title="พับแถบเวลา">▾</button>
           </div>
-          <button type="button" id="btn-scrubber-expand" class="scrubber-expand-pill glass-panel hud-interactive hidden" title="เปิดแถบ Replay Scrubber">
+          <button type="button" id="btn-scrubber-expand" class="scrubber-expand-pill glass-panel hud-interactive hidden" title="เปิดแถบ Replay &amp; Time-Lapse">
             ⏱ ไทม์ไลน์ ▴
           </button>
         </div>
@@ -404,6 +410,7 @@ export class BallisticsHudController {
     this.scrubberWrapEl = this.root.querySelector('#replay-scrubber-wrap')!;
     this.scrubberExpandedEl = this.root.querySelector('#replay-scrubber-bar')!;
     this.scrubberCollapsedBtn = this.root.querySelector('#btn-scrubber-expand')!;
+    this.scrubberModeBtn = this.root.querySelector('#btn-scrubber-mode')!;
     this.scrubberPlayBtn = this.root.querySelector('#btn-scrubber-play')!;
     this.scrubberSlider = this.root.querySelector('#slider-scrubber')!;
     this.scrubberPhaseEl = this.root.querySelector('#scrubber-phase')!;
@@ -566,8 +573,22 @@ export class BallisticsHudController {
       this.updateWeaponReadouts();
     });
 
-    // Replay Scrubber Bar events
+    // Dual-Mode Replay Scrubber & Blood Time-Lapse Bar events
+    this.scrubberModeBtn.addEventListener('click', () => {
+      const next = this.scrubberMode === 'slowmo' ? 'timelapse' : 'slowmo';
+      this.setScrubberMode(next);
+      this.showToast(
+        next === 'timelapse'
+          ? 'โหมดไทม์แลปส์เลือด (+0 ถึง +30 นาที) — กด ▶ หรือเลื่อนสไลเดอร์'
+          : 'โหมดภาพช้าวิถีกระสุน (Slow-Mo Replay)'
+      );
+    });
     this.scrubberPlayBtn.addEventListener('click', () => {
+      if (this.scrubberMode === 'timelapse') {
+        const tl = this.sceneManager.getTimeLapseState();
+        this.sceneManager.setTimeLapsePlaying(!tl.playing);
+        return;
+      }
       const st = this.sceneManager.getScrubberState();
       if (!st.hasShot) return;
       if (!st.playing && st.progress >= 0.995) {
@@ -578,9 +599,22 @@ export class BallisticsHudController {
     });
     this.scrubberSlider.addEventListener('input', () => {
       const u01 = Number(this.scrubberSlider.value) / 1000;
-      this.sceneManager.setPlaybackProgress(u01);
+      if (this.scrubberMode === 'timelapse') {
+        this.sceneManager.setTimeLapsePlaying(false);
+        this.sceneManager.setTimeLapseMinutes(u01 * 30);
+      } else {
+        this.sceneManager.setPlaybackProgress(u01);
+      }
     });
     this.scrubberSpeedBtn.addEventListener('click', () => {
+      if (this.scrubberMode === 'timelapse') {
+        const curMin = this.sceneManager.getTimeLapseState().minutes;
+        const nextSnap = TIMELAPSE_SNAPS.find((m) => m > curMin + 0.4) ?? 0;
+        this.sceneManager.setTimeLapsePlaying(false);
+        this.sceneManager.setTimeLapseMinutes(nextSnap);
+        this.showToast(nextSnap === 0 ? 'ไทม์แลปส์: ทันที (0 นาที)' : `ไทม์แลปส์: +${nextSnap} นาที`);
+        return;
+      }
       const cur = this.sceneManager.getSlowMoSpeed();
       const next = SPEED_CYCLE[(SPEED_CYCLE.indexOf(cur) + 1) % SPEED_CYCLE.length];
       this.sceneManager.setSlowMoSpeed(next);
@@ -1021,9 +1055,23 @@ export class BallisticsHudController {
     this.syncCalibrationInputs(this.sceneManager.getCalibration());
   }
 
+  private setScrubberMode(mode: 'slowmo' | 'timelapse'): void {
+    this.scrubberMode = mode;
+    const isTl = mode === 'timelapse';
+    this.scrubberModeBtn.classList.toggle('mode-timelapse', isTl);
+    this.scrubberModeBtn.textContent = isTl ? '🩸 +เวลา' : '⏱ วิถี';
+    this.scrubberExpandedEl.classList.toggle('is-timelapse', isTl);
+
+    if (isTl) {
+      this.syncTimeLapseUi(this.sceneManager.getTimeLapseState());
+    } else {
+      this.sceneManager.setTimeLapsePlaying(false);
+      this.syncScrubberUi(this.sceneManager.getScrubberState());
+    }
+  }
+
   syncScrubberUi(state: ReplayScrubberState): void {
-    // Sync Menu speed buttons & Scrubber speed badge
-    this.scrubberSpeedBtn.textContent = SPEED_SHORT_LABEL[state.speed];
+    // Sync Menu speed buttons
     this.root.querySelectorAll<HTMLButtonElement>('.speed-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.speed === state.speed);
     });
@@ -1037,10 +1085,35 @@ export class BallisticsHudController {
     this.scrubberExpandedEl.classList.toggle('hidden', this.scrubberCollapsed);
     this.scrubberCollapsedBtn.classList.toggle('hidden', !this.scrubberCollapsed);
 
+    // Only overwrite slider/phase when in Slow-Mo mode
+    if (this.scrubberMode !== 'slowmo') return;
+
+    this.scrubberSpeedBtn.textContent = SPEED_SHORT_LABEL[state.speed];
     const pct = Math.round(state.progress * 100);
     this.scrubberSlider.value = String(Math.round(state.progress * 1000));
     this.scrubberPlayBtn.textContent = state.playing ? '⏸' : '▶';
     this.scrubberPhaseEl.textContent = `${pct}% • ${state.phaseLabelTh}`;
+  }
+
+  syncTimeLapseUi(state: TimeLapseState): void {
+    const roundedMin = Math.round(state.minutes);
+    const snapLabel =
+      roundedMin === 0 ? 'ทันที' : `+${roundedMin}m`;
+
+    if (this.scrubberMode === 'timelapse' && state.vitals.totalShotsAccumulated > 0) {
+      this.scrubberSlider.value = String(Math.round((state.minutes / 30) * 1000));
+      this.scrubberPlayBtn.textContent = state.playing ? '⏸' : '▶';
+      this.scrubberSpeedBtn.textContent = snapLabel;
+      this.scrubberPhaseEl.textContent = `🩸 ${snapLabel} • เสียเลือด ${state.vitals.bloodLossMl.toLocaleString()} mL (HR ${state.vitals.hrBpm})`;
+    }
+
+    // Live-sync Trauma Monitor inside Medical Report sheet if currently mounted
+    const monEl = this.reportBodyEl.querySelector<HTMLElement>('#trauma-monitor-card');
+    if (monEl && this.latestReport) {
+      this.selectedVitalsTime = state.vitals.timeframeMin;
+      monEl.innerHTML = this.renderTraumaMonitorHtml(state.vitals.timeframeMin, state.minutes);
+      this.bindTraumaMonitorButtons();
+    }
   }
 
   syncBackgroundUi(preset: BackgroundPreset): void {
@@ -1063,6 +1136,10 @@ export class BallisticsHudController {
   private resetReportUi(): void {
     this.latestReport = null;
     this.selectedVitalsTime = 0;
+    this.scrubberMode = 'slowmo';
+    this.scrubberModeBtn.classList.remove('mode-timelapse');
+    this.scrubberModeBtn.textContent = '⏱ วิถี';
+    this.scrubberExpandedEl.classList.remove('is-timelapse');
     this.reportSheetEl.classList.add('hidden');
     this.reportTriggerBtn.classList.add('hidden');
     this.scrubberWrapEl.classList.add('hidden');
@@ -1224,8 +1301,11 @@ export class BallisticsHudController {
     `;
   }
 
-  private renderTraumaMonitorHtml(minutes: VitalsTimeframeMin): string {
-    const v = this.sceneManager.getVitalsSnapshot(minutes);
+  private renderTraumaMonitorHtml(minutes: VitalsTimeframeMin, continuousMinutes?: number): string {
+    const v =
+      continuousMinutes !== undefined
+        ? this.sceneManager.getVitalsAtContinuousMinutes(continuousMinutes)
+        : this.sceneManager.getVitalsSnapshot(minutes);
     const timeOptions: { min: VitalsTimeframeMin; label: string }[] = [
       { min: 0, label: 'ทันที' },
       { min: 5, label: '+5 นาที' },
@@ -1305,8 +1385,8 @@ export class BallisticsHudController {
       btn.addEventListener('click', () => {
         const min = Number(btn.dataset.vitalsMin) as VitalsTimeframeMin;
         this.selectedVitalsTime = min;
-        monEl.innerHTML = this.renderTraumaMonitorHtml(min);
-        this.bindTraumaMonitorButtons();
+        this.sceneManager.setTimeLapsePlaying(false);
+        this.sceneManager.setTimeLapseMinutes(min);
       });
     });
   }

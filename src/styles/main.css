@@ -1736,6 +1736,36 @@ body.mode-aim-cursor #render-canvas {
   display: inline-block;
 }
 
+/* Phase 3: Integrated Slow-Mo <-> Blood Time-Lapse Mode Toggle inside Replay Scrubber */
+.scrubber-mode-btn {
+  flex-shrink: 0;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  background: rgba(56, 189, 248, 0.14);
+  color: #bae6fd;
+  font-size: 0.66rem;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.scrubber-mode-btn.mode-timelapse {
+  border-color: rgba(244, 63, 94, 0.68);
+  background: rgba(244, 63, 94, 0.22);
+  color: #fecdd3;
+}
+
+.replay-scrubber.is-timelapse .scrubber-slider {
+  accent-color: #f43f5e;
+}
+
+.replay-scrubber.is-timelapse .scrubber-phase {
+  color: #fda4af;
+}
+
 /* Mobile-First Refinements */
 @media (max-width: 640px) {
   #hud-root {

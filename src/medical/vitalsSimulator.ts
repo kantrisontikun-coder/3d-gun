@@ -141,9 +141,17 @@ export class CumulativeVitalsSimulator {
   }
 
   computeAtTime(timeframeMin: VitalsTimeframeMin): VitalsSnapshot {
+    return this.computeAtContinuousMinutes(timeframeMin);
+  }
+
+  computeAtContinuousMinutes(minutesRaw: number): VitalsSnapshot {
+    const minutes = Math.max(0, Math.min(30, minutesRaw));
+    const nearestDiscrete: VitalsTimeframeMin =
+      minutes < 2.5 ? 0 : minutes < 10 ? 5 : minutes < 22.5 ? 15 : 30;
+
     if (this.totalShots === 0) {
       return {
-        timeframeMin,
+        timeframeMin: nearestDiscrete,
         totalShotsAccumulated: 0,
         atlsClass: 0,
         atlsLabelTh: 'ปกติ (Baseline)',
@@ -163,10 +171,10 @@ export class CumulativeVitalsSimulator {
 
     // Non-linear bleeding deceleration as blood pressure falls (severe hypotension slows flow slightly)
     const rawLossMl =
-      timeframeMin === 0
+      minutes <= 0.05
         ? this.immediateBurstLossMl
         : this.immediateBurstLossMl +
-          this.bleedRateMlPerMin * timeframeMin * (1 - 0.14 * Math.min(1, timeframeMin / 30));
+          this.bleedRateMlPerMin * minutes * (1 - 0.14 * Math.min(1, minutes / 30));
 
     const bloodLossMl = Math.round(Math.min(TOTAL_BLOOD_VOLUME_ML * 0.65, rawLossMl));
     const bloodLossPct = Number(((bloodLossMl / TOTAL_BLOOD_VOLUME_ML) * 100).toFixed(1));
@@ -174,18 +182,18 @@ export class CumulativeVitalsSimulator {
 
     // Check catastrophic arrest / irreversible collapse
     const catastrophicCardiac =
-      this.cardiacCollapseSeverity >= 0.85 && (timeframeMin >= 5 || bloodLossPct >= 38);
-    const catastrophicBrain = this.cnsFailureSeverity >= 0.85 && timeframeMin >= 5;
+      this.cardiacCollapseSeverity >= 0.85 && (minutes >= 5 || bloodLossPct >= 38);
+    const catastrophicBrain = this.cnsFailureSeverity >= 0.85 && minutes >= 5;
     const lethalBloodLoss = bloodLossPct >= 48;
 
     if (catastrophicCardiac || catastrophicBrain || lethalBloodLoss) {
-      const hr = timeframeMin >= 15 ? 0 : Math.max(0, Math.round(38 - timeframeMin * 2.5));
-      const bpSys = hr === 0 ? 0 : Math.max(35, Math.round(52 - timeframeMin));
-      const bpDia = hr === 0 ? 0 : Math.max(18, Math.round(28 - timeframeMin * 0.5));
+      const hr = minutes >= 15 ? 0 : Math.max(0, Math.round(38 - minutes * 2.5));
+      const bpSys = hr === 0 ? 0 : Math.max(35, Math.round(52 - minutes));
+      const bpDia = hr === 0 ? 0 : Math.max(18, Math.round(28 - minutes * 0.5));
       const spo2 = hr === 0 ? 0 : Math.max(48, Math.round(72 - this.pulmonaryImpairment * 18));
       const rr = hr === 0 ? 0 : Math.max(4, Math.round(8 - this.cnsFailureSeverity * 4));
       return {
-        timeframeMin,
+        timeframeMin: nearestDiscrete,
         totalShotsAccumulated: this.totalShots,
         atlsClass: 4,
         atlsLabelTh: 'ATLS Class IV • วิกฤตหัวใจหยุดเต้น/ช็อกขั้นสุดท้าย',
@@ -273,7 +281,7 @@ export class CumulativeVitalsSimulator {
     }
 
     // Oxygen saturation drops with pulmonary injury + time + hypoperfusion
-    const timeFactor = timeframeMin === 0 ? 0.25 : Math.min(1, timeframeMin / 15);
+    const timeFactor = minutes <= 0.05 ? 0.25 : Math.min(1, minutes / 15);
     const pulmDrop = this.pulmonaryImpairment * (6 + 24 * timeFactor);
     const shockHypoxia = bloodLossPct > 25 ? (bloodLossPct - 25) * 0.42 : 0;
     const spo2Pct = Math.max(58, Math.min(99, Math.round(99 - pulmDrop - shockHypoxia)));
@@ -289,7 +297,7 @@ export class CumulativeVitalsSimulator {
     }
 
     return {
-      timeframeMin,
+      timeframeMin: nearestDiscrete,
       totalShotsAccumulated: this.totalShots,
       atlsClass,
       atlsLabelTh,
