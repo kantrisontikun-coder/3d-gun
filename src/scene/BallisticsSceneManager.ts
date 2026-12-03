@@ -16,9 +16,11 @@ import {
 } from '@babylonjs/core';
 import { GunshotAudioSynth } from '../audio/gunshotAudio';
 import { CHARACTER_PROFILES } from '../config/characters';
+import { getDefaultAmmoForWeapon, resolveWeaponSpec } from '../data/ammoTypes';
 import { WEAPONS } from '../data/weapons';
 import { CumulativeVitalsSimulator } from '../medical/vitalsSimulator';
 import type {
+  AmmoTypeId,
   BackgroundPreset,
   CalibrationConfig,
   CameraPreset,
@@ -35,6 +37,7 @@ import type {
   VitalsSnapshot,
   VitalsTimeframeMin,
   WeaponId,
+  WeaponSpec,
 } from '../types';
 import { BallisticsEngine } from './ballisticsEngine';
 import { loadCharacterModel, type LoadedCharacter } from './characterLoader';
@@ -133,6 +136,7 @@ export class BallisticsSceneManager {
   private backgroundPreset: BackgroundPreset = 'dark';
   private interactionMode: InteractionMode = 'orbit';
   private activeWeaponId: WeaponId = 'glock19_fmj';
+  private activeAmmoId: AmmoTypeId = 'pistol_fmj';
   private firingDistanceMeters = 5;
 
   private camLerpTarget: { alpha: number; beta: number; radius: number; target: Vector3 } | null = null;
@@ -514,9 +518,10 @@ export class BallisticsSceneManager {
     return this.interactionMode;
   }
 
-  // --- Weapon & Distance ---
+  // --- Weapon, Ammo & Distance ---
   setWeapon(weaponId: WeaponId): void {
     this.activeWeaponId = weaponId;
+    this.activeAmmoId = getDefaultAmmoForWeapon(weaponId);
     this.weaponRig?.setWeapon(weaponId);
   }
 
@@ -524,9 +529,21 @@ export class BallisticsSceneManager {
     return this.activeWeaponId;
   }
 
+  setAmmo(ammoId: AmmoTypeId): void {
+    this.activeAmmoId = ammoId;
+  }
+
+  getAmmoId(): AmmoTypeId {
+    return this.activeAmmoId;
+  }
+
+  getEffectiveWeaponSpec(): WeaponSpec {
+    return resolveWeaponSpec(WEAPONS[this.activeWeaponId], this.activeAmmoId);
+  }
+
   setFiringDistance(meters: number): void {
-    const clamped = Math.max(0.2, Math.min(50, meters));
-    this.firingDistanceMeters = Math.round(clamped * 10) / 10;
+    const clamped = Math.max(0.05, Math.min(50, meters));
+    this.firingDistanceMeters = Math.round(clamped * 100) / 100;
   }
 
   getFiringDistance(): number {
@@ -547,7 +564,7 @@ export class BallisticsSceneManager {
 
     // Create picking ray from camera through exact screen coordinates (works on HiDPI/mobile too)
     const ray = this.scene.createPickingRay(x, y, null, this.camera, false);
-    const weapon = WEAPONS[this.activeWeaponId];
+    const weapon = this.getEffectiveWeaponSpec();
 
     const report = this.ballistics.fireRay(ray, weapon, this.firingDistanceMeters, muzzleOrigin);
     if (!report) {
@@ -639,7 +656,7 @@ export class BallisticsSceneManager {
     const ok = this.ballistics?.replayLastShot() ?? false;
     if (ok) {
       const latest = this.ballistics?.getLatestReport();
-      this.audio.playShot(latest?.weapon ?? WEAPONS[this.activeWeaponId], this.firingDistanceMeters);
+      this.audio.playShot(latest?.weapon ?? this.getEffectiveWeaponSpec(), this.firingDistanceMeters);
       if (latest?.primaryHitWorldPos && this.weaponRig?.isVisible()) {
         const hitPos = new Vector3(
           latest.primaryHitWorldPos.x,

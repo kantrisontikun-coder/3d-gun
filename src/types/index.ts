@@ -111,12 +111,50 @@ export interface CharacterProfileConfig {
   calibration: CalibrationConfig;
 }
 
+export type AmmoTypeId =
+  | 'pistol_fmj'
+  | 'pistol_jhp'
+  | 'pistol_frangible'
+  | 'rifle_fmj'
+  | 'rifle_sp'
+  | 'rifle_ap'
+  | 'shotgun_buck00'
+  | 'shotgun_birdshot'
+  | 'shotgun_slug';
+
+export interface AmmoTypeSpec {
+  id: AmmoTypeId;
+  category: WeaponCategory;
+  nameTh: string;
+  shortTag: string;
+  badgeTh: string;
+  summaryTh: string;
+  accentHex: string;
+  velocityMult: number;
+  penetrationMult: number;
+  permCavityMult: number;
+  tempCavityMult: number;
+  boneResistanceMult: number;
+  deflectionMult: number;
+  expandsOnImpact: boolean;
+  highVelocityYaw: boolean;
+  yawDepthCm: number;
+  fragmentsOnImpact: boolean;
+  pelletCountOverride?: number;
+  spreadMult?: number;
+  isSlug?: boolean;
+  exitScaleBoost: number;
+  bleedingMult: number;
+}
+
 export interface WeaponSpec {
   id: WeaponId;
   name: string;
   shortName: string;
   caliber: string;
   ammoTypeTh: string;
+  ammoId?: AmmoTypeId;
+  ammoShortTag?: string;
   category: WeaponCategory;
   /** Muzzle velocity in m/s */
   muzzleVelocityMs: number;
@@ -132,14 +170,28 @@ export interface WeaponSpec {
   permanentCavityMm: number;
   /** Temporary cavity shockwave radius (cm) for high-velocity cavitation */
   temporaryCavityRadiusCm: number;
-  /** Number of projectiles per shot (1 or 8 for 00 buckshot) */
+  /** Number of projectiles per shot (1, 8, or 24) */
   pelletCount: number;
   /** Angular spread half-angle in degrees (mainly for shotgun) */
   spreadDeg: number;
-  /** Whether projectile expands on impact (JHP) increasing drag/cavity */
+  /** Whether projectile expands on impact (JHP / Soft Point) increasing drag/cavity */
   expandsOnImpact: boolean;
-  /** Whether projectile tends to yaw/fragment at high velocity */
+  /** Whether projectile tends to yaw/tumble at high velocity */
   highVelocityYaw: boolean;
+  /** Depth (cm) at which rifle projectile begins yawing/tumbling */
+  yawDepthCm?: number;
+  /** Whether bullet breaks into metallic micro-fragments (Lead Snowstorm / Frangible) */
+  fragmentsOnImpact?: boolean;
+  /** Multiplier on cortical bone penetration resistance (low for AP) */
+  boneResistanceMult?: number;
+  /** Multiplier on bone deflection angle (near 0 for AP) */
+  deflectionMult?: number;
+  /** True for 12-gauge solid rifled Slug */
+  isSlug?: boolean;
+  /** Extra multiplier on exit wound diameter ratio */
+  exitScaleBoost?: number;
+  /** Bleeding severity multiplier for ATLS Vitals Simulator */
+  bleedingMult?: number;
   /** Summary description in Thai */
   summaryTh: string;
   /** Accent color for tracers/UI */
@@ -263,6 +315,7 @@ export interface ProjectileResult {
 }
 
 export interface ForensicDistanceAssessment {
+  rangeTier: 'contact' | 'close' | 'intermediate' | 'distant';
   rangeClassTh: string;
   entryWoundCharacteristicsTh: string;
   hasSootOrBurns: boolean;
@@ -368,6 +421,7 @@ export interface BallisticsDebugApi {
   setLandmarksVisible: (visible: boolean) => void;
   setInteractionMode: (mode: InteractionMode) => void;
   setWeapon: (weaponId: WeaponId) => void;
+  setAmmo: (ammoId: AmmoTypeId) => void;
   setCharacter: (charId: CharacterId) => Promise<void>;
   setDistance: (meters: number) => void;
   fireAtScreenPoint: (clientX: number, clientY: number) => ShotReport | null;

@@ -1,8 +1,10 @@
 import { CHARACTER_LIST, CHARACTER_PROFILES } from '../config/characters';
+import { AMMO_TYPES, getCompatibleAmmoForCategory } from '../data/ammoTypes';
 import { ORGAN_MEDICAL_DATA, ZONE_MEDICAL_DATA } from '../data/medicalData';
 import { computeBallisticsAtDistance, WEAPON_LIST, WEAPONS } from '../data/weapons';
 import type { BallisticsSceneManager } from '../scene/BallisticsSceneManager';
 import type {
+  AmmoTypeId,
   BackgroundPreset,
   CalibrationConfig,
   CameraPreset,
@@ -78,6 +80,7 @@ export class BallisticsHudController {
 
   // Pop-up Sheets (Weapon, Report, Menu, Calibration, Debug)
   private weaponSheetEl!: HTMLElement;
+  private ammoGridEl!: HTMLElement;
   private weaponSpecBarEl!: HTMLElement;
   private distSlider!: HTMLInputElement;
   private distValEl!: HTMLElement;
@@ -109,6 +112,7 @@ export class BallisticsHudController {
     this.sceneManager = sceneManager;
     this.renderShell();
     this.bindEvents();
+    this.renderAmmoGrid();
     this.updateWeaponReadouts();
     this.syncModeUi(this.sceneManager.getInteractionMode());
   }
@@ -281,17 +285,17 @@ export class BallisticsHudController {
 
       <!-- Bottom Area: Pop-up Sheets (Hidden by default) + Replay Scrubber + Compact Dock -->
       <div class="hud-bottom-stack">
-        <!-- Pop-up Sheet 1: Weapon & Firing Distance Selector -->
+        <!-- Pop-up Sheet 1: Weapon, Ammo & Firing Distance Selector -->
         <section id="weapon-sheet" class="popup-sheet glass-panel hud-interactive hidden">
           <div class="sheet-top-header">
             <div>
-              <strong>เลือกปืนและระยะยิง</strong>
-              <span class="sheet-sub">Weapons &amp; Ballistic Distance (0.2m – 50m)</span>
+              <strong>เลือกปืน กระสุน และระยะยิง</strong>
+              <span class="sheet-sub">Weapons, Ammo Types &amp; Distance (0.05m – 50m)</span>
             </div>
             <button type="button" id="btn-close-weapon-sheet" class="close-btn" aria-label="ปิด">×</button>
           </div>
 
-          <div class="weapon-grid" role="radiogroup" aria-label="เลือกชนิดปืนและกระสุน">
+          <div class="weapon-grid" role="radiogroup" aria-label="เลือกชนิดปืน">
             ${WEAPON_LIST.map(
               (w) => `
               <button
@@ -305,11 +309,14 @@ export class BallisticsHudController {
             ).join('')}
           </div>
 
+          <div class="ammo-section-label">ชนิดกระสุน (Ammunition Type)</div>
+          <div id="ammo-grid" class="ammo-grid" role="radiogroup" aria-label="เลือกชนิดกระสุน"></div>
+
           <div id="weapon-spec-bar" class="weapon-spec-bar"></div>
 
           <div class="distance-slider-box">
             <label for="slider-distance">ระยะยิง (Distance)</label>
-            <input id="slider-distance" type="range" min="0.2" max="50" step="0.2" value="${dist}" />
+            <input id="slider-distance" type="range" min="0.05" max="50" step="0.05" value="${dist}" />
             <span id="val-distance" class="slider-num">${dist}m</span>
           </div>
         </section>
@@ -409,6 +416,7 @@ export class BallisticsHudController {
     this.reportTriggerBtn = this.root.querySelector('#btn-report-trigger')!;
 
     this.weaponSheetEl = this.root.querySelector('#weapon-sheet')!;
+    this.ammoGridEl = this.root.querySelector('#ammo-grid')!;
     this.weaponSpecBarEl = this.root.querySelector('#weapon-spec-bar')!;
     this.distSlider = this.root.querySelector('#slider-distance')!;
     this.distValEl = this.root.querySelector('#val-distance')!;
@@ -834,16 +842,60 @@ export class BallisticsHudController {
     this.root.querySelectorAll<HTMLButtonElement>('.weapon-card').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.weapon === weaponId);
     });
+    this.renderAmmoGrid();
     this.updateWeaponReadouts();
-    this.showToast(`เปลี่ยนปืน: ${WEAPONS[weaponId].name}`);
+    const eff = this.sceneManager.getEffectiveWeaponSpec();
+    this.showToast(`เปลี่ยนปืน: ${eff.shortName}`);
+  }
+
+  selectAmmo(ammoId: AmmoTypeId): void {
+    const baseWeapon = WEAPONS[this.sceneManager.getWeaponId()];
+    const compatible = getCompatibleAmmoForCategory(baseWeapon.category);
+    if (!compatible.some((a) => a.id === ammoId)) return;
+    this.sceneManager.setAmmo(ammoId);
+    this.ammoGridEl.querySelectorAll<HTMLButtonElement>('.ammo-card').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.ammo === ammoId);
+    });
+    this.updateWeaponReadouts();
+    const ammo = AMMO_TYPES[ammoId];
+    this.showToast(`เปลี่ยนกระสุน: ${ammo.nameTh}`);
+  }
+
+  private renderAmmoGrid(): void {
+    const baseWeapon = WEAPONS[this.sceneManager.getWeaponId()];
+    const activeAmmoId = this.sceneManager.getAmmoId();
+    const compatible = getCompatibleAmmoForCategory(baseWeapon.category);
+
+    this.ammoGridEl.innerHTML = compatible
+      .map(
+        (ammo) => `
+        <button
+          type="button"
+          class="ammo-card ${ammo.id === activeAmmoId ? 'active' : ''}"
+          data-ammo="${ammo.id}"
+          title="${ammo.summaryTh}"
+        >
+          <span class="ammo-tag" style="color:${ammo.accentHex}">${ammo.shortTag}</span>
+          <span class="ammo-badge">${ammo.badgeTh}</span>
+        </button>`
+      )
+      .join('');
+
+    this.ammoGridEl.querySelectorAll<HTMLButtonElement>('.ammo-card').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.selectAmmo(btn.dataset.ammo as AmmoTypeId);
+      });
+    });
   }
 
   private formatDistance(meters: number): string {
-    return meters < 2 || !Number.isInteger(meters) ? `${meters.toFixed(1)}m` : `${meters}m`;
+    if (meters < 0.2) return `${meters.toFixed(2)}m`;
+    if (meters < 2 || !Number.isInteger(meters)) return `${meters.toFixed(1)}m`;
+    return `${meters}m`;
   }
 
   private updateWeaponReadouts(): void {
-    const weapon = WEAPONS[this.sceneManager.getWeaponId()];
+    const weapon = this.sceneManager.getEffectiveWeaponSpec();
     const dist = this.sceneManager.getFiringDistance();
     const b = computeBallisticsAtDistance(weapon, dist);
     const distLabel = this.formatDistance(dist);
@@ -854,26 +906,37 @@ export class BallisticsHudController {
     this.distValEl.textContent = distLabel;
 
     const closeBadge =
-      dist <= 0.3
-        ? '<span class="spec-badge spec-hot">ระยะจ่อติดผิว (แก๊สฉีกแฉก)</span>'
-        : dist <= 1.5
-          ? '<span class="spec-badge spec-warn">ระยะประชิด (เขม่า/รอยไหม้)</span>'
-          : '';
-    const extraBadge =
-      weapon.category === 'shotgun'
-        ? `<span class="spec-badge">กระจาย ±${b.effectiveSpreadDeg}° (×${weapon.pelletCount})</span>`
-        : weapon.highVelocityYaw
-          ? `<span class="spec-badge spec-hot">Shockwave ⌀${(b.effectiveTempCavityCm * 2).toFixed(1)}cm</span>`
-          : weapon.expandsOnImpact
-            ? `<span class="spec-badge spec-warn">หัวรูขยายตัว (JHP)</span>`
+      dist <= 0.1
+        ? '<span class="spec-badge spec-hot">จ่อติดผิว (Stellate แก๊สฉีก)</span>'
+        : dist <= 0.5
+          ? '<span class="spec-badge spec-hot">ประชิด (เขม่า + รอยไหม้)</span>'
+          : dist <= 1.5
+            ? '<span class="spec-badge spec-warn">ระยะกลาง (Tattooing/Stippling)</span>'
             : '';
+
+    const extraBadges: string[] = [];
+    if (weapon.pelletCount > 1) {
+      extraBadges.push(`<span class="spec-badge">กระจาย ±${b.effectiveSpreadDeg}° (×${weapon.pelletCount})</span>`);
+    } else if (weapon.isSlug) {
+      extraBadges.push(`<span class="spec-badge spec-hot">12G Slug พลังชนสูง</span>`);
+    }
+    if (weapon.highVelocityYaw) {
+      extraBadges.push(`<span class="spec-badge spec-hot">Yaw @${weapon.yawDepthCm ?? 10}cm · Cav ⌀${(b.effectiveTempCavityCm * 2).toFixed(1)}cm</span>`);
+    }
+    if (weapon.fragmentsOnImpact) {
+      extraBadges.push(`<span class="spec-badge spec-warn">Lead Snowstorm แตกสะเก็ด</span>`);
+    } else if (weapon.expandsOnImpact) {
+      extraBadges.push(`<span class="spec-badge spec-warn">หัวขยายตัว (Expand)</span>`);
+    } else if ((weapon.boneResistanceMult ?? 1) < 0.5) {
+      extraBadges.push(`<span class="spec-badge">เจาะเกราะ/กระดูก AP</span>`);
+    }
 
     this.weaponSpecBarEl.innerHTML = `
       <span class="spec-title" style="color:${weapon.accentHex}">${weapon.name}</span>
       <span class="spec-mono">${b.impactVelocityMs} m/s</span>
       <span class="spec-mono">${b.impactEnergyJ.toLocaleString()} J</span>
       <span class="spec-mono">ทะลุ ~${b.effectivePenetrationCm} cm</span>
-      ${extraBadge}
+      ${extraBadges.join('')}
       ${closeBadge}
     `;
   }
@@ -1004,6 +1067,161 @@ export class BallisticsHudController {
     this.reportTriggerBtn.classList.add('hidden');
     this.scrubberWrapEl.classList.add('hidden');
     this.reportBodyEl.innerHTML = '';
+  }
+
+  private renderFbiWoundProfileSvg(report: ShotReport): string {
+    const W = 340;
+    const H = 114;
+    const padL = 22;
+    const padR = 14;
+    const plotW = W - padL - padR;
+    const midY = 50;
+    const maxScaleCm = 50;
+    const xOf = (cm: number) => padL + (Math.min(maxScaleCm, Math.max(0, cm)) / maxScaleCm) * plotW;
+
+    const w = report.weapon;
+    const b = report.ballistics;
+    const isThrough = report.throughAndThroughCount > 0;
+    const bodyDepthCm = Math.max(2, Math.min(maxScaleCm, report.maxDepthCm));
+    const gelPenCm = Math.max(bodyDepthCm, Math.min(maxScaleCm, b.effectivePenetrationCm));
+    const plotEndCm = isThrough ? bodyDepthCm : Math.min(bodyDepthCm, gelPenCm);
+
+    const yawCm = w.highVelocityYaw ? Math.min(plotEndCm * 0.72, w.yawDepthCm ?? 10) : 0;
+    const maxTempRadiusPx = Math.max(5, Math.min(34, b.effectiveTempCavityCm * 3.1));
+    const basePermRadiusPx = Math.max(1.8, Math.min(11, (w.permanentCavityMm / 2) * 0.75));
+
+    // Build smooth upper & lower envelopes for Temporary Cavity & Permanent Channel
+    const steps = 28;
+    const tempTop: string[] = [];
+    const tempBot: string[] = [];
+    const permTop: string[] = [];
+    const permBot: string[] = [];
+
+    for (let i = 0; i <= steps; i++) {
+      const f = i / steps;
+      const cm = f * plotEndCm;
+      const x = xOf(cm);
+
+      let tempFactor = 0.25;
+      let permFactor = 1.0;
+
+      if (w.highVelocityYaw && yawCm > 0) {
+        if (cm < yawCm) {
+          // Narrow "neck" before rifle bullet yaws
+          tempFactor = 0.16 + 0.18 * (cm / yawCm);
+          permFactor = 0.78;
+        } else {
+          // Explosive cavitation dome after yaw
+          const postU = Math.min(1, (cm - yawCm) / Math.max(4, plotEndCm - yawCm));
+          tempFactor = 0.34 + 0.66 * Math.sin(Math.min(1, postU * 1.15) * Math.PI);
+          permFactor = 1.0 + 0.9 * Math.sin(Math.min(1, postU * 1.1) * Math.PI);
+        }
+      } else if (w.expandsOnImpact || w.fragmentsOnImpact) {
+        // JHP / SP / Frangible: early rapid expansion peak
+        tempFactor = 0.22 + 0.78 * Math.sin(Math.pow(f, 0.72) * Math.PI);
+        permFactor = 0.85 + 0.85 * Math.sin(Math.pow(f, 0.65) * Math.PI);
+      } else if (w.isSlug) {
+        // 12G Slug: massive wide blunt crush channel throughout
+        tempFactor = 0.52 + 0.48 * Math.sin(f * Math.PI);
+        permFactor = 1.35 * (1 - f * 0.18);
+      } else {
+        // Standard FMJ / AP / Buckshot: modest smooth swell
+        tempFactor = 0.25 + 0.55 * Math.sin(f * Math.PI);
+        permFactor = 0.92 + 0.18 * Math.sin(f * Math.PI);
+      }
+
+      // Taper near retained stop
+      if (!isThrough && f > 0.85) {
+        const taper = 1 - (f - 0.85) / 0.15;
+        tempFactor *= 0.25 + 0.75 * taper;
+      }
+
+      const tR = Math.max(2.5, maxTempRadiusPx * tempFactor);
+      const pR = Math.max(1.4, Math.min(14, basePermRadiusPx * permFactor));
+      tempTop.push(`${x.toFixed(1)},${(midY - tR).toFixed(1)}`);
+      tempBot.unshift(`${x.toFixed(1)},${(midY + tR).toFixed(1)}`);
+      permTop.push(`${x.toFixed(1)},${(midY - pR).toFixed(1)}`);
+      permBot.unshift(`${x.toFixed(1)},${(midY + pR).toFixed(1)}`);
+    }
+
+    const tempPoly = [...tempTop, ...tempBot].join(' ');
+    const permPoly = [...permTop, ...permBot].join(' ');
+
+    // Depth grid ticks 0..50 cm
+    const ticks = [0, 10, 20, 30, 40, 50]
+      .map((cm) => {
+        const tx = xOf(cm);
+        return `
+          <line x1="${tx.toFixed(1)}" y1="10" x2="${tx.toFixed(1)}" y2="90" stroke="rgba(148,179,198,0.16)" stroke-dasharray="${cm === 0 ? 'none' : '2,3'}" />
+          <text x="${tx.toFixed(1)}" y="105" text-anchor="middle" fill="#94b3c6" font-size="8.5" font-family="monospace">${cm}</text>`;
+      })
+      .join('');
+
+    // Yaw marker line
+    const yawMarker =
+      w.highVelocityYaw && yawCm > 1 && yawCm < plotEndCm
+        ? `<line x1="${xOf(yawCm).toFixed(1)}" y1="14" x2="${xOf(yawCm).toFixed(1)}" y2="86" stroke="#fbbf24" stroke-width="1" stroke-dasharray="3,2" />
+           <text x="${(xOf(yawCm) + 3).toFixed(1)}" y="21" fill="#fde68a" font-size="7.5" font-weight="600">Yaw ~${yawCm.toFixed(0)}cm</text>`
+        : '';
+
+    // Lead Snowstorm / Bone fragmentation flecks
+    let flecksSvg = '';
+    if (w.fragmentsOnImpact || report.boneFragmentCount > 0) {
+      const startCm = w.highVelocityYaw ? Math.max(yawCm, plotEndCm * 0.28) : plotEndCm * 0.18;
+      const count = w.fragmentsOnImpact ? 12 : 6;
+      const dots: string[] = [];
+      for (let i = 0; i < count; i++) {
+        const u = (i + 0.5) / count;
+        const fCm = Math.min(plotEndCm - 0.5, startCm + u * (plotEndCm - startCm) * 0.85);
+        const angle = (i * 2.39996) % (Math.PI * 2);
+        const dy = Math.sin(angle) * (4 + (i % 4) * 4.5);
+        dots.push(
+          `<circle cx="${xOf(fCm).toFixed(1)}" cy="${(midY + dy).toFixed(1)}" r="${i % 3 === 0 ? 1.7 : 1.15}" fill="${w.fragmentsOnImpact ? '#e2e8f0' : '#f8fafc'}" opacity="0.88" />`
+        );
+      }
+      flecksSvg = dots.join('');
+    }
+
+    // Exit boundary or Retained bullet marker
+    const endX = xOf(plotEndCm);
+    const endMarker = isThrough
+      ? `<line x1="${endX.toFixed(1)}" y1="10" x2="${endX.toFixed(1)}" y2="90" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="4,2" />
+         <text x="${Math.min(W - 44, endX + 3).toFixed(1)}" y="86" fill="#fda4af" font-size="7.5" font-weight="700">EXIT ${bodyDepthCm.toFixed(0)}cm (${report.exitToEntryRatio.toFixed(1)}×)</text>`
+      : `<circle cx="${endX.toFixed(1)}" cy="${midY}" r="4.2" fill="#facc15" stroke="#1e293b" stroke-width="1.2" />
+         <text x="${Math.min(W - 56, endX + 6).toFixed(1)}" y="${midY + 3}" fill="#fde047" font-size="7.5" font-weight="700">STOP ${bodyDepthCm.toFixed(1)}cm</text>`;
+
+    return `
+      <div class="fbi-profile-card">
+        <svg class="fbi-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="FBI Wound Ballistics Profile 0 to 50 cm">
+          <defs>
+            <linearGradient id="fbiTempGrad" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stop-color="#f97316" stop-opacity="0.45" />
+              <stop offset="60%" stop-color="#ef4444" stop-opacity="0.34" />
+              <stop offset="100%" stop-color="#fb7185" stop-opacity="0.24" />
+            </linearGradient>
+            <linearGradient id="fbiPermGrad" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0%" stop-color="#be123c" stop-opacity="0.92" />
+              <stop offset="100%" stop-color="#881337" stop-opacity="0.95" />
+            </linearGradient>
+          </defs>
+          ${ticks}
+          <line x1="${padL}" y1="${midY}" x2="${W - padR}" y2="${midY}" stroke="rgba(226,232,240,0.22)" stroke-width="0.9" />
+          <polygon points="${tempPoly}" fill="url(#fbiTempGrad)" stroke="rgba(251,146,60,0.65)" stroke-width="1" />
+          <polygon points="${permPoly}" fill="url(#fbiPermGrad)" stroke="rgba(251,113,133,0.75)" stroke-width="0.8" />
+          ${yawMarker}
+          ${flecksSvg}
+          <circle cx="${padL}" cy="${midY}" r="3.4" fill="#fb923c" stroke="#0f172a" stroke-width="1" />
+          ${endMarker}
+          <text x="${W - padR}" y="105" text-anchor="end" fill="#64748b" font-size="7.5">cm</text>
+        </svg>
+        <div class="fbi-legend">
+          <span class="fbi-legend-item"><i class="fbi-dot" style="background:#be123c"></i>โพรงถาวร (Permanent ⌀${w.permanentCavityMm}mm)</span>
+          <span class="fbi-legend-item"><i class="fbi-dot" style="background:#f97316"></i>โพรงชั่วคราว (Temp ⌀${(b.effectiveTempCavityCm * 2).toFixed(1)}cm)</span>
+          ${w.fragmentsOnImpact ? `<span class="fbi-legend-item"><i class="fbi-dot" style="background:#e2e8f0"></i>Lead Snowstorm</span>` : ''}
+          ${report.boneDeflectionDeg > 0 ? `<span class="fbi-legend-item"><i class="fbi-dot" style="background:#facc15"></i>แฉลบกระดูก ~${report.boneDeflectionDeg.toFixed(0)}°</span>` : ''}
+        </div>
+      </div>
+    `;
   }
 
   private renderTraumaMonitorHtml(minutes: VitalsTimeframeMin): string {
@@ -1248,6 +1466,12 @@ export class BallisticsHudController {
           <div class="flow-arrow" aria-hidden="true">↓</div>
           ${outcomeNodeHtml}
         </div>
+      </div>
+
+      <!-- 2D SVG FBI Wound Ballistics Profile (0 -> 50 cm) -->
+      <div class="report-section">
+        <h3>📊 โปรไฟล์บาดแผลมาตรฐาน FBI (Wound Profile 0 → 50 ซม.)</h3>
+        ${this.renderFbiWoundProfileSvg(report)}
       </div>
 
       <!-- Cumulative ATLS Trauma & Vitals Monitor -->

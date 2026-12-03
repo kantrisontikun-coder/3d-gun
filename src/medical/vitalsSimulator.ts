@@ -75,8 +75,8 @@ export class CumulativeVitalsSimulator {
   recordShot(report: ShotReport): void {
     this.totalShots++;
 
-    // Energy scaling: high-energy rifles/shotgun cause heavier vascular tearing
-    const energyFactor =
+    // Energy & ammo scaling: expanding/fragmenting/slug rounds cause heavier vascular tearing
+    const baseEnergyFactor =
       report.weapon.category === 'rifle'
         ? 1.32
         : report.weapon.category === 'shotgun'
@@ -84,6 +84,7 @@ export class CumulativeVitalsSimulator {
           : report.weapon.expandsOnImpact
             ? 1.16
             : 1.0;
+    const energyFactor = baseEnergyFactor * (report.weapon.bleedingMult ?? 1.0);
 
     const addOrganContribution = (organId: OrganId, typeMult: number) => {
       const prevCount = this.organHitCounts.get(organId) ?? 0;

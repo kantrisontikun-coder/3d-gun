@@ -1007,43 +1007,47 @@ export function analyzeForensicDistance(
   distanceMeters: number,
   weapon: WeaponSpec
 ): ForensicDistanceAssessment {
-  if (distanceMeters <= 0.3) {
+  if (distanceMeters <= 0.1) {
     return {
-      rangeClassTh: 'ระยะประชิดแนบผิวหนัง (Contact Range ≤ 0.3m)',
+      rangeTier: 'contact',
+      rangeClassTh: 'ระยะจ่อติดผิว (Contact Range ≤ 0.1m)',
       entryWoundCharacteristicsTh:
-        'ปากแผลทางเข้าฉีกขาดเป็นแฉกรูปดาว (Stellate Gas-Torn Entry) จากแรงดันแก๊สดินปืนพุ่งอัดใต้ผิวหนัง พบรอยประทับปากกระบอก (Muzzle Imprint), เขม่าดำหนาแน่น และรอยไหม้รอบขอบแผล',
+        'ปากลำกล้องแนบผิวหนัง แรงดันแก๊สระเบิดใต้ชั้นผิวทำให้ปากแผลทางเข้าฉีกเป็นแฉกรูปดาว (Stellate Gas-Torn Entry) พร้อมรอยกดทับปากลำกล้อง (Muzzle Imprint), ควันและเขม่าดินปืนอัดลึกในแผล',
       hasSootOrBurns: true,
       isContactRange: true,
     };
   }
-  if (distanceMeters <= 1.5) {
+  if (distanceMeters <= 0.5) {
     return {
-      rangeClassTh: 'ระยะประชิด (Close Range ≤ 1.5m)',
+      rangeTier: 'close',
+      rangeClassTh: 'ระยะประชิด (Close Range 0.1–0.5m)',
       entryWoundCharacteristicsTh:
-        weapon.category === 'shotgun'
-          ? 'พบเขม่าดินปืน (Soot), รอยไหม้รอบปากแผล (Singing), หมอนกระสุน (Wadding) อาจฝังในแผล และกลุ่มลูกปรายรวมตัวเป็นก้อนเดียวทำลายเนื้อเยื่อรุนแรง'
-          : 'พบเขม่าดินปืน (Soot/Smudging), รอยไหม้ความร้อนรอบขอบแผล (Thermal Singing) และจุดดินปืนฝังใต้ผิวหนัง (Dense Powder Stippling) รอบปากแผลเข้า',
+        weapon.category === 'shotgun' && !weapon.isSlug
+          ? 'พบเขม่าดำหนา (Dense Soot), รอยไหม้รอบปากแผล (Singing), หมอนกระสุน (Wadding) และกลุ่มลูกปรายรวมเป็นก้อนเดียวทำลายเนื้อเยื่อรุนแรง'
+          : 'พบเขม่าดินปืนสีดำเกาะผิว (Dense Soot/Smudging), รอยไหม้ความร้อน และจุดดินปืนฝังใต้ผิวหนังหนาแน่น (Heavy Powder Stippling) รอบปากแผลเข้า',
       hasSootOrBurns: true,
       isContactRange: false,
     };
   }
-  if (distanceMeters <= 4.0) {
+  if (distanceMeters <= 1.5) {
     return {
-      rangeClassTh: 'ระยะปานกลาง (Intermediate Range 1.5–4m)',
+      rangeTier: 'intermediate',
+      rangeClassTh: 'ระยะกลาง (Intermediate Range 0.5–1.5m)',
       entryWoundCharacteristicsTh:
-        weapon.category === 'shotgun'
-          ? 'ไม่พบเขม่าดำ แต่พบจุดรอยสักดินปืน (Powder Tattooing) และกลุ่มลูกปรายเริ่มกระจายเป็นรูปกลีบดอกไม้ (Scalloped Margin / Satellite Pellets)'
-          : 'ไม่พบเขม่าดินปืนเกาะผิว แต่พบจุดรอยสักดินปืน (Powder Tattooing / Stippling) กระจายรอบวงถลอกปากแผล (Abrasion Collar)',
-      hasSootOrBurns: false,
+        weapon.category === 'shotgun' && !weapon.isSlug
+          ? 'ไม่พบเขม่าดำหนา แต่พบจุดรอยสักดินปืน (Powder Stippling/Tattooing) และกลุ่มลูกปรายเริ่มแตกขอบรูปกลีบดอกไม้ (Scalloped Margin)'
+          : 'ไม่พบเขม่าดำเกาะผิว แต่พบจุดรอยสักดินปืน (Powder Stippling/Tattooing) กระจายรอบวงช้ำถลอก (Abrasion Collar)',
+      hasSootOrBurns: true,
       isContactRange: false,
     };
   }
   return {
-    rangeClassTh: 'ระยะไกล (Distant / Indeterminate Range > 4m)',
+    rangeTier: 'distant',
+    rangeClassTh: 'ระยะไกล (Distant Range > 1.5m)',
     entryWoundCharacteristicsTh:
-      weapon.category === 'shotgun'
-        ? 'ไม่พบเขม่าหรือรอยสักดินปืน ลูกปรายกระจายแยกเป็นหลายรูแผลอิสระ (Multiple Independent Pellet Entry Wounds) พร้อมวงถลอก (Abrasion Collar)'
-        : 'ไม่พบเขม่าหรือรอยสักดินปืน พบเพียงวงถลอกรอบปากแผล (Abrasion Collar) และคราบเช็ดหัวกระสุน (Bullet Wipe)',
+      weapon.category === 'shotgun' && !weapon.isSlug
+        ? 'ไม่พบเขม่าหรือรอยสักดินปืน ลูกปรายกระจายแยกเป็นหลายรูแผลอิสระ (Independent Pellet Wounds) พร้อมวงช้ำถลอก (Abrasion Collar)'
+        : 'ไม่พบเขม่าหรือรอยสักดินปืน พบเพียงรูกลมขอบเรียบพร้อมวงช้ำถลอก (Abrasion Collar) และคราบเช็ดหัวกระสุน (Bullet Wipe)',
     hasSootOrBurns: false,
     isContactRange: false,
   };

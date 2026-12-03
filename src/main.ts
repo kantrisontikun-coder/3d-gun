@@ -96,6 +96,10 @@ async function bootstrap(): Promise<void> {
         hud?.selectWeapon(weaponId);
         sceneManager.scene.render();
       },
+      setAmmo: (ammoId) => {
+        hud?.selectAmmo(ammoId);
+        sceneManager.scene.render();
+      },
       setCharacter: async (charId) => {
         await sceneManager.setCharacter(charId);
         sceneManager.scene.render();
