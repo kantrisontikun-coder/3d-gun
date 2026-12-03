@@ -68,6 +68,18 @@ async function bootstrap(): Promise<void> {
     onStabAnimatingChanged: (isAnimating) => {
       hud?.syncStabAnimatingUi(isAnimating);
     },
+    onSlashStateChanged: (state) => {
+      hud?.syncSlashStateUi(state);
+    },
+    onSlashCompleted: (report) => {
+      hud?.showSlashReport(report);
+    },
+    onSlashAnimatingChanged: (isAnimating) => {
+      hud?.syncSlashAnimatingUi(isAnimating);
+    },
+    onSlashMessage: (msg) => {
+      hud?.showToast(msg);
+    },
     onDebugUpdated: (telemetry) => {
       hud?.updateDebugPanel(telemetry);
     },

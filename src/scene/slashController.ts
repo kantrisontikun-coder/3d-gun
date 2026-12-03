@@ -1,0 +1,1071 @@
+import {
+  AbstractMesh, ArcRotateCamera, Color3, Color4, Curve3, DynamicTexture, Matrix, Mesh, MeshBuilder,
+  Observer, ParticleSystem, Quaternion, Ray, Scene, StandardMaterial, TransformNode, Vector3,
+} from '@babylonjs/core';
+import type { BuiltOrgansRig } from './organBuilder';
+import {
+  computeUnifiedCutDirection, isFiniteVec3, simulateSlash, SLASH_CM_TO_WORLD, SLASH_WORLD_TO_CM,
+  type SlashSimulationResult, type SlashTraumaReport,
+} from './slashEngine';
+import {
+  buildSlashWeapon, getSlashWeaponPreset, type BuiltSlashWeapon, type SlashWeaponId, type SlashWeaponPreset,
+} from './slashWeapons';
+
+export type QuickArcOrientation = 'horizontal' | 'diag_down' | 'diag_up';
+
+export interface SlashUiState {
+  readonly drawMode: boolean;
+  readonly hasArc: boolean;
+  readonly arcLengthCm: number;
+  readonly isAnimating: boolean;
+  readonly activeQuickArc: QuickArcOrientation;
+  readonly presetId: SlashWeaponId;
+}
+
+export interface SlashControllerCallbacks {
+  readonly onStateChanged?: (state: SlashUiState) => void;
+  readonly onSlashCompleted?: (report: SlashTraumaReport) => void;
+  readonly onAnimationStateChanged?: (isAnimating: boolean) => void;
+  readonly onAutoXRayRequest?: () => void;
+  readonly onMessage?: (msg: string) => void;
+}
+
+interface RawArcSample { readonly point: Vector3; readonly normal: Vector3; }
+interface ResampledArc { readonly points: Vector3[]; readonly normals: Vector3[]; readonly tangents: Vector3[]; readonly lengthCm: number; }
+interface SlashTextureCache { readonly incisedWoundTex: DynamicTexture; readonly chopWoundTex: DynamicTexture; readonly bloodDropletTex: DynamicTexture; }
+
+const PHYSICS_STEP_COUNT = 22;
+const MIN_HIT_SPACING_WORLD = 0.005; // 0.5 cm
+const MAX_CONTIGUOUS_GAP_WORLD = 0.045; // 4.5 cm air-gap split threshold
+const TAP_DRAG_THRESHOLD_PX = 8;
+const DRAW_CUT_BACK_ANGLE_RAD = (20 * Math.PI) / 180;
+const TRAIL_SAMPLES = 10;
+
+// Cached <= 256x256 procedural DynamicTextures per Scene (NEVER regenerated per slash)
+const sceneTexCache = new WeakMap<Scene, SlashTextureCache>();
+
+function buildWoundTexture(scene: Scene, name: string, isChop: boolean): DynamicTexture {
+  const w = 256, h = 128;
+  const tex = new DynamicTexture(name, { width: w, height: h }, scene, true);
+  const ctx = tex.getContext();
+  ctx.clearRect(0, 0, w, h);
+  for (let x = 0; x < w; x++) {
+    const u = x / (w - 1);
+    const endTaper = isChop ? Math.pow(Math.sin(u * Math.PI), 0.38) : Math.pow(Math.sin(Math.pow(u, 0.85) * Math.PI), 0.55);
+    const halfH = Math.max(2, endTaper * h * (isChop ? 0.46 : 0.4));
+    const cy = h * 0.5;
+    const g = ctx.createLinearGradient(0, cy - halfH, 0, cy + halfH);
+    if (isChop) {
+      g.addColorStop(0.0, 'rgba(92,22,42,0)'); g.addColorStop(0.18, 'rgba(112,26,48,0.72)');
+      g.addColorStop(0.32, 'rgba(168,42,46,0.92)'); g.addColorStop(0.5, 'rgba(34,4,8,1)');
+      g.addColorStop(0.68, 'rgba(168,42,46,0.92)'); g.addColorStop(0.82, 'rgba(112,26,48,0.72)');
+      g.addColorStop(1.0, 'rgba(92,22,42,0)');
+    } else {
+      g.addColorStop(0.0, 'rgba(148,22,32,0)'); g.addColorStop(0.24, 'rgba(168,28,36,0.65)');
+      g.addColorStop(0.36, 'rgba(202,54,58,0.94)'); g.addColorStop(0.5, 'rgba(26,2,6,1)');
+      g.addColorStop(0.64, 'rgba(202,54,58,0.94)'); g.addColorStop(0.76, 'rgba(168,28,36,0.65)');
+      g.addColorStop(1.0, 'rgba(148,22,32,0)');
+    }
+    ctx.fillStyle = g;
+    ctx.fillRect(x, cy - halfH, 1.2, halfH * 2);
+    if (isChop && x % 7 === 0 && endTaper > 0.35) {
+      ctx.fillStyle = 'rgba(72,14,28,0.55)';
+      ctx.fillRect(x, cy - halfH * 0.95, 3, halfH * 0.25);
+      ctx.fillRect(x + 2, cy + halfH * 0.7, 3, halfH * 0.25);
+    }
+  }
+  tex.hasAlpha = true;
+  tex.update();
+  return tex;
+}
+
+function buildBloodDropletTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('slash_blood_droplet_tex', { width: 64, height: 64 }, scene, true);
+  const ctx = tex.getContext();
+  ctx.clearRect(0, 0, 64, 64);
+  const g = ctx.createRadialGradient(28, 26, 3, 32, 32, 28);
+  g.addColorStop(0.0, 'rgba(255,72,72,1)'); g.addColorStop(0.35, 'rgba(185,14,22,0.96)');
+  g.addColorStop(0.78, 'rgba(98,4,10,0.78)'); g.addColorStop(1.0, 'rgba(60,0,4,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(32, 32, 28, 0, Math.PI * 2);
+  ctx.fill();
+  tex.hasAlpha = true;
+  tex.update();
+  return tex;
+}
+
+function getSlashTextureCache(scene: Scene): SlashTextureCache {
+  const existing = sceneTexCache.get(scene);
+  if (existing) return existing;
+  const created: SlashTextureCache = {
+    incisedWoundTex: buildWoundTexture(scene, 'slash_wound_incised_tex', false),
+    chopWoundTex: buildWoundTexture(scene, 'slash_wound_chop_tex', true),
+    bloodDropletTex: buildBloodDropletTexture(scene),
+  };
+  sceneTexCache.set(scene, created);
+  scene.onDisposeObservable.addOnce(() => sceneTexCache.delete(scene));
+  return created;
+}
+
+/** Outer body predicate via characterLoader.ts metadata (never hardcodes a single "skin" name) */
+function isOuterBodyMesh(mesh: AbstractMesh): boolean {
+  if (!mesh.isVisible || !mesh.isPickable || mesh.getTotalVertices() <= 0) return false;
+  const meta = mesh.metadata as { isCharacterBody?: boolean; isSlashVisual?: boolean; isStabVisual?: boolean } | null;
+  return Boolean(meta && meta.isCharacterBody && !meta.isSlashVisual && !meta.isStabVisual);
+}
+
+/** Interleaves DOUBLESIDE ribbon indices per segment so indexCount reveals front+back progressively in sync. */
+function interleaveDoubleSideRibbonIndices(mesh: Mesh, segmentCount: number): number {
+  const raw = mesh.getIndices();
+  if (!raw || segmentCount <= 0) return 0;
+  const expected = segmentCount * 12;
+  if (raw.length === expected) {
+    const half = segmentCount * 6;
+    const out = new Uint32Array(expected);
+    for (let s = 0; s < segmentCount; s++) {
+      for (let k = 0; k < 6; k++) {
+        out[s * 12 + k] = raw[s * 6 + k];
+        out[s * 12 + 6 + k] = raw[half + s * 6 + k];
+      }
+    }
+    mesh.setIndices(out);
+    return 12;
+  }
+  return 6;
+}
+
+/** Aligns locked local axes (+Z hilt->tip, -Y cutting edge, ±X flat thickness) using mandatory hilt anchor formula. */
+function alignSlashWeaponHiltAnchored(
+  root: TransformNode, contactTipPoint: Vector3, cutDir: Vector3, tangent: Vector3,
+  bladeLengthWorld: number, lateralJitterWorld = 0
+): void {
+  if (!isFiniteVec3(contactTipPoint) || !isFiniteVec3(cutDir) || !isFiniteVec3(tangent)) return;
+  const c = cutDir.clone().normalize();
+  const t = tangent.clone().normalize();
+  const bladeForward = c.scale(Math.cos(DRAW_CUT_BACK_ANGLE_RAD)).subtract(t.scale(Math.sin(DRAW_CUT_BACK_ANGLE_RAD)));
+  if (bladeForward.lengthSquared() < 1e-6) return;
+  bladeForward.normalize();
+
+  let edgeDir = t.subtract(bladeForward.scale(Vector3.Dot(t, bladeForward)));
+  if (edgeDir.lengthSquared() < 1e-6) {
+    edgeDir = Vector3.Cross(Math.abs(Vector3.Dot(bladeForward, Vector3.Up())) > 0.95 ? Vector3.Right() : Vector3.Up(), bladeForward);
+  }
+  edgeDir.normalize();
+  const ySpine = edgeDir.scale(-1);
+  const xThick = Vector3.Cross(ySpine, bladeForward);
+  if (xThick.lengthSquared() < 1e-6) return;
+  xThick.normalize();
+  const orthoY = Vector3.Cross(bladeForward, xThick).normalize();
+
+  const rotMat = Matrix.Identity();
+  Matrix.FromXYZAxesToRef(xThick, orthoY, bladeForward, rotMat);
+  if (!root.rotationQuaternion) root.rotationQuaternion = Quaternion.Identity();
+  Quaternion.FromRotationMatrixToRef(rotMat, root.rotationQuaternion);
+
+  // MANDATORY HILT ANCHOR: hiltPos(t) = contactTipPoint(t) - bladeForward * bladeLengthSceneUnits
+  root.position.copyFrom(contactTipPoint.subtract(bladeForward.scale(bladeLengthWorld)).add(xThick.scale(lateralJitterWorld)));
+}
+
+/** Owns ALL runtime meshes, ribbons, preview arcs, bone markers, swing trails, ParticleSystems & observables. */
+export class SlashSession {
+  private readonly scene: Scene;
+  public readonly rootNode: TransformNode;
+  private previewMeshes: Mesh[] = [];
+  private ghostWeapon: BuiltSlashWeapon | null = null;
+  private activeWeapon: BuiltSlashWeapon | null = null;
+  private woundRibbon: Mesh | null = null;
+  private sliceRibbon: Mesh | null = null;
+  private swingTrailRibbon: Mesh | null = null;
+  private boneMarkers: Mesh[] = [];
+  private particleSystems: ParticleSystem[] = [];
+  private observers: Observer<Scene>[] = [];
+  private disposed = false;
+
+  constructor(scene: Scene, parentRig: TransformNode | null) {
+    this.scene = scene;
+    this.rootNode = new TransformNode('slash_session_root', scene);
+    if (parentRig) this.rootNode.parent = parentRig;
+  }
+
+  addObserver(obs: Observer<Scene>): void {
+    if (this.disposed) { this.scene.onBeforeRenderObservable.remove(obs); return; }
+    this.observers.push(obs);
+  }
+  addPreviewMesh(mesh: Mesh): void {
+    mesh.parent = this.rootNode; mesh.isPickable = false; mesh.metadata = { isSlashVisual: true };
+    this.previewMeshes.push(mesh);
+  }
+  setGhostWeapon(wpn: BuiltSlashWeapon | null): void {
+    this.ghostWeapon?.dispose(); this.ghostWeapon = wpn;
+    if (wpn) wpn.root.parent = this.rootNode;
+  }
+  getGhostWeapon(): BuiltSlashWeapon | null { return this.ghostWeapon; }
+  clearPreviewOnly(): void {
+    for (const m of this.previewMeshes) if (!m.isDisposed()) m.dispose(false, true);
+    this.previewMeshes = [];
+    this.setGhostWeapon(null);
+  }
+  setActiveWeapon(wpn: BuiltSlashWeapon | null): void {
+    this.activeWeapon?.dispose(); this.activeWeapon = wpn;
+    if (wpn) wpn.root.parent = this.rootNode;
+  }
+  setWoundRibbon(mesh: Mesh | null): void {
+    this.disposeCachedTexMesh(this.woundRibbon); this.woundRibbon = mesh;
+    if (mesh) { mesh.parent = this.rootNode; mesh.isPickable = false; mesh.metadata = { isSlashVisual: true }; }
+  }
+  setSliceRibbon(mesh: Mesh | null): void {
+    if (this.sliceRibbon && !this.sliceRibbon.isDisposed()) this.sliceRibbon.dispose(false, true);
+    this.sliceRibbon = mesh;
+    if (mesh) { mesh.parent = this.rootNode; mesh.isPickable = false; mesh.metadata = { isSlashVisual: true }; }
+  }
+  setSwingTrail(mesh: Mesh | null): void {
+    if (this.swingTrailRibbon && !this.swingTrailRibbon.isDisposed()) this.swingTrailRibbon.dispose(false, true);
+    this.swingTrailRibbon = mesh;
+    if (mesh) { mesh.parent = this.rootNode; mesh.isPickable = false; mesh.metadata = { isSlashVisual: true }; }
+  }
+  addBoneMarker(mesh: Mesh): void {
+    mesh.parent = this.rootNode; mesh.isPickable = false; mesh.metadata = { isSlashVisual: true, revealed: false };
+    this.boneMarkers.push(mesh);
+  }
+  addParticleSystem(ps: ParticleSystem): void {
+    if (this.disposed) { ps.particleTexture = null; ps.stop(); ps.dispose(); return; }
+    this.particleSystems.push(ps);
+  }
+  setXRayVisualsVisible(enabled: boolean): void {
+    if (this.sliceRibbon && !this.sliceRibbon.isDisposed()) this.sliceRibbon.isVisible = enabled;
+    for (const m of this.boneMarkers) {
+      if (!m.isDisposed()) m.isVisible = enabled && Boolean((m.metadata as { revealed?: boolean } | null)?.revealed);
+    }
+  }
+  private disposeCachedTexMesh(mesh: Mesh | null): void {
+    if (!mesh || mesh.isDisposed()) return;
+    if (mesh.material instanceof StandardMaterial) { mesh.material.diffuseTexture = null; mesh.material.emissiveTexture = null; }
+    mesh.dispose(false, true);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const obs of this.observers) this.scene.onBeforeRenderObservable.remove(obs);
+    this.observers = [];
+    for (const ps of this.particleSystems) { ps.particleTexture = null; ps.stop(); ps.dispose(); }
+    this.particleSystems = [];
+    this.clearPreviewOnly();
+    this.setActiveWeapon(null);
+    this.disposeCachedTexMesh(this.woundRibbon); this.woundRibbon = null;
+    if (this.sliceRibbon && !this.sliceRibbon.isDisposed()) this.sliceRibbon.dispose(false, true);
+    this.sliceRibbon = null;
+    if (this.swingTrailRibbon && !this.swingTrailRibbon.isDisposed()) this.swingTrailRibbon.dispose(false, true);
+    this.swingTrailRibbon = null;
+    for (const m of this.boneMarkers) if (!m.isDisposed()) m.dispose(false, true);
+    this.boneMarkers = [];
+    if (!this.rootNode.isDisposed()) this.rootNode.dispose(false, false);
+  }
+}
+
+export class SlashController {
+  private readonly scene: Scene;
+  private readonly canvas: HTMLCanvasElement;
+  private readonly camera: ArcRotateCamera;
+  private readonly organsRig: BuiltOrgansRig | null;
+  private readonly subjectRig: TransformNode | null;
+  private readonly getCharacterBounds: () => { min: Vector3; max: Vector3 } | null;
+  private readonly callbacks: SlashControllerCallbacks;
+
+  private enabled = false;
+  private drawMode = false;
+  private isAnimating = false;
+  private xrayEnabled = false;
+  private slashCounter = 0;
+
+  private presetId: SlashWeaponId = 'katana';
+  private swingForceN = 320;
+  private bladePitchDeg = 0;
+  private activeQuickArc: QuickArcOrientation = 'horizontal';
+
+  private session: SlashSession | null = null;
+  private rawArc: RawArcSample[] = [];
+  private rawCameraViewDir: Vector3 | null = null;
+  private quickArcAnchor: { point: Vector3; normal: Vector3; viewDir: Vector3 } | null = null;
+  private resampledArc: ResampledArc | null = null;
+  private latestResult: SlashSimulationResult | null = null;
+
+  private isDrawingStroke = false;
+  private drawPointerId: number | null = null;
+  private lastDrawScreenX = 0;
+  private lastDrawScreenY = 0;
+  private strokeRuns: RawArcSample[][] = [];
+  private activeRun: RawArcSample[] = [];
+  private strokeViewDir: Vector3 | null = null;
+  private savedTouchAction: string | null = null;
+
+  private readonly orbitPointers = new Map<number, { x: number; y: number }>();
+  private orbitDownX = 0;
+  private orbitDownY = 0;
+  private orbitHadMultiTouch = false;
+
+  private readonly onPointerDownBound: (ev: PointerEvent) => void;
+  private readonly onPointerMoveBound: (ev: PointerEvent) => void;
+  private readonly onPointerUpBound: (ev: PointerEvent) => void;
+  private readonly onPointerCancelBound: (ev: PointerEvent) => void;
+
+  constructor(
+    scene: Scene, canvas: HTMLCanvasElement, camera: ArcRotateCamera,
+    organsRig: BuiltOrgansRig | null, subjectRig: TransformNode | null,
+    getCharacterBounds: () => { min: Vector3; max: Vector3 } | null,
+    callbacks: SlashControllerCallbacks = {}
+  ) {
+    this.scene = scene; this.canvas = canvas; this.camera = camera;
+    this.organsRig = organsRig; this.subjectRig = subjectRig;
+    this.getCharacterBounds = getCharacterBounds; this.callbacks = callbacks;
+
+    this.onPointerDownBound = (ev) => this.handlePointerDown(ev);
+    this.onPointerMoveBound = (ev) => this.handlePointerMove(ev);
+    this.onPointerUpBound = (ev) => this.handlePointerEnd(ev, false);
+    this.onPointerCancelBound = (ev) => this.handlePointerEnd(ev, true);
+
+    this.canvas.addEventListener('pointerdown', this.onPointerDownBound);
+    window.addEventListener('pointermove', this.onPointerMoveBound);
+    window.addEventListener('pointerup', this.onPointerUpBound);
+    window.addEventListener('pointercancel', this.onPointerCancelBound);
+  }
+
+  private restoreCameraControlFailSafe(): void {
+    this.isDrawingStroke = false;
+    this.drawPointerId = null;
+    if (this.savedTouchAction !== null) {
+      this.canvas.style.touchAction = this.savedTouchAction;
+      this.savedTouchAction = null;
+    }
+    this.camera.attachControl(this.canvas, true);
+  }
+
+  private lockCameraForDraw(): void {
+    if (this.savedTouchAction === null) this.savedTouchAction = this.canvas.style.touchAction;
+    this.canvas.style.touchAction = 'none';
+    this.camera.detachControl();
+  }
+
+  private emitState(): void {
+    this.callbacks.onStateChanged?.({
+      drawMode: this.drawMode, hasArc: this.hasValidArc(),
+      arcLengthCm: this.resampledArc ? Math.round(this.resampledArc.lengthCm * 10) / 10 : 0,
+      isAnimating: this.isAnimating, activeQuickArc: this.activeQuickArc, presetId: this.presetId,
+    });
+  }
+
+  private ensureSession(): SlashSession {
+    if (!this.session) this.session = new SlashSession(this.scene, this.subjectRig);
+    return this.session;
+  }
+
+  private disposeSession(): void {
+    this.isAnimating = false;
+    this.callbacks.onAnimationStateChanged?.(false);
+    this.session?.dispose();
+    this.session = null;
+    this.organsRig?.clearAllDamageHighlights();
+  }
+
+  setEnabled(enabled: boolean): void {
+    if (this.enabled === enabled) return;
+    this.enabled = enabled;
+    this.orbitPointers.clear();
+    this.orbitHadMultiTouch = false;
+    this.drawMode = false;
+    this.restoreCameraControlFailSafe();
+    if (!enabled) {
+      this.rawArc = []; this.rawCameraViewDir = null; this.quickArcAnchor = null;
+      this.resampledArc = null; this.latestResult = null;
+      this.disposeSession();
+    } else {
+      this.ensureSession();
+    }
+    this.emitState();
+  }
+
+  setDrawMode(enabled: boolean): void {
+    if (!this.enabled || (this.isAnimating && enabled)) return;
+    this.drawMode = enabled;
+    if (enabled) this.lockCameraForDraw();
+    else this.restoreCameraControlFailSafe();
+    this.emitState();
+  }
+
+  setPresetId(id: SlashWeaponId): void {
+    if (this.presetId === id) return;
+    this.presetId = id;
+    if (this.enabled && !this.isAnimating && this.rawArc.length >= 2) this.rebuildClampedPreviewFromRawArc();
+    this.emitState();
+  }
+
+  setSwingForceN(forceN: number): void {
+    if (Number.isFinite(forceN)) this.swingForceN = Math.max(80, Math.min(700, Math.round(forceN)));
+  }
+
+  setBladePitchDeg(deg: number): void {
+    if (!Number.isFinite(deg)) return;
+    this.bladePitchDeg = Math.max(-45, Math.min(45, Math.round(deg)));
+    if (this.enabled && !this.isAnimating && this.resampledArc) this.updateGhostWeaponTransform();
+  }
+
+  /** Live X-Ray sync for slice plane and bone kerf/fracture markers (even if toggled AFTER slashing) */
+  setXRayMode(enabled: boolean): void {
+    this.xrayEnabled = enabled;
+    this.session?.setXRayVisualsVisible(enabled);
+  }
+
+  setQuickArcOrientation(orientation: QuickArcOrientation): void {
+    this.activeQuickArc = orientation;
+    if (this.enabled && !this.isAnimating && this.quickArcAnchor) {
+      this.projectQuickArcFromAnchor(this.quickArcAnchor.point, this.quickArcAnchor.viewDir, orientation);
+    }
+    this.emitState();
+  }
+
+  clearArc(): void {
+    if (this.isAnimating) return;
+    this.rawArc = []; this.rawCameraViewDir = null; this.quickArcAnchor = null; this.resampledArc = null;
+    this.session?.clearPreviewOnly();
+    this.emitState();
+  }
+
+  resetSession(): void {
+    this.drawMode = false;
+    this.restoreCameraControlFailSafe();
+    this.rawArc = []; this.rawCameraViewDir = null; this.quickArcAnchor = null;
+    this.resampledArc = null; this.latestResult = null;
+    this.disposeSession();
+    if (this.enabled) this.ensureSession();
+    this.emitState();
+  }
+
+  isEnabled(): boolean { return this.enabled; }
+  isDrawMode(): boolean { return this.drawMode; }
+  getPresetId(): SlashWeaponId { return this.presetId; }
+  getSwingForceN(): number { return this.swingForceN; }
+  getBladePitchDeg(): number { return this.bladePitchDeg; }
+  getActiveQuickArc(): QuickArcOrientation { return this.activeQuickArc; }
+  getLatestReport(): SlashTraumaReport | null { return this.latestResult?.report ?? null; }
+  hasValidArc(): boolean { return this.resampledArc !== null && this.resampledArc.points.length >= 2; }
+  getIsAnimating(): boolean { return this.isAnimating; }
+
+  dispose(): void {
+    this.canvas.removeEventListener('pointerdown', this.onPointerDownBound);
+    window.removeEventListener('pointermove', this.onPointerMoveBound);
+    window.removeEventListener('pointerup', this.onPointerUpBound);
+    window.removeEventListener('pointercancel', this.onPointerCancelBound);
+    this.drawMode = false;
+    this.restoreCameraControlFailSafe();
+    this.disposeSession();
+  }
+
+  // --- Strict Mode-Guarded Mobile Draw & Quick-Arc Handlers ---
+
+  private handlePointerDown(ev: PointerEvent): void {
+    if (!this.enabled || this.isAnimating) return;
+    if (this.drawMode) {
+      if (this.isDrawingStroke) return;
+      this.isDrawingStroke = true;
+      this.drawPointerId = ev.pointerId;
+      this.lastDrawScreenX = ev.clientX;
+      this.lastDrawScreenY = ev.clientY;
+      this.strokeRuns = [];
+      this.activeRun = [];
+      this.strokeViewDir = this.camera.getForwardRay(1).direction.clone().normalize();
+      this.sampleDrawHitAt(ev.clientX, ev.clientY);
+      return;
+    }
+    if (this.orbitPointers.size === 0) {
+      this.orbitDownX = ev.clientX; this.orbitDownY = ev.clientY; this.orbitHadMultiTouch = false;
+    }
+    this.orbitPointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (this.orbitPointers.size >= 2) this.orbitHadMultiTouch = true;
+  }
+
+  private handlePointerMove(ev: PointerEvent): void {
+    if (!this.enabled) return;
+    if (this.drawMode && this.isDrawingStroke && ev.pointerId === this.drawPointerId) {
+      if (Math.hypot(ev.clientX - this.lastDrawScreenX, ev.clientY - this.lastDrawScreenY) < 4) return;
+      this.lastDrawScreenX = ev.clientX; this.lastDrawScreenY = ev.clientY;
+      this.sampleDrawHitAt(ev.clientX, ev.clientY);
+      return;
+    }
+    if (this.orbitPointers.has(ev.pointerId)) this.orbitPointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+  }
+
+  private handlePointerEnd(ev: PointerEvent, isCancel: boolean): void {
+    if (!this.enabled) return;
+    if (this.drawMode || this.isDrawingStroke) {
+      if (this.isDrawingStroke && ev.pointerId === this.drawPointerId) {
+        if (!isCancel) { this.sampleDrawHitAt(ev.clientX, ev.clientY); this.finalizeDrawnStroke(); }
+        this.drawMode = false;
+        this.restoreCameraControlFailSafe();
+        this.emitState();
+      } else if (isCancel) {
+        this.drawMode = false;
+        this.restoreCameraControlFailSafe();
+        this.emitState();
+      }
+      return;
+    }
+    const wasActive = this.orbitPointers.delete(ev.pointerId);
+    if (this.orbitPointers.size > 0) return;
+    const allowTap = !isCancel && wasActive && !this.orbitHadMultiTouch && !this.isAnimating;
+    this.orbitHadMultiTouch = false;
+    if (allowTap && Math.hypot(ev.clientX - this.orbitDownX, ev.clientY - this.orbitDownY) <= TAP_DRAG_THRESHOLD_PX) {
+      this.placeQuickArcAtScreenPoint(ev.clientX, ev.clientY);
+    }
+  }
+
+  private sampleDrawHitAt(clientX: number, clientY: number): void {
+    const rect = this.canvas.getBoundingClientRect();
+    const ray = this.scene.createPickingRay(clientX - rect.left, clientY - rect.top, null, this.camera, false);
+    if (!isFiniteVec3(ray.direction) || ray.direction.lengthSquared() < 1e-8) return;
+    const pick = this.scene.pickWithRay(ray, isOuterBodyMesh, false);
+    if (!pick || !pick.hit || !isFiniteVec3(pick.pickedPoint)) {
+      if (this.activeRun.length > 0) { this.strokeRuns.push(this.activeRun); this.activeRun = []; }
+      return;
+    }
+    const pt = pick.pickedPoint.clone();
+    const rawN = pick.getNormal(true);
+    const norm = isFiniteVec3(rawN) && rawN.lengthSquared() > 1e-6 ? rawN.normalize() : ray.direction.scale(-1).normalize();
+    if (this.activeRun.length > 0) {
+      const d = Vector3.Distance(this.activeRun[this.activeRun.length - 1].point, pt);
+      if (d < MIN_HIT_SPACING_WORLD) return;
+      if (d > MAX_CONTIGUOUS_GAP_WORLD) { this.strokeRuns.push(this.activeRun); this.activeRun = [{ point: pt, normal: norm }]; return; }
+    }
+    this.activeRun.push({ point: pt, normal: norm });
+  }
+
+  private finalizeDrawnStroke(): void {
+    if (this.activeRun.length > 0) { this.strokeRuns.push(this.activeRun); this.activeRun = []; }
+    let bestRun: RawArcSample[] = [], bestLen = 0;
+    for (const run of this.strokeRuns) {
+      if (run.length < 2) continue;
+      let len = 0;
+      for (let i = 1; i < run.length; i++) len += Vector3.Distance(run[i - 1].point, run[i].point);
+      if (len > bestLen) { bestLen = len; bestRun = run; }
+    }
+    if (bestRun.length < 2 || bestLen * SLASH_WORLD_TO_CM < 1.2) {
+      this.callbacks.onMessage?.('ลากเส้นฟันไม่โดนลำตัวเพียงพอ — ลองลากข้ามร่างกายอีกครั้ง');
+      return;
+    }
+    this.rawArc = bestRun;
+    this.rawCameraViewDir = this.strokeViewDir ?? this.camera.getForwardRay(1).direction.clone().normalize();
+    const mid = bestRun[Math.floor(bestRun.length * 0.5)];
+    this.quickArcAnchor = { point: mid.point.clone(), normal: mid.normal.clone(), viewDir: this.rawCameraViewDir.clone() };
+    this.rebuildClampedPreviewFromRawArc();
+  }
+
+  private placeQuickArcAtScreenPoint(clientX: number, clientY: number): void {
+    const rect = this.canvas.getBoundingClientRect();
+    const ray = this.scene.createPickingRay(clientX - rect.left, clientY - rect.top, null, this.camera, false);
+    if (!isFiniteVec3(ray.direction) || ray.direction.lengthSquared() < 1e-8) return;
+    const pick = this.scene.pickWithRay(ray, isOuterBodyMesh, false);
+    if (!pick || !pick.hit || !isFiniteVec3(pick.pickedPoint)) return;
+    const rawN = pick.getNormal(true);
+    const norm = isFiniteVec3(rawN) && rawN.lengthSquared() > 1e-6 ? rawN.normalize() : ray.direction.scale(-1).normalize();
+    const viewDir = ray.direction.clone().normalize();
+    this.quickArcAnchor = { point: pick.pickedPoint.clone(), normal: norm, viewDir };
+    this.projectQuickArcFromAnchor(pick.pickedPoint, viewDir, this.activeQuickArc);
+  }
+
+  private projectQuickArcFromAnchor(anchorPoint: Vector3, viewDir: Vector3, orientation: QuickArcOrientation): void {
+    // Probe full 24 cm span into rawArc so live preset switching clamps/expands to min(maxContactLengthCm, 24 cm)
+    const spanWorld = 24 * SLASH_CM_TO_WORLD;
+    const v = viewDir.clone().normalize();
+    const camRight = Vector3.Cross(Math.abs(Vector3.Dot(v, Vector3.Up())) > 0.95 ? Vector3.Right() : Vector3.Up(), v).normalize();
+    const camUp = Vector3.Cross(v, camRight).normalize();
+    const sweepAxis =
+      orientation === 'diag_down' ? camRight.scale(0.76).subtract(camUp.scale(0.65)).normalize()
+        : orientation === 'diag_up' ? camRight.scale(0.76).add(camUp.scale(0.65)).normalize()
+          : camRight.clone();
+
+    const runs: RawArcSample[][] = [];
+    let currentRun: RawArcSample[] = [];
+    for (let i = 0; i < 25; i++) {
+      const origin = anchorPoint.add(sweepAxis.scale((i / 24 - 0.5) * spanWorld)).subtract(v.scale(0.24));
+      const pick = this.scene.pickWithRay(new Ray(origin, v, 0.59), isOuterBodyMesh, false);
+      if (!pick || !pick.hit || !isFiniteVec3(pick.pickedPoint)) {
+        if (currentRun.length > 0) { runs.push(currentRun); currentRun = []; }
+        continue;
+      }
+      const pt = pick.pickedPoint.clone();
+      const rawN = pick.getNormal(true);
+      const norm = isFiniteVec3(rawN) && rawN.lengthSquared() > 1e-6 ? rawN.normalize() : v.scale(-1);
+      if (currentRun.length > 0) {
+        const d = Vector3.Distance(currentRun[currentRun.length - 1].point, pt);
+        if (d < MIN_HIT_SPACING_WORLD) continue;
+        if (d > MAX_CONTIGUOUS_GAP_WORLD) { runs.push(currentRun); currentRun = [{ point: pt, normal: norm }]; continue; }
+      }
+      currentRun.push({ point: pt, normal: norm });
+    }
+    if (currentRun.length > 0) runs.push(currentRun);
+
+    let bestRun: RawArcSample[] = [], bestScore = -Infinity;
+    for (const r of runs) {
+      if (r.length < 2) continue;
+      let minD = Infinity, len = 0;
+      for (let i = 0; i < r.length; i++) {
+        minD = Math.min(minD, Vector3.Distance(r[i].point, anchorPoint));
+        if (i > 0) len += Vector3.Distance(r[i - 1].point, r[i].point);
+      }
+      if (len - minD * 2.5 > bestScore) { bestScore = len - minD * 2.5; bestRun = r; }
+    }
+    if (bestRun.length < 2) {
+      this.callbacks.onMessage?.('พื้นที่แคบเกินไปสำหรับแนวฟันด่วน — ลองแตะลำตัวหรือใช้ Draw Slash');
+      return;
+    }
+    this.rawArc = bestRun;
+    this.rawCameraViewDir = v;
+    this.rebuildClampedPreviewFromRawArc();
+  }
+
+  private rebuildClampedPreviewFromRawArc(): void {
+    if (this.rawArc.length < 2) return;
+    const preset = getSlashWeaponPreset(this.presetId);
+    const clamped = this.clampAndResampleArc(this.rawArc, preset.maxContactLengthCm, PHYSICS_STEP_COUNT);
+    if (!clamped) return;
+    this.resampledArc = clamped;
+    this.buildPreviewVisuals(clamped, preset);
+    this.emitState();
+  }
+
+  private clampAndResampleArc(raw: readonly RawArcSample[], maxContactCm: number, steps: number): ResampledArc | null {
+    if (raw.length < 2) return null;
+    const cumCm: number[] = [0];
+    for (let i = 1; i < raw.length; i++) cumCm.push(cumCm[i - 1] + Vector3.Distance(raw[i - 1].point, raw[i].point) * SLASH_WORLD_TO_CM);
+    const totalCm = cumCm[cumCm.length - 1];
+    if (!Number.isFinite(totalCm) || totalCm < 0.8) return null;
+
+    const halfSpan = Math.min(totalCm, maxContactCm) * 0.5;
+    const startCm = Math.max(0, totalCm * 0.5 - halfSpan);
+    const endCm = Math.min(totalCm, totalCm * 0.5 + halfSpan);
+    const spanCm = endCm - startCm;
+    if (spanCm < 0.8) return null;
+
+    const sampleAt = (distCm: number): RawArcSample => {
+      if (distCm <= 0) return raw[0];
+      if (distCm >= totalCm) return raw[raw.length - 1];
+      let lo = 0, hi = cumCm.length - 1;
+      while (lo + 1 < hi) { const mid = (lo + hi) >> 1; if (cumCm[mid] <= distCm) lo = mid; else hi = mid; }
+      const f = (distCm - cumCm[lo]) / Math.max(1e-5, cumCm[hi] - cumCm[lo]);
+      const n = Vector3.Lerp(raw[lo].normal, raw[hi].normal, f);
+      return { point: Vector3.Lerp(raw[lo].point, raw[hi].point, f), normal: n.lengthSquared() > 1e-6 ? n.normalize() : raw[lo].normal.clone() };
+    };
+
+    const ctrlPts: Vector3[] = [sampleAt(startCm).point];
+    for (let i = 0; i < raw.length; i++) if (cumCm[i] > startCm + 0.15 && cumCm[i] < endCm - 0.15) ctrlPts.push(raw[i].point.clone());
+    ctrlPts.push(sampleAt(endCm).point);
+
+    const densePts = ctrlPts.length >= 3 ? Curve3.CreateCatmullRomSpline(ctrlPts, 5, false).getPoints() : ctrlPts;
+    const denseCum: number[] = [0];
+    for (let i = 1; i < densePts.length; i++) denseCum.push(denseCum[i - 1] + Vector3.Distance(densePts[i - 1], densePts[i]));
+    const denseTotal = denseCum[denseCum.length - 1];
+    if (!Number.isFinite(denseTotal) || denseTotal < 0.008) return null;
+
+    const points: Vector3[] = [], normals: Vector3[] = [], tangents: Vector3[] = [];
+    for (let s = 0; s < steps; s++) {
+      const frac = s / (steps - 1);
+      const targetW = frac * denseTotal;
+      let idx = 0;
+      while (idx + 1 < denseCum.length && denseCum[idx + 1] < targetW) idx++;
+      const nextIdx = Math.min(densePts.length - 1, idx + 1);
+      const lf = Math.max(0, Math.min(1, (targetW - denseCum[idx]) / Math.max(1e-6, denseCum[nextIdx] - denseCum[idx])));
+      points.push(Vector3.Lerp(densePts[idx], densePts[nextIdx], lf));
+      normals.push(sampleAt(startCm + frac * spanCm).normal.clone());
+    }
+    for (let i = 0; i < points.length; i++) {
+      const d = points[Math.min(points.length - 1, i + 1)].subtract(points[Math.max(0, i - 1)]);
+      tangents.push(d.lengthSquared() > 1e-8 ? d.normalize() : Vector3.Right());
+    }
+    return { points, normals, tangents, lengthCm: denseTotal * SLASH_WORLD_TO_CM };
+  }
+
+  private buildPreviewVisuals(arc: ResampledArc, preset: SlashWeaponPreset): void {
+    const session = this.ensureSession();
+    session.clearPreviewOnly();
+
+    const lifted = arc.points.map((p, i) => p.add(arc.normals[i].scale(0.004)));
+    const arcTube = MeshBuilder.CreateTube('slash_preview_arc', { path: lifted, radius: 0.0032, tessellation: 10 }, this.scene);
+    const arcMat = new StandardMaterial('slash_preview_arc_mat', this.scene);
+    arcMat.emissiveColor = preset.woundClass === 'chop' ? new Color3(0.98, 0.56, 0.14) : new Color3(0.14, 0.92, 0.88);
+    arcMat.diffuseColor = arcMat.emissiveColor.clone();
+    arcMat.disableLighting = true;
+    arcMat.alpha = 0.92;
+    arcTube.material = arcMat;
+    arcTube.renderingGroupId = 1;
+    session.addPreviewMesh(arcTube);
+
+    const arrow = MeshBuilder.CreateCylinder('slash_preview_arrow', { height: 0.022, diameterTop: 0, diameterBottom: 0.015, tessellation: 10 }, this.scene);
+    const arrowMat = new StandardMaterial('slash_preview_arrow_mat', this.scene);
+    arrowMat.emissiveColor = new Color3(1.0, 0.84, 0.25);
+    arrowMat.diffuseColor = arrowMat.emissiveColor.clone();
+    arrowMat.disableLighting = true;
+    arrow.material = arrowMat;
+    arrow.renderingGroupId = 1;
+    const endTan = arc.tangents[arc.tangents.length - 1];
+    const rx = Vector3.Cross(Math.abs(Vector3.Dot(endTan, Vector3.Up())) > 0.96 ? Vector3.Right() : Vector3.Up(), endTan).normalize();
+    const rotMat = Matrix.Identity();
+    Matrix.FromXYZAxesToRef(rx, endTan, Vector3.Cross(endTan, rx).normalize(), rotMat);
+    arrow.rotationQuaternion = Quaternion.FromRotationMatrix(rotMat);
+    arrow.position.copyFrom(lifted[lifted.length - 1].add(endTan.scale(0.008)));
+    session.addPreviewMesh(arrow);
+
+    session.setGhostWeapon(buildSlashWeapon(preset, this.scene, SLASH_CM_TO_WORLD, { ghost: true, namePrefix: `slash_ghost_${preset.id}` }));
+    this.updateGhostWeaponTransform();
+  }
+
+  private updateGhostWeaponTransform(): void {
+    const ghost = this.session?.getGhostWeapon();
+    if (!ghost || !this.resampledArc || !this.rawCameraViewDir) return;
+    const preset = getSlashWeaponPreset(this.presetId);
+    const cutDir = computeUnifiedCutDirection(
+      this.resampledArc.points, this.resampledArc.normals, this.resampledArc.tangents,
+      this.rawCameraViewDir, (this.bladePitchDeg * Math.PI) / 180
+    );
+    if (!cutDir) return;
+    alignSlashWeaponHiltAnchored(
+      ghost.root, this.resampledArc.points[0].subtract(cutDir.scale(0.018)),
+      cutDir, this.resampledArc.tangents[0], preset.bladeLengthCm * SLASH_CM_TO_WORLD
+    );
+  }
+
+  // --- Pre-Computed Execution, Progressive Reveal, Blood & Hilt-Anchored Animation ---
+
+  executeSlash(): SlashTraumaReport | null {
+    if (!this.enabled || this.isAnimating || !this.resampledArc || !this.rawCameraViewDir) return null;
+    const arc = this.resampledArc;
+    const viewDir = this.rawCameraViewDir.clone();
+    const preset = getSlashWeaponPreset(this.presetId);
+
+    this.disposeSession();
+    const session = this.ensureSession();
+    this.slashCounter += 1;
+
+    const result = simulateSlash({
+      scene: this.scene, organsRig: this.organsRig, arcPoints: arc.points, arcNormals: arc.normals,
+      cameraViewDir: viewDir, swingForceN: this.swingForceN, bladePitchRad: (this.bladePitchDeg * Math.PI) / 180,
+      preset, slashNumber: this.slashCounter, characterBounds: this.getCharacterBounds(),
+    });
+    if (!result) { this.buildPreviewVisuals(arc, preset); this.emitState(); return null; }
+
+    this.latestResult = result;
+    this.isAnimating = true;
+    this.callbacks.onAnimationStateChanged?.(true);
+    this.emitState();
+
+    const weapon = buildSlashWeapon(preset, this.scene, SLASH_CM_TO_WORLD, { ghost: false, namePrefix: `slash_active_${this.slashCounter}` });
+    session.setActiveWeapon(weapon);
+
+    const { mesh: woundRibbon, indicesPerSeg: woundIdxPerSeg } = this.buildWoundRibbon(result);
+    if (woundRibbon && woundRibbon.subMeshes.length > 0) { woundRibbon.subMeshes[0].indexCount = 0; session.setWoundRibbon(woundRibbon); }
+
+    const { mesh: sliceRibbon, indicesPerSeg: sliceIdxPerSeg } = this.buildSliceRibbon(result);
+    if (sliceRibbon && sliceRibbon.subMeshes.length > 0) {
+      sliceRibbon.subMeshes[0].indexCount = 0;
+      sliceRibbon.isVisible = this.xrayEnabled;
+      session.setSliceRibbon(sliceRibbon);
+    }
+
+    const boneMarkers = this.buildBoneImpactMarkers(session, result);
+    const trail = this.buildSwingTrailRibbon(session, result);
+    const blood = this.createBloodSystems(session, result);
+
+    this.callbacks.onAutoXRayRequest?.();
+    this.startSlashAnimation(session, result, weapon, woundRibbon, woundIdxPerSeg, sliceRibbon, sliceIdxPerSeg, boneMarkers, trail, blood);
+    return result.report;
+  }
+
+  private buildWoundRibbon(result: SlashSimulationResult): { mesh: Mesh | null; indicesPerSeg: number } {
+    const n = result.arcPoints.length;
+    if (n < 2) return { mesh: null, indicesPerSeg: 6 };
+    const leftPath: Vector3[] = [], rightPath: Vector3[] = [];
+    const isChop = result.preset.woundClass === 'chop';
+
+    for (let i = 0; i < n; i++) {
+      const lifted = result.arcPoints[i].add(result.arcNormals[i].scale(0.002)); // +0.2 cm offset
+      let side = Vector3.Cross(result.tangents[i], result.arcNormals[i]);
+      if (side.lengthSquared() < 1e-6) {
+        side = Vector3.Cross(result.tangents[i], Math.abs(Vector3.Dot(result.tangents[i], Vector3.Up())) > 0.95 ? Vector3.Right() : Vector3.Up());
+      }
+      side.normalize();
+      const depthRatio = Math.min(1, result.actualDepthCm[i] / Math.max(1.5, result.preset.maxBaseCutDepthCm));
+      const halfW = (isChop ? 0.35 + depthRatio * 1.15 : 0.16 + depthRatio * 0.78) * SLASH_CM_TO_WORLD;
+      leftPath.push(lifted.add(side.scale(halfW)));
+      rightPath.push(lifted.subtract(side.scale(halfW)));
+    }
+
+    const ribbon = MeshBuilder.CreateRibbon(`slash_wound_ribbon_${this.slashCounter}`, { pathArray: [leftPath, rightPath], sideOrientation: Mesh.DOUBLESIDE }, this.scene);
+    const indicesPerSeg = interleaveDoubleSideRibbonIndices(ribbon, n - 1);
+    const cache = getSlashTextureCache(this.scene);
+    const mat = new StandardMaterial(`slash_wound_mat_${this.slashCounter}`, this.scene);
+    mat.diffuseTexture = isChop ? cache.chopWoundTex : cache.incisedWoundTex;
+    mat.diffuseTexture.hasAlpha = true;
+    mat.useAlphaFromDiffuseTexture = true;
+    mat.emissiveColor = new Color3(0.14, 0.01, 0.02);
+    mat.specularColor = new Color3(0.32, 0.08, 0.08);
+    mat.backFaceCulling = false;
+    mat.zOffset = -2;
+    ribbon.material = mat;
+    ribbon.renderingGroupId = 0;
+    return { mesh: ribbon, indicesPerSeg };
+  }
+
+  private buildSliceRibbon(result: SlashSimulationResult): { mesh: Mesh | null; indicesPerSeg: number } {
+    const n = result.arcPoints.length;
+    if (n < 2) return { mesh: null, indicesPerSeg: 6 };
+    const ribbon = MeshBuilder.CreateRibbon(
+      `slash_xray_slice_${this.slashCounter}`,
+      { pathArray: [result.arcPoints.map((p) => p.clone()), result.bottomPoints.map((p) => p.clone())], sideOrientation: Mesh.DOUBLESIDE },
+      this.scene
+    );
+    const indicesPerSeg = interleaveDoubleSideRibbonIndices(ribbon, n - 1);
+    const mat = new StandardMaterial(`slash_xray_slice_mat_${this.slashCounter}`, this.scene);
+    mat.diffuseColor = new Color3(0.92, 0.08, 0.16);
+    mat.emissiveColor = new Color3(0.68, 0.05, 0.1);
+    mat.alpha = 0.58;
+    mat.backFaceCulling = false;
+    ribbon.material = mat;
+    ribbon.renderingGroupId = 1;
+    return { mesh: ribbon, indicesPerSeg };
+  }
+
+  private buildBoneImpactMarkers(session: SlashSession, result: SlashSimulationResult): { mesh: Mesh; stepIndex: number }[] {
+    return result.boneImpactPoints.map((imp, i) => {
+      const isFrac = imp.tier === 'fracture';
+      const marker = MeshBuilder.CreatePolyhedron(`slash_bone_marker_${this.slashCounter}_${i}`, { type: 1, size: isFrac ? 0.0085 : 0.006 }, this.scene);
+      const mat = new StandardMaterial(`slash_bone_marker_mat_${this.slashCounter}_${i}`, this.scene);
+      mat.emissiveColor = isFrac ? new Color3(1.0, 0.36, 0.14) : new Color3(1.0, 0.85, 0.22);
+      mat.diffuseColor = mat.emissiveColor.clone();
+      mat.disableLighting = true;
+      marker.material = mat;
+      marker.position.copyFrom(imp.point);
+      marker.renderingGroupId = 1;
+      marker.isVisible = false;
+      session.addBoneMarker(marker);
+      return { mesh: marker, stepIndex: imp.stepIndex };
+    });
+  }
+
+  private buildSwingTrailRibbon(session: SlashSession, result: SlashSimulationResult) {
+    const initPt = result.arcPoints[0].subtract(result.cutDir.scale(0.08));
+    const outerPts = Array.from({ length: TRAIL_SAMPLES }, () => initPt.clone());
+    const innerPts = Array.from({ length: TRAIL_SAMPLES }, () => initPt.clone());
+    const mesh = MeshBuilder.CreateRibbon(`slash_swing_trail_${this.slashCounter}`, { pathArray: [outerPts, innerPts], updatable: true, sideOrientation: Mesh.DOUBLESIDE }, this.scene);
+    const mat = new StandardMaterial(`slash_swing_trail_mat_${this.slashCounter}`, this.scene);
+    mat.emissiveColor = new Color3(0.95, 0.96, 1.0);
+    mat.diffuseColor = new Color3(0.85, 0.9, 1.0);
+    mat.disableLighting = true;
+    mat.alpha = 0.36;
+    mat.backFaceCulling = false;
+    mesh.material = mat;
+    mesh.renderingGroupId = 1;
+    session.setSwingTrail(mesh);
+    return { mesh, mat, outerPts, innerPts };
+  }
+
+  /** Lightweight mobile blood systems (cached 64x64 droplet texture; total capacity 90+110+90 = 290 <= 300) */
+  private createBloodSystems(session: SlashSession, result: SlashSimulationResult) {
+    const dropletTex = getSlashTextureCache(this.scene).bloodDropletTex;
+    const castOffEmitterPos = result.arcPoints[0].clone();
+    const castOff = new ParticleSystem(`slash_blood_castoff_${this.slashCounter}`, 90, this.scene);
+    castOff.particleTexture = dropletTex; castOff.emitter = castOffEmitterPos;
+    castOff.minSize = 0.005; castOff.maxSize = 0.013; castOff.minLifeTime = 0.22; castOff.maxLifeTime = 0.48;
+    castOff.emitRate = 0; castOff.minEmitPower = 0.65; castOff.maxEmitPower = 1.65;
+    castOff.gravity = new Vector3(0, -3.2, 0);
+    castOff.color1 = new Color4(0.75, 0.04, 0.06, 0.95); castOff.color2 = new Color4(0.52, 0.02, 0.03, 0.9);
+    castOff.colorDead = new Color4(0.28, 0.01, 0.02, 0);
+    castOff.blendMode = ParticleSystem.BLENDMODE_STANDARD;
+    castOff.start();
+    session.addParticleSystem(castOff);
+
+    const dripEmitterPos = result.arcPoints[0].clone();
+    const woundDrips = new ParticleSystem(`slash_blood_drips_${this.slashCounter}`, 110, this.scene);
+    woundDrips.particleTexture = dropletTex; woundDrips.emitter = dripEmitterPos;
+    woundDrips.minEmitBox = new Vector3(-0.006, -0.004, -0.006); woundDrips.maxEmitBox = new Vector3(0.006, 0.004, 0.006);
+    woundDrips.minSize = 0.006; woundDrips.maxSize = 0.014; woundDrips.minLifeTime = 0.7; woundDrips.maxLifeTime = 1.5;
+    woundDrips.emitRate = 0; woundDrips.direction1 = new Vector3(-0.08, -0.18, -0.08); woundDrips.direction2 = new Vector3(0.08, -0.04, 0.08);
+    woundDrips.minEmitPower = 0.05; woundDrips.maxEmitPower = 0.16; woundDrips.gravity = new Vector3(0, -1.8, 0);
+    woundDrips.color1 = new Color4(0.62, 0.02, 0.04, 0.95); woundDrips.color2 = new Color4(0.42, 0.01, 0.02, 0.88);
+    woundDrips.colorDead = new Color4(0.22, 0, 0.01, 0);
+    woundDrips.blendMode = ParticleSystem.BLENDMODE_STANDARD;
+    woundDrips.start();
+    session.addParticleSystem(woundDrips);
+
+    let arterialSpurt: ParticleSystem | null = null;
+    if (result.hasMajorVesselOrHeartHit) {
+      const idx = result.majorVesselStepIndex >= 0 ? result.majorVesselStepIndex : Math.floor(result.arcPoints.length * 0.45);
+      const outDir = result.arcNormals[idx].clone().normalize();
+      arterialSpurt = new ParticleSystem(`slash_blood_arterial_${this.slashCounter}`, 90, this.scene);
+      arterialSpurt.particleTexture = dropletTex;
+      arterialSpurt.emitter = result.arcPoints[idx].add(outDir.scale(0.004));
+      arterialSpurt.minSize = 0.005; arterialSpurt.maxSize = 0.012; arterialSpurt.minLifeTime = 0.35; arterialSpurt.maxLifeTime = 0.72;
+      arterialSpurt.emitRate = 0;
+      arterialSpurt.direction1 = outDir.scale(0.9).add(new Vector3(-0.18, 0.15, -0.18));
+      arterialSpurt.direction2 = outDir.scale(1.25).add(new Vector3(0.18, 0.45, 0.18));
+      arterialSpurt.minEmitPower = 0.75; arterialSpurt.maxEmitPower = 1.45; arterialSpurt.gravity = new Vector3(0, -3.6, 0);
+      arterialSpurt.color1 = new Color4(0.95, 0.06, 0.08, 0.98); arterialSpurt.color2 = new Color4(0.74, 0.03, 0.05, 0.92);
+      arterialSpurt.colorDead = new Color4(0.35, 0.01, 0.02, 0);
+      arterialSpurt.blendMode = ParticleSystem.BLENDMODE_STANDARD;
+      arterialSpurt.start();
+      session.addParticleSystem(arterialSpurt);
+    }
+    return { castOff, woundDrips, arterialSpurt, dripEmitterPos, castOffEmitterPos };
+  }
+
+  private startSlashAnimation(
+    session: SlashSession, result: SlashSimulationResult, weapon: BuiltSlashWeapon,
+    woundRibbon: Mesh | null, woundIdxPerSeg: number, sliceRibbon: Mesh | null, sliceIdxPerSeg: number,
+    boneMarkers: { mesh: Mesh; stepIndex: number }[],
+    trail: { mesh: Mesh; mat: StandardMaterial; outerPts: Vector3[]; innerPts: Vector3[] },
+    blood: { castOff: ParticleSystem; woundDrips: ParticleSystem; arterialSpurt: ParticleSystem | null; dripEmitterPos: Vector3; castOffEmitterPos: Vector3 }
+  ): void {
+    const n = result.arcPoints.length;
+    const segCount = n - 1;
+    const bladeLenW = result.preset.bladeLengthCm * SLASH_CM_TO_WORLD;
+    const stainMax = Math.min(1, 0.25 + (result.maxDepthCm / 10) * 0.75);
+    const leadDur = 0.18;
+    const cutDur = Math.max(0.34, Math.min(0.66, 0.28 + result.incisionLengthCm * 0.011));
+    const followDur = 0.22;
+    const trailFadeDur = 0.26;
+
+    let phase: 'lead' | 'cut' | 'follow' | 'post' = 'lead';
+    let phaseTime = 0, cutProgress = 0, hitStopRem = 0, lastCheckedStep = -1, trailFade = 0, clock = 0, dripCursor = 0;
+    let completionEmitted = false;
+
+    const sampleVec = (arr: readonly Vector3[], u01: number): Vector3 => {
+      const f = Math.max(0, Math.min(1, u01)) * (n - 1);
+      const i0 = Math.floor(f), i1 = Math.min(n - 1, i0 + 1);
+      return Vector3.Lerp(arr[i0], arr[i1], f - i0);
+    };
+
+    const pushTrail = (tipPt: Vector3, tan: Vector3) => {
+      const spinePt = tipPt.subtract(result.cutDir.scale(Math.min(0.06, bladeLenW * 0.35))).subtract(tan.scale(0.01));
+      for (let i = TRAIL_SAMPLES - 1; i > 0; i--) {
+        trail.outerPts[i].copyFrom(trail.outerPts[i - 1]);
+        trail.innerPts[i].copyFrom(trail.innerPts[i - 1]);
+      }
+      trail.outerPts[0].copyFrom(tipPt); trail.innerPts[0].copyFrom(spinePt);
+      if (!trail.mesh.isDisposed()) {
+        MeshBuilder.CreateRibbon(trail.mesh.name, { pathArray: [trail.outerPts, trail.innerPts], instance: trail.mesh }, this.scene);
+      }
+    };
+
+    const startLeadTip = result.arcPoints[0].subtract(result.tangents[0].scale(0.08)).subtract(result.cutDir.scale(0.11));
+    const endFollowTip = result.arcPoints[n - 1].add(result.tangents[n - 1].scale(0.09)).subtract(result.cutDir.scale(0.13));
+    alignSlashWeaponHiltAnchored(weapon.root, startLeadTip, result.cutDir, result.tangents[0], bladeLenW);
+
+    const observer = this.scene.onBeforeRenderObservable.add(() => {
+      const dt = Math.min(this.scene.getEngine().getDeltaTime() / 1000, 0.05);
+      clock += dt;
+
+      if (cutProgress > 0.05) {
+        const revealedMax = Math.max(0, Math.min(n - 1, Math.floor(cutProgress * (n - 1))));
+        dripCursor = (dripCursor + 1) % (revealedMax + 1);
+        blood.dripEmitterPos.copyFrom(result.arcPoints[dripCursor].add(result.arcNormals[dripCursor].scale(0.003)));
+        const dripScale = Math.min(1, result.maxDepthCm / 8);
+        blood.woundDrips.emitRate = phase === 'post' ? 16 + dripScale * 26 : 32 + dripScale * 34;
+
+        if (blood.arterialSpurt) {
+          const spurtStep = result.majorVesselStepIndex >= 0 ? result.majorVesselStepIndex : Math.floor(n * 0.45);
+          if (revealedMax >= spurtStep) {
+            const beat = (clock * 1.3) % 1;
+            blood.arterialSpurt.emitRate = Math.round((beat < 0.24 ? Math.sin((beat / 0.24) * Math.PI) : 0.06) * 135);
+          }
+        }
+      }
+
+      if (phase === 'lead') {
+        phaseTime += dt;
+        const u = Math.min(1, phaseTime / leadDur);
+        const tip = Vector3.Lerp(startLeadTip, result.bottomPoints[0], u * u);
+        alignSlashWeaponHiltAnchored(weapon.root, tip, result.cutDir, result.tangents[0], bladeLenW);
+        pushTrail(tip, result.tangents[0]);
+        if (u >= 1) { phase = 'cut'; phaseTime = 0; }
+        return;
+      }
+
+      if (phase === 'cut') {
+        if (hitStopRem > 0) {
+          hitStopRem = Math.max(0, hitStopRem - dt);
+          const jitter = Math.sin(clock * 360) * 0.0026 * (hitStopRem / 0.05);
+          alignSlashWeaponHiltAnchored(weapon.root, sampleVec(result.bottomPoints, cutProgress), result.cutDir, sampleVec(result.tangents, cutProgress).normalize(), bladeLenW, jitter);
+          return;
+        }
+        phaseTime += dt;
+        cutProgress = Math.min(1, phaseTime / cutDur);
+        const curStep = Math.min(n - 1, Math.floor(cutProgress * (n - 1)));
+        for (let s = lastCheckedStep + 1; s <= curStep; s++) {
+          if (result.stepBoneTiers[s] === 'kerf' || result.stepBoneTiers[s] === 'fracture') { hitStopRem = 0.05; break; }
+        }
+        lastCheckedStep = curStep;
+
+        const revealedSegs = Math.max(0, Math.min(segCount, Math.ceil(cutProgress * segCount)));
+        if (woundRibbon && !woundRibbon.isDisposed() && woundRibbon.subMeshes.length > 0) woundRibbon.subMeshes[0].indexCount = revealedSegs * woundIdxPerSeg;
+        if (sliceRibbon && !sliceRibbon.isDisposed() && sliceRibbon.subMeshes.length > 0) sliceRibbon.subMeshes[0].indexCount = revealedSegs * sliceIdxPerSeg;
+
+        for (const bm of boneMarkers) {
+          if (bm.stepIndex <= curStep && !bm.mesh.isDisposed()) {
+            const meta = bm.mesh.metadata as { isSlashVisual: boolean; revealed?: boolean };
+            if (!meta.revealed) { meta.revealed = true; bm.mesh.isVisible = this.xrayEnabled; }
+          }
+        }
+        if (cutProgress >= 0.02) weapon.applyBloodStain(stainMax * Math.min(1, cutProgress * 1.4));
+
+        const tip = sampleVec(result.bottomPoints, cutProgress);
+        const skinPt = sampleVec(result.arcPoints, cutProgress);
+        const norm = sampleVec(result.arcNormals, cutProgress).normalize();
+        const tan = sampleVec(result.tangents, cutProgress).normalize();
+        alignSlashWeaponHiltAnchored(weapon.root, tip, result.cutDir, tan, bladeLenW);
+        pushTrail(tip, tan);
+
+        blood.castOffEmitterPos.copyFrom(skinPt.add(norm.scale(0.004)));
+        blood.castOff.direction1 = tan.scale(0.85).add(norm.scale(0.45)).add(new Vector3(-0.15, 0.05, -0.15));
+        blood.castOff.direction2 = tan.scale(1.25).add(norm.scale(0.85)).add(new Vector3(0.15, 0.25, 0.15));
+        blood.castOff.emitRate = 75 + Math.min(60, result.maxDepthCm * 6);
+
+        if (cutProgress >= 1) {
+          blood.castOff.emitRate = 0;
+          if (this.organsRig) {
+            for (const s of result.report.damagedStructures) {
+              if (s.organId) this.organsRig.setOrganDamageState(s.organId, s.worstBoneDamageTier === 'fracture' ? 'fragment' : 'direct');
+            }
+          }
+          phase = 'follow'; phaseTime = 0;
+        }
+        return;
+      }
+
+      if (phase === 'follow') {
+        phaseTime += dt;
+        const u = Math.min(1, phaseTime / followDur);
+        const tip = Vector3.Lerp(result.bottomPoints[n - 1], endFollowTip, 1 - Math.pow(1 - u, 2.2));
+        alignSlashWeaponHiltAnchored(weapon.root, tip, result.cutDir, result.tangents[n - 1], bladeLenW);
+        pushTrail(tip, result.tangents[n - 1]);
+        trail.mat.alpha = 0.36 * (1 - u * 0.5);
+        if (u >= 1) {
+          phase = 'post';
+          if (!completionEmitted) {
+            completionEmitted = true;
+            this.isAnimating = false;
+            this.callbacks.onAnimationStateChanged?.(false);
+            this.emitState();
+            this.callbacks.onSlashCompleted?.(result.report);
+          }
+        }
+        return;
+      }
+
+      if (trailFade < trailFadeDur) {
+        trailFade += dt;
+        const f = Math.min(1, trailFade / trailFadeDur);
+        trail.mat.alpha = 0.18 * (1 - f);
+        if (f >= 1 && !trail.mesh.isDisposed()) trail.mesh.isVisible = false;
+      }
+    });
+    session.addObserver(observer);
+  }
+}

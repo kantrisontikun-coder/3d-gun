@@ -51,6 +51,8 @@ import { LivingAnatomyController } from './livingAnatomy';
 import { buildFullBodyOrgansRig, type BuiltOrgansRig } from './organBuilder';
 import { StabController } from './stabController';
 import type { StabTraumaReport } from './stabEngine';
+import { SlashController, type SlashUiState } from './slashController';
+import type { SlashTraumaReport } from './slashEngine';
 import { WeaponRigController } from './weaponBuilder';
 
 export function getDefaultCalibration(charId: CharacterId = 'char1'): CalibrationConfig {
@@ -125,6 +127,10 @@ export interface BallisticsSceneCallbacks {
   onStabAimChanged?: (hasTarget: boolean) => void;
   onStabCompleted?: (report: StabTraumaReport) => void;
   onStabAnimatingChanged?: (isAnimating: boolean) => void;
+  onSlashStateChanged?: (state: SlashUiState) => void;
+  onSlashCompleted?: (report: SlashTraumaReport) => void;
+  onSlashAnimatingChanged?: (isAnimating: boolean) => void;
+  onSlashMessage?: (message: string) => void;
   onDebugUpdated?: (telemetry: DebugTelemetry) => void;
 }
 
@@ -149,6 +155,7 @@ export class BallisticsSceneManager {
   private landmarksRig: AnatomicalLandmarksRig | null = null;
   private weaponRig: WeaponRigController | null = null;
   private stabController: StabController | null = null;
+  private slashController: SlashController | null = null;
 
   private floorMat: PBRMaterial;
   private ringMat: PBRMaterial;
@@ -337,7 +344,7 @@ export class BallisticsSceneManager {
     };
 
     this.canvas.addEventListener('pointerdown', (ev) => {
-      if (this.simulatorMode === 'stab') return;
+      if (this.simulatorMode !== 'firearm') return;
       this.camLerpTarget = null;
       if (activePointers.size === 0) {
         downMode = this.interactionMode;
@@ -354,7 +361,7 @@ export class BallisticsSceneManager {
     });
 
     this.canvas.addEventListener('pointermove', (ev) => {
-      if (this.simulatorMode === 'stab') return;
+      if (this.simulatorMode !== 'firearm') return;
       if (!activePointers.has(ev.pointerId)) return;
       activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
 
@@ -385,7 +392,7 @@ export class BallisticsSceneManager {
     });
 
     const handlePointerEnd = (ev: PointerEvent, isCancel: boolean) => {
-      if (this.simulatorMode === 'stab') return;
+      if (this.simulatorMode !== 'firearm') return;
       const wasActive = activePointers.delete(ev.pointerId);
 
       // Re-anchor if going from 3+ fingers down to 2
@@ -493,6 +500,28 @@ export class BallisticsSceneManager {
         onAimChanged: (hasTarget) => this.callbacks.onStabAimChanged?.(hasTarget),
         onStabCompleted: (report) => this.callbacks.onStabCompleted?.(report),
         onAnimationStateChanged: (anim) => this.callbacks.onStabAnimatingChanged?.(anim),
+        onAutoXRayRequest: () => {
+          if (!this.autoXRayOnShot) return;
+          const xray = this.getXRayState();
+          if (!xray.enabled) {
+            this.setXRayMode(true, Math.max(0.26, xray.opacity));
+          }
+        },
+      }
+    );
+
+    this.slashController = new SlashController(
+      this.scene,
+      this.canvas,
+      this.camera,
+      this.organsRig,
+      this.subjectRig,
+      () => this.character?.worldBounds ?? null,
+      {
+        onStateChanged: (state) => this.callbacks.onSlashStateChanged?.(state),
+        onSlashCompleted: (report) => this.callbacks.onSlashCompleted?.(report),
+        onAnimationStateChanged: (anim) => this.callbacks.onSlashAnimatingChanged?.(anim),
+        onMessage: (msg) => this.callbacks.onSlashMessage?.(msg),
         onAutoXRayRequest: () => {
           if (!this.autoXRayOnShot) return;
           const xray = this.getXRayState();
@@ -708,22 +737,36 @@ export class BallisticsSceneManager {
     return this.interactionMode;
   }
 
-  // --- Simulator Mode (Firearm vs Standalone Stab Mode) ---
+  // --- Simulator Mode (Firearm vs Stab vs Standalone Slash Mode) ---
   setSimulatorMode(mode: SimulatorMode): void {
     if (this.simulatorMode === mode) return;
+    const prevMode = this.simulatorMode;
     this.simulatorMode = mode;
 
-    if (mode === 'stab') {
+    if (prevMode === 'firearm') {
       this.savedFirearmInteractionMode = this.interactionMode;
       this.savedFirearmPinsVisible = this.isPinsVisible();
+    }
+
+    if (mode === 'stab') {
+      this.slashController?.setEnabled(false);
       this.weaponRig?.setVisible(false);
       this.ballistics?.setPinsVisible(false);
       this.camera.attachControl(this.canvas, true);
       const xray = this.getXRayState();
       this.stabController?.setXRayState(xray.enabled, xray.opacity);
       this.stabController?.setEnabled(true);
+    } else if (mode === 'slash') {
+      this.stabController?.setEnabled(false);
+      this.weaponRig?.setVisible(false);
+      this.ballistics?.setPinsVisible(false);
+      this.camera.attachControl(this.canvas, true);
+      const xray = this.getXRayState();
+      this.slashController?.setXRayMode(xray.enabled);
+      this.slashController?.setEnabled(true);
     } else {
       this.stabController?.setEnabled(false);
+      this.slashController?.setEnabled(false);
       this.ballistics?.setPinsVisible(this.savedFirearmPinsVisible);
       this.setInteractionMode(this.savedFirearmInteractionMode);
     }
@@ -737,6 +780,10 @@ export class BallisticsSceneManager {
 
   getStabController(): StabController | null {
     return this.stabController;
+  }
+
+  getSlashController(): SlashController | null {
+    return this.slashController;
   }
 
   // --- Weapon, Ammo & Distance ---
@@ -977,6 +1024,7 @@ export class BallisticsSceneManager {
     this.pendingImpactRecoil = null;
     this.ballistics?.clearAllShots();
     this.stabController?.resetSession();
+    this.slashController?.resetSession();
     this.bloodSystem?.clearAll();
     this.livingAnatomy?.reset();
     this.character?.setSkinPallor(0);
@@ -1045,6 +1093,7 @@ export class BallisticsSceneManager {
     this.character?.setXRayMode(enabled, opacity);
     const st = this.getXRayState();
     this.stabController?.setXRayState(st.enabled, st.opacity);
+    this.slashController?.setXRayMode(st.enabled);
     this.callbacks.onXRayChanged?.(st.enabled, st.opacity);
   }
 

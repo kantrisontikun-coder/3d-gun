@@ -1961,3 +1961,36 @@ body.mode-aim-cursor #render-canvas {
   }
 }
 
+/* Standalone Slash Mode UI */
+.mode-btn.mode-slash.active {
+  background: rgba(245, 158, 11, 0.24);
+  color: #fef3c7;
+  border-color: rgba(245, 158, 11, 0.72);
+  box-shadow: 0 0 10px rgba(245, 158, 11, 0.28);
+}
+
+.slash-controls-panel .stab-preset-btn.active {
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.72);
+  color: #fffbeb;
+}
+
+.slash-controls-panel .stab-preset-btn.active .stab-preset-len {
+  color: #fde68a;
+}
+
+.slash-draw-btn.active {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(251, 191, 36, 0.85);
+  color: #fef3c7;
+}
+
+.slash-quick-group {
+  flex: 1 1 auto;
+}
+
+.slash-quick-group .btn {
+  flex: 1 1 0%;
+}
+
+

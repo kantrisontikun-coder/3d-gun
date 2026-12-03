@@ -47,7 +47,7 @@ export type TriageLevel = 'green' | 'yellow' | 'red' | 'black';
 
 export type InteractionMode = 'orbit' | 'aim';
 
-export type SimulatorMode = 'firearm' | 'stab';
+export type SimulatorMode = 'firearm' | 'stab' | 'slash';
 
 export type CharacterId = 'char1' | 'lynae';
 
