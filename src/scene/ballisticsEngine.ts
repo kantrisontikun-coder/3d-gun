@@ -780,16 +780,21 @@ export class BallisticsEngine {
         .filter((h) => h.hit && h.pickedPoint)
         .sort((a, b) => a.distance - b.distance);
 
-      if (rHits.length > 0) {
-        const farHit = rHits[0];
-        const candidateD = segLen - farHit.distance;
-        if (candidateD > minDist + 0.012) {
-          return {
-            dExit: candidateD,
-            point: farHit.pickedPoint!.clone(),
-            normal: farHit.getNormal(true)?.clone() || segDir.clone(),
-          };
-        }
+      // Prefer the farthest exit surface within a realistic single-segment body thickness (<= 0.42m)
+      // so a torso shot never snaps across open air to a distant outstretched arm!
+      const validExits = rHits
+        .map((h) => ({ hit: h, d: segLen - h.distance }))
+        .filter((item) => item.d > minDist + 0.012);
+
+      const contiguous = validExits.filter((item) => item.d <= minDist + 0.42);
+      const chosen = contiguous.length > 0 ? contiguous[0] : validExits[validExits.length - 1];
+
+      if (chosen) {
+        return {
+          dExit: chosen.d,
+          point: chosen.hit.pickedPoint!.clone(),
+          normal: chosen.hit.getNormal(true)?.clone() || segDir.clone(),
+        };
       }
       return {
         dExit: minDist + 0.14,
@@ -803,7 +808,7 @@ export class BallisticsEngine {
     let bodyExit = findBodyExit(ray.origin, dir, dEntry, maxLen, bodyRevHits);
     const sortedSpans = collectOrganSpans(ray.origin, dir, maxLen, organFwdHitsRaw);
 
-    // Penetration stepping with Bone Deflection (5-20 deg) + Secondary Raycast + Bone Shards
+    // Penetration stepping with Bone Deflection (3-18 deg) + Secondary Raycast + Bone Shards
     const dragMult = weapon.expandsOnImpact ? 1.42 : 1.0;
     const maxPenCm = ballistics.effectivePenetrationCm;
     let penLeftCm = maxPenCm;
@@ -863,17 +868,17 @@ export class BallisticsEngine {
       penLeftCm -= organCost;
       cursorD = effectiveEnd;
 
-      // FIRST bone impact with remaining energy -> Deflect 5°–20° + Secondary Raycast + Bone Shards!
+      // FIRST bone impact with remaining energy -> Deflect realistically (3°–18°) + Secondary Raycast + Bone Shards!
       if (isBoneOrgan && !deflectionPoint && penLeftCm > 1.5) {
         deflectionPoint = span.entryPt.clone();
         const seg1DistM = Math.max(0.01, Vector3.Distance(entryPoint, deflectionPoint));
 
-        // Deterministic-feeling natural deflection angle: rifles deflect less (6-13°), pistols/shotgun more (10-20°)
+        // Realistic bone deflection angle bounded cleanly (rifles 3°–11°, pistols/shotgun 5°–16°, max 20°)
         const rawDeg =
           weapon.category === 'rifle'
-            ? 6 + Math.random() * 7
-            : 10 + Math.random() * 10;
-        deflectionAngleDeg = Number(Math.max(5, Math.min(20, rawDeg)).toFixed(1));
+            ? 3.5 + Math.random() * 7.5
+            : 5.5 + Math.random() * 10.5;
+        deflectionAngleDeg = Number(Math.max(3, Math.min(20, rawDeg)).toFixed(1));
         const deflectRad = (deflectionAngleDeg * Math.PI) / 180;
 
         // Build perpendicular basis around incoming ray for deflection & bone shard cone
@@ -1335,6 +1340,26 @@ export class BallisticsEngine {
 
     const hitProjectiles = report.projectiles.filter((p) => p.hitCharacter && p.entryPoint && p.endPoint);
 
+    // Zero-Kink Sightline Alignment: compute a collinear air-flight origin strictly along the camera picking ray
+    // so bullets fly straight through entry -> internal path -> exit without kinking at the skin!
+    const airFlightDist = isContact
+      ? 0.22
+      : Math.min(1.05, Math.max(0.42, report.ballistics.distanceMeters * 0.28));
+    const primaryEntryPt =
+      hitProjectiles.length > 0 && hitProjectiles[0].entryPoint
+        ? new Vector3(
+            hitProjectiles[0].entryPoint.x,
+            hitProjectiles[0].entryPoint.y,
+            hitProjectiles[0].entryPoint.z
+          )
+        : null;
+    const shotgunApex =
+      weapon.pelletCount > 1 && primaryEntryPt
+        ? primaryEntryPt.subtract(baseDir.scale(airFlightDist))
+        : null;
+    // Keep unused optional muzzleOrigin cleanly referenced for API compatibility
+    void muzzleOrigin;
+
     hitProjectiles.forEach((proj, idx) => {
       const entry = new Vector3(proj.entryPoint!.x, proj.entryPoint!.y, proj.entryPoint!.z);
       const end = new Vector3(proj.endPoint!.x, proj.endPoint!.y, proj.endPoint!.z);
@@ -1354,10 +1379,11 @@ export class BallisticsEngine {
       const channelLength = Math.max(0.015, seg1Length + seg2Length);
       const deflectFrac = deflectionPoint ? Math.max(0.08, Math.min(0.92, seg1Length / channelLength)) : 1.0;
 
-      // Launch from actual 3D weapon muzzle (bundled together for shotgun so cone spread is super clear!)
-      const startMuzzle = muzzleOrigin
-        ? muzzleOrigin.clone()
-        : entry.subtract(tissueDir.scale(0.85));
+      // Zero-Kink launch point: strictly collinear along -tissueDir for single projectiles,
+      // or bundled at sightline apex for shotgun pellets so the 3D cone spreads straight into entry wounds!
+      const startMuzzle = shotgunApex
+        ? shotgunApex.clone()
+        : entry.subtract(tissueDir.scale(airFlightDist));
       const airVec = entry.subtract(startMuzzle);
       const airDir = airVec.lengthSquared() > 1e-6 ? airVec.normalize() : tissueDir.clone();
       const exitOut = end.add(seg2Dir.scale(0.36));
