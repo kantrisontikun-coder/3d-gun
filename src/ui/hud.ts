@@ -8,7 +8,9 @@ import type {
   DebugTelemetry,
   InteractionMode,
   OrganId,
+  ReplayScrubberState,
   ShotReport,
+  SlowMoSpeed,
   WeaponId,
 } from '../types';
 
@@ -31,6 +33,13 @@ const ORGAN_ORDER: OrganId[] = [
   'ribcage',
 ];
 
+const SPEED_CYCLE: SlowMoSpeed[] = ['normal', 'slow', 'ultra'];
+const SPEED_SHORT_LABEL: Record<SlowMoSpeed, string> = {
+  normal: '0.4s',
+  slow: '2.0s',
+  ultra: '4.0s',
+};
+
 export class BallisticsHudController {
   private readonly root: HTMLElement;
   private readonly sceneManager: BallisticsSceneManager;
@@ -44,6 +53,16 @@ export class BallisticsHudController {
   // Minimal Top Bar
   private resetBtn!: HTMLButtonElement;
   private menuBtn!: HTMLButtonElement;
+
+  // Collapsible Replay Scrubber Bar
+  private scrubberWrapEl!: HTMLElement;
+  private scrubberExpandedEl!: HTMLElement;
+  private scrubberCollapsedBtn!: HTMLButtonElement;
+  private scrubberPlayBtn!: HTMLButtonElement;
+  private scrubberSlider!: HTMLInputElement;
+  private scrubberPhaseEl!: HTMLElement;
+  private scrubberSpeedBtn!: HTMLButtonElement;
+  private scrubberCollapsed = false;
 
   // Compact Bottom Bar
   private weaponPillBtn!: HTMLButtonElement;
@@ -66,7 +85,7 @@ export class BallisticsHudController {
   private menuDrawerEl!: HTMLElement;
   private skeletonCheckbox!: HTMLInputElement;
   private landmarksCheckbox!: HTMLInputElement;
-  private slowMoCheckbox!: HTMLInputElement;
+  private pinsCheckbox!: HTMLInputElement;
   private soundCheckbox!: HTMLInputElement;
   private bgBtn!: HTMLButtonElement;
 
@@ -138,7 +157,20 @@ export class BallisticsHudController {
           </div>
 
           <div class="control-group">
+            <span class="section-label">ความเร็วภาพช้า (Slow-Motion Speed)</span>
+            <div class="segmented-group speed-group" role="group" aria-label="ความเร็วภาพช้า">
+              <button type="button" class="btn speed-btn" data-speed="normal">ปกติ 0.4s</button>
+              <button type="button" class="btn speed-btn active" data-speed="slow">Slow 2.0s</button>
+              <button type="button" class="btn speed-btn" data-speed="ultra">Ultra 4.0s</button>
+            </div>
+          </div>
+
+          <div class="control-group">
             <span class="section-label">การแสดงผลและเสียง</span>
+            <label class="layer-item">
+              <span>แสดงป้ายจุดเข้า / จุดออก / ฝังใน</span>
+              <input type="checkbox" id="chk-pins" checked />
+            </label>
             <label class="layer-item">
               <span>แสดงโครงกระดูก (ซี่โครงและสันหลัง)</span>
               <input type="checkbox" id="chk-skeleton" checked />
@@ -146,10 +178,6 @@ export class BallisticsHudController {
             <label class="layer-item">
               <span>แสดงป้ายระนาบกายวิภาค (Landmarks)</span>
               <input type="checkbox" id="chk-landmarks" />
-            </label>
-            <label class="layer-item">
-              <span>อนิเมชันกระสุนแบบ Slow-Motion</span>
-              <input type="checkbox" id="chk-slowmo" checked />
             </label>
             <label class="layer-item">
               <span>เสียงยิงปืนสังเคราะห์ (Web Audio)</span>
@@ -241,14 +269,14 @@ export class BallisticsHudController {
         </section>
       </main>
 
-      <!-- Bottom Area: Pop-up Sheets (Hidden by default) + Ultra-Compact Single-Row Dock -->
+      <!-- Bottom Area: Pop-up Sheets (Hidden by default) + Replay Scrubber + Compact Dock -->
       <div class="hud-bottom-stack">
         <!-- Pop-up Sheet 1: Weapon & Firing Distance Selector -->
         <section id="weapon-sheet" class="popup-sheet glass-panel hud-interactive hidden">
           <div class="sheet-top-header">
             <div>
               <strong>เลือกปืนและระยะยิง</strong>
-              <span class="sheet-sub">Weapons &amp; Ballistic Distance</span>
+              <span class="sheet-sub">Weapons &amp; Ballistic Distance (0.2m – 50m)</span>
             </div>
             <button type="button" id="btn-close-weapon-sheet" class="close-btn" aria-label="ปิด">×</button>
           </div>
@@ -270,8 +298,8 @@ export class BallisticsHudController {
           <div id="weapon-spec-bar" class="weapon-spec-bar"></div>
 
           <div class="distance-slider-box">
-            <label for="slider-distance">ระยะยิง (Firing Distance)</label>
-            <input id="slider-distance" type="range" min="1" max="50" step="1" value="${dist}" />
+            <label for="slider-distance">ระยะยิง (Distance)</label>
+            <input id="slider-distance" type="range" min="0.2" max="50" step="0.2" value="${dist}" />
             <span id="val-distance" class="slider-num">${dist}m</span>
           </div>
         </section>
@@ -290,6 +318,33 @@ export class BallisticsHudController {
           </div>
           <div id="report-body" class="report-body"></div>
         </section>
+
+        <!-- Collapsible Slow-Motion Replay Scrubber (Appears after firing) -->
+        <div id="replay-scrubber-wrap" class="replay-scrubber-wrap hidden">
+          <div id="replay-scrubber-bar" class="replay-scrubber glass-panel hud-interactive">
+            <button type="button" id="btn-scrubber-play" class="scrubber-icon-btn" title="เล่น / หยุดภาพช้า">▶</button>
+            <div class="scrubber-track-col">
+              <div class="scrubber-meta-row">
+                <span id="scrubber-phase" class="scrubber-phase">1/3 พุ่งผ่านอากาศ</span>
+              </div>
+              <input
+                id="slider-scrubber"
+                class="scrubber-slider"
+                type="range"
+                min="0"
+                max="1000"
+                step="1"
+                value="0"
+                aria-label="เลื่อนดูวิถีกระสุนทีละเฟรม"
+              />
+            </div>
+            <button type="button" id="btn-scrubber-speed" class="scrubber-speed-btn" title="สลับความเร็วภาพช้า">2.0s</button>
+            <button type="button" id="btn-scrubber-collapse" class="scrubber-collapse-btn" title="พับแถบเวลา">▾</button>
+          </div>
+          <button type="button" id="btn-scrubber-expand" class="scrubber-expand-pill glass-panel hud-interactive hidden" title="เปิดแถบ Replay Scrubber">
+            ⏱ ไทม์ไลน์ ▴
+          </button>
+        </div>
 
         <!-- Minimal Single-Row Bottom Floating Bar -->
         <footer class="bottom-compact-bar glass-panel hud-interactive">
@@ -329,6 +384,14 @@ export class BallisticsHudController {
     this.resetBtn = this.root.querySelector('#btn-reset-shots')!;
     this.menuBtn = this.root.querySelector('#btn-menu')!;
 
+    this.scrubberWrapEl = this.root.querySelector('#replay-scrubber-wrap')!;
+    this.scrubberExpandedEl = this.root.querySelector('#replay-scrubber-bar')!;
+    this.scrubberCollapsedBtn = this.root.querySelector('#btn-scrubber-expand')!;
+    this.scrubberPlayBtn = this.root.querySelector('#btn-scrubber-play')!;
+    this.scrubberSlider = this.root.querySelector('#slider-scrubber')!;
+    this.scrubberPhaseEl = this.root.querySelector('#scrubber-phase')!;
+    this.scrubberSpeedBtn = this.root.querySelector('#btn-scrubber-speed')!;
+
     this.weaponPillBtn = this.root.querySelector('#btn-weapon-sheet')!;
     this.weaponPillLabelEl = this.root.querySelector('#weapon-pill-label')!;
     this.xrayBtn = this.root.querySelector('#btn-xray')!;
@@ -348,7 +411,7 @@ export class BallisticsHudController {
     this.menuDrawerEl = this.root.querySelector('#menu-drawer')!;
     this.skeletonCheckbox = this.root.querySelector('#chk-skeleton')!;
     this.landmarksCheckbox = this.root.querySelector('#chk-landmarks')!;
-    this.slowMoCheckbox = this.root.querySelector('#chk-slowmo')!;
+    this.pinsCheckbox = this.root.querySelector('#chk-pins')!;
     this.soundCheckbox = this.root.querySelector('#chk-sound')!;
     this.bgBtn = this.root.querySelector('#btn-bg-mode')!;
 
@@ -478,12 +541,42 @@ export class BallisticsHudController {
       });
     });
 
-    // Firing distance slider (1m - 50m)
+    // Firing distance slider (0.2m - 50m)
     this.distSlider.addEventListener('input', () => {
       const m = Number(this.distSlider.value);
       this.sceneManager.setFiringDistance(m);
-      this.distValEl.textContent = `${m}m`;
       this.updateWeaponReadouts();
+    });
+
+    // Replay Scrubber Bar events
+    this.scrubberPlayBtn.addEventListener('click', () => {
+      const st = this.sceneManager.getScrubberState();
+      if (!st.hasShot) return;
+      if (!st.playing && st.progress >= 0.995) {
+        this.sceneManager.replayLastShot();
+      } else {
+        this.sceneManager.setPlaybackPlaying(!st.playing);
+      }
+    });
+    this.scrubberSlider.addEventListener('input', () => {
+      const u01 = Number(this.scrubberSlider.value) / 1000;
+      this.sceneManager.setPlaybackProgress(u01);
+    });
+    this.scrubberSpeedBtn.addEventListener('click', () => {
+      const cur = this.sceneManager.getSlowMoSpeed();
+      const next = SPEED_CYCLE[(SPEED_CYCLE.indexOf(cur) + 1) % SPEED_CYCLE.length];
+      this.sceneManager.setSlowMoSpeed(next);
+      this.showToast(`ความเร็วภาพช้า: ${SPEED_SHORT_LABEL[next]}`);
+    });
+    this.root.querySelector('#btn-scrubber-collapse')?.addEventListener('click', () => {
+      this.scrubberCollapsed = true;
+      this.scrubberExpandedEl.classList.add('hidden');
+      this.scrubberCollapsedBtn.classList.remove('hidden');
+    });
+    this.scrubberCollapsedBtn.addEventListener('click', () => {
+      this.scrubberCollapsed = false;
+      this.scrubberExpandedEl.classList.remove('hidden');
+      this.scrubberCollapsedBtn.classList.add('hidden');
     });
 
     // Camera presets inside Menu
@@ -496,7 +589,19 @@ export class BallisticsHudController {
       });
     });
 
-    // Menu checkboxes: Skeleton, Landmarks, Slow-Mo, Sound
+    // Slow-Mo 3-speed selector inside Menu
+    this.root.querySelectorAll<HTMLButtonElement>('.speed-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const speed = btn.dataset.speed as SlowMoSpeed;
+        this.sceneManager.setSlowMoSpeed(speed);
+        this.showToast(`ความเร็วภาพช้า: ${SPEED_SHORT_LABEL[speed]}`);
+      });
+    });
+
+    // Menu checkboxes: Pins, Skeleton, Landmarks, Sound
+    this.pinsCheckbox.addEventListener('change', () => {
+      this.sceneManager.setPinsVisible(this.pinsCheckbox.checked);
+    });
     this.skeletonCheckbox.addEventListener('change', () => {
       const next = this.skeletonCheckbox.checked;
       this.sceneManager.setSkeletonVisible(next);
@@ -504,9 +609,6 @@ export class BallisticsHudController {
     });
     this.landmarksCheckbox.addEventListener('change', () => {
       this.sceneManager.setLandmarksVisible(this.landmarksCheckbox.checked);
-    });
-    this.slowMoCheckbox.addEventListener('change', () => {
-      this.sceneManager.setSlowMoEnabled(this.slowMoCheckbox.checked);
     });
     this.soundCheckbox.addEventListener('change', () => {
       this.sceneManager.audio.setMuted(!this.soundCheckbox.checked);
@@ -712,18 +814,27 @@ export class BallisticsHudController {
     this.showToast(`เปลี่ยนปืน: ${WEAPONS[weaponId].name}`);
   }
 
+  private formatDistance(meters: number): string {
+    return meters < 2 || !Number.isInteger(meters) ? `${meters.toFixed(1)}m` : `${meters}m`;
+  }
+
   private updateWeaponReadouts(): void {
     const weapon = WEAPONS[this.sceneManager.getWeaponId()];
     const dist = this.sceneManager.getFiringDistance();
     const b = computeBallisticsAtDistance(weapon, dist);
+    const distLabel = this.formatDistance(dist);
 
     // Compact bottom pill label
-    this.weaponPillLabelEl.textContent = `${weapon.shortName} · ${dist}m`;
+    this.weaponPillLabelEl.textContent = `${weapon.shortName} · ${distLabel}`;
     this.distSlider.value = String(dist);
-    this.distValEl.textContent = `${dist}m`;
+    this.distValEl.textContent = distLabel;
 
     const closeBadge =
-      dist <= 1.5 ? '<span class="spec-badge spec-warn">ระยะประชิด (เขม่า/รอยไหม้)</span>' : '';
+      dist <= 0.3
+        ? '<span class="spec-badge spec-hot">ระยะจ่อติดผิว (แก๊สฉีกแฉก)</span>'
+        : dist <= 1.5
+          ? '<span class="spec-badge spec-warn">ระยะประชิด (เขม่า/รอยไหม้)</span>'
+          : '';
     const extraBadge =
       weapon.category === 'shotgun'
         ? `<span class="spec-badge">กระจาย ±${b.effectiveSpreadDeg}° (×${weapon.pelletCount})</span>`
@@ -769,6 +880,32 @@ export class BallisticsHudController {
     this.landmarksCheckbox.checked = visible;
   }
 
+  syncPinsUi(visible: boolean): void {
+    this.pinsCheckbox.checked = visible;
+  }
+
+  syncScrubberUi(state: ReplayScrubberState): void {
+    // Sync Menu speed buttons & Scrubber speed badge
+    this.scrubberSpeedBtn.textContent = SPEED_SHORT_LABEL[state.speed];
+    this.root.querySelectorAll<HTMLButtonElement>('.speed-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.speed === state.speed);
+    });
+
+    if (!state.hasShot) {
+      this.scrubberWrapEl.classList.add('hidden');
+      return;
+    }
+
+    this.scrubberWrapEl.classList.remove('hidden');
+    this.scrubberExpandedEl.classList.toggle('hidden', this.scrubberCollapsed);
+    this.scrubberCollapsedBtn.classList.toggle('hidden', !this.scrubberCollapsed);
+
+    const pct = Math.round(state.progress * 100);
+    this.scrubberSlider.value = String(Math.round(state.progress * 1000));
+    this.scrubberPlayBtn.textContent = state.playing ? '⏸' : '▶';
+    this.scrubberPhaseEl.textContent = `${pct}% • ${state.phaseLabelTh}`;
+  }
+
   syncBackgroundUi(preset: BackgroundPreset): void {
     const label = preset === 'light' ? 'Light' : preset === 'neutral' ? 'Neutral' : 'Dark';
     this.bgBtn.innerHTML = `<span class="bg-swatch bg-swatch-${preset}"></span>พื้นหลัง: ${label}`;
@@ -790,6 +927,7 @@ export class BallisticsHudController {
     this.latestReport = null;
     this.reportSheetEl.classList.add('hidden');
     this.reportTriggerBtn.classList.add('hidden');
+    this.scrubberWrapEl.classList.add('hidden');
     this.reportBodyEl.innerHTML = '';
   }
 
@@ -821,7 +959,7 @@ export class BallisticsHudController {
       report.directOrgans.length > 0
         ? report.directOrgans.map((id) => ORGAN_MEDICAL_DATA[id].nameTh.split(' (')[0]).join(', ')
         : report.zonesHit.map((z) => ZONE_MEDICAL_DATA[z].nameTh).join(', ');
-    this.reportHeaderSubEl.textContent = `${report.weapon.shortName} (${report.ballistics.distanceMeters}m) → ${hitTargetsSummary || 'บาดเจ็บเนื้อเยื่ออ่อน'}`;
+    this.reportHeaderSubEl.textContent = `${report.weapon.shortName} (${this.formatDistance(report.ballistics.distanceMeters)}) → ${hitTargetsSummary || 'บาดเจ็บเนื้อเยื่ออ่อน'}`;
 
     const statusText =
       report.weapon.pelletCount > 1
@@ -829,6 +967,40 @@ export class BallisticsHudController {
         : report.throughAndThroughCount > 0
           ? 'ทะลุออก (Through-and-Through — พบแผลเข้า + แผลออก)'
           : 'กระสุนฝังค้างในร่างกาย (Retained Bullet — ไม่มีแผลออก)';
+
+    // Build Ballistic Path Flowchart HTML
+    const pathStepsHtml =
+      report.organPathSteps.length > 0
+        ? report.organPathSteps
+            .map((step, idx) => {
+              const badge = step.hitType === 'direct' ? 'โดนตรง' : 'ช็อกเวฟ';
+              const cls = step.hitType === 'direct' ? 'flow-step-direct' : 'flow-step-shock';
+              return `
+                <div class="flow-organ-pill ${cls}">
+                  <span class="flow-step-idx">${idx + 1}</span>
+                  <span>${step.nameTh}</span>
+                  <span class="flow-step-meta">ลึก ${step.depthCm.toFixed(1)} ซม. · ${badge}</span>
+                </div>`;
+            })
+            .join('')
+        : `<div class="flow-organ-pill flow-step-soft">ชั้นกล้ามเนื้อและเนื้อเยื่ออ่อน (${report.zonesHit.map((z) => ZONE_MEDICAL_DATA[z].nameTh).join(', ') || 'ไม่ถูกอวัยวะหลัก'})</div>`;
+
+    const isThrough = report.throughAndThroughCount > 0;
+    const outcomeNodeHtml = isThrough
+      ? `
+        <div class="flow-node flow-node-exit">
+          <div class="flow-node-title">🔴 ทะลุออกที่: ${report.exitLocationTh || 'ด้านตรงข้ามลำตัว'}</div>
+          <div class="flow-node-sub">
+            แผลทางออกฉีกขาดกว้างกว่าทางเข้า ~${report.exitToEntryRatio.toFixed(1)}× • ความเร็วคงเหลือ ~${report.residualVelocityMs} m/s • ระยะทางในร่างกาย ${report.maxDepthCm.toFixed(1)} ซม.
+          </div>
+        </div>`
+      : `
+        <div class="flow-node flow-node-retained">
+          <div class="flow-node-title">🟡 หยุดฝังในที่: ${report.stoppedLocationTh || 'เนื้อเยื่อภายใน'}</div>
+          <div class="flow-node-sub">
+            ความลึกรวม ${report.maxDepthCm.toFixed(1)} ซม. • ถ่ายเทพลังงานจลน์เข้าสู่ร่างกาย 100% (ไม่มีแผลทางออก)
+          </div>
+        </div>`;
 
     const directChips = report.directOrgans
       .map((id) => `<span class="injury-chip chip-direct">🔴 โดนตรง: ${ORGAN_MEDICAL_DATA[id].nameTh}</span>`)
@@ -878,12 +1050,30 @@ export class BallisticsHudController {
         <div class="triage-banner-window">⏱ หน้าต่างเวลาวิกฤต (Survival Window): ${report.survivalWindowTh}</div>
       </div>
 
+      <!-- Ballistic Path Flowchart -->
+      <div class="report-section">
+        <h3>🧭 แผนผังเส้นทางกระสุน (Ballistic Path Flowchart)</h3>
+        <div class="ballistic-flowchart">
+          <div class="flow-node flow-node-entry">
+            <div class="flow-node-title">🟠 จุดเข้า: ${report.entryLocationTh}</div>
+            <div class="flow-node-sub">${report.entryWoundBriefTh}</div>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">↓</div>
+          <div class="flow-node flow-node-path">
+            <div class="flow-node-title">🧬 โครงสร้างตามแนววิถีกระสุน</div>
+            <div class="flow-organ-list">${pathStepsHtml}</div>
+          </div>
+          <div class="flow-arrow" aria-hidden="true">↓</div>
+          ${outcomeNodeHtml}
+        </div>
+      </div>
+
       <!-- 1. Ballistic & Forensic Summary -->
       <div class="report-section">
         <h3>1. สรุปวิถีกระสุนและนิติเวชศาสตร์</h3>
         <div class="forensic-grid">
           <div><span>อาวุธ / กระสุน</span><strong>${report.weapon.name}</strong></div>
-          <div><span>ระยะยิง</span><strong>${report.ballistics.distanceMeters} เมตร (${report.forensic.rangeClassTh.split(' (')[0]})</strong></div>
+          <div><span>ระยะยิง</span><strong>${this.formatDistance(report.ballistics.distanceMeters)} (${report.forensic.rangeClassTh.split(' (')[0]})</strong></div>
           <div><span>ความเร็ว / พลังงานกระทบ</span><strong>${report.ballistics.impactVelocityMs} m/s • ${report.ballistics.impactEnergyJ.toLocaleString()} J</strong></div>
           <div><span>สถานะการทะลุ</span><strong>${statusText}</strong></div>
         </div>
@@ -899,7 +1089,7 @@ export class BallisticsHudController {
         ${zoneCards}
       </div>
 
-      <!-- 3. Sensation & Acute Symptoms (NEW) -->
+      <!-- 3. Sensation & Acute Symptoms -->
       <div class="report-section">
         <h3>3. ความรู้สึกและอาการที่ผู้ถูกยิงเผชิญ (Sensation &amp; Acute Symptoms)</h3>
         <div class="sensation-stack">

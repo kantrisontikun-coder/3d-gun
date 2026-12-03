@@ -4,6 +4,7 @@ import type {
   ForensicDistanceAssessment,
   OrganId,
   OrganMedicalSpec,
+  OrganPathStep,
   ProjectileResult,
   SensationSymptomsSpec,
   ShotReport,
@@ -903,21 +904,124 @@ export function classifyBodyZone(point: Vec3Config): AnatomicalZoneId {
   return isAnatomicalRight ? 'lower_leg_right' : 'lower_leg_left';
 }
 
+/**
+ * Maps any 3D surface point + outward normal on character.glb (~1.62m tall) to a precise
+ * Thai forensic anatomical location string (e.g., "หน้าอกซ้ายส่วนบน", "กลางหลังระดับบั้นเอว (Lumbar)").
+ * Babylon LH convention: +X = anatomical RIGHT, -X = anatomical LEFT, +Z = anterior, -Z = posterior.
+ */
+export function describeAnatomicalPoint(
+  point: Vec3Config,
+  normal?: Vec3Config | null
+): string {
+  const { x, y, z } = point;
+  const absX = Math.abs(x);
+  const side = absX < 0.022 ? 'กลาง' : x > 0 ? 'ขวา' : 'ซ้าย';
+  const sideAdj = absX < 0.022 ? 'กึ่งกลาง' : x > 0 ? 'ขวา' : 'ซ้าย';
+
+  // Determine anterior / posterior / lateral aspect using surface normal (fallback to Z)
+  let aspect: 'front' | 'back' | 'side' = 'front';
+  if (normal) {
+    if (Math.abs(normal.x) > 0.62 && Math.abs(normal.z) < 0.55) {
+      aspect = 'side';
+    } else if (normal.z < -0.15) {
+      aspect = 'back';
+    } else {
+      aspect = 'front';
+    }
+  } else {
+    aspect = z < -0.015 ? 'back' : 'front';
+  }
+
+  // 1. Head & Face (y >= 1.38)
+  if (y >= 1.38) {
+    if (aspect === 'back') return y >= 1.48 ? 'ศีรษะส่วนหลัง / ท้ายทอย' : 'ฐานกะโหลกด้านหลัง';
+    if (aspect === 'side') return `ขมับ${sideAdj}`;
+    return y >= 1.48 ? `หน้าผาก / ศีรษะด้านหน้า (${sideAdj})` : `ใบหน้า / ขากรรไกร (${sideAdj})`;
+  }
+
+  // 2. Neck (1.32 .. 1.38)
+  if (y >= 1.32 && absX <= 0.085) {
+    if (aspect === 'back') return 'ต้นคอด้านหลัง (Cervical)';
+    if (aspect === 'side') return `ลำคอด้านข้าง${sideAdj}`;
+    return 'ลำคอด้านหน้า';
+  }
+
+  // 3. Shoulders & Arms
+  if ((y >= 1.24 && absX > 0.105) || (y >= 0.96 && absX > 0.145)) {
+    const faceStr = aspect === 'back' ? 'ด้านหลัง' : aspect === 'side' ? 'ด้านข้าง' : 'ด้านหน้า';
+    if (absX <= 0.18) return `หัวไหล่${sideAdj}${faceStr}`;
+    if (absX <= 0.34) return `ต้นแขน${sideAdj}${faceStr}`;
+    return `แขนท่อนล่าง${sideAdj}${faceStr}`;
+  }
+
+  // 4. Thorax (1.16 .. 1.32)
+  if (y >= 1.16) {
+    if (aspect === 'back') {
+      if (y >= 1.24) return absX < 0.025 ? 'กลางหลังส่วนบน (Upper Thoracic)' : `สะบัก${sideAdj}`;
+      return absX < 0.025 ? 'กลางหลังระดับอกล่าง (Lower Thoracic)' : `หลังส่วนกลาง${sideAdj}`;
+    }
+    if (aspect === 'side') return `สีข้างทรวงอก${sideAdj}`;
+    if (y >= 1.24) return absX < 0.024 ? 'กลางอกส่วนบน (Sternum)' : `หน้าอก${sideAdj}ส่วนบน`;
+    return absX < 0.024 ? 'ลิ้นปี่ / กลางอกล่าง' : `หน้าอก${sideAdj}ส่วนล่าง`;
+  }
+
+  // 5. Upper Abdomen (1.05 .. 1.16)
+  if (y >= 1.05) {
+    if (aspect === 'back') {
+      return absX < 0.025 ? 'กลางหลังระดับบั้นเอวบน (Thoracolumbar)' : `บั้นเอวด้านหลัง${sideAdj}`;
+    }
+    if (aspect === 'side') return `สีข้าง${sideAdj}`;
+    if (absX < 0.025) return 'ลิ้นปี่ / หน้าท้องส่วนบนกลาง';
+    return `หน้าท้อง${sideAdj}ใต้ชายโครง`;
+  }
+
+  // 6. Mid/Lower Abdomen (0.93 .. 1.05)
+  if (y >= 0.93) {
+    if (aspect === 'back') {
+      return absX < 0.028 ? 'กลางหลังระดับบั้นเอว (Lumbar)' : `เอวด้านหลัง${sideAdj}`;
+    }
+    if (aspect === 'side') return `เอว / สีข้างล่าง${sideAdj}`;
+    if (absX < 0.025) return 'หน้าท้องส่วนกลางรอบสะดือ';
+    return y >= 0.99 ? `หน้าท้องส่วนกลาง${sideAdj}` : `ท้องน้อย${sideAdj}`;
+  }
+
+  // 7. Pelvis & Hip (0.80 .. 0.93)
+  if (y >= 0.80) {
+    if (aspect === 'back') return absX < 0.03 ? 'กระเบนเหน็บ (Sacrum)' : `สะโพก / แก้มก้น${sideAdj}`;
+    if (aspect === 'side') return `สะโพกด้านข้าง${sideAdj}`;
+    return absX < 0.03 ? 'หัวหน่าว / อุ้งเชิงกรานด้านหน้า' : `ขาหนีบ / อุ้งเชิงกราน${sideAdj}`;
+  }
+
+  // 8. Thighs & Lower Legs
+  const limbAspect = aspect === 'back' ? 'ด้านหลัง' : aspect === 'side' ? 'ด้านข้าง' : 'ด้านหน้า';
+  if (y >= 0.48) {
+    return `ต้นขา${side === 'กลาง' ? '' : side}${limbAspect}`;
+  }
+  return `ขาช่วงล่าง${side === 'กลาง' ? '' : side}${limbAspect}`;
+}
+
 export function analyzeForensicDistance(
   distanceMeters: number,
   weapon: WeaponSpec
 ): ForensicDistanceAssessment {
-  if (distanceMeters <= 1.5) {
-    const isContact = distanceMeters <= 1.05;
+  if (distanceMeters <= 0.3) {
     return {
-      rangeClassTh: isContact
-        ? 'ระยะประชิดมาก (Near-Contact / Close Range ≤ 1m)'
-        : 'ระยะประชิด (Close Range ≤ 1.5m)',
+      rangeClassTh: 'ระยะประชิดแนบผิวหนัง (Contact Range ≤ 0.3m)',
+      entryWoundCharacteristicsTh:
+        'ปากแผลทางเข้าฉีกขาดเป็นแฉกรูปดาว (Stellate Gas-Torn Entry) จากแรงดันแก๊สดินปืนพุ่งอัดใต้ผิวหนัง พบรอยประทับปากกระบอก (Muzzle Imprint), เขม่าดำหนาแน่น และรอยไหม้รอบขอบแผล',
+      hasSootOrBurns: true,
+      isContactRange: true,
+    };
+  }
+  if (distanceMeters <= 1.5) {
+    return {
+      rangeClassTh: 'ระยะประชิด (Close Range ≤ 1.5m)',
       entryWoundCharacteristicsTh:
         weapon.category === 'shotgun'
           ? 'พบเขม่าดินปืน (Soot), รอยไหม้รอบปากแผล (Singing), หมอนกระสุน (Wadding) อาจฝังในแผล และกลุ่มลูกปรายรวมตัวเป็นก้อนเดียวทำลายเนื้อเยื่อรุนแรง'
           : 'พบเขม่าดินปืน (Soot/Smudging), รอยไหม้ความร้อนรอบขอบแผล (Thermal Singing) และจุดดินปืนฝังใต้ผิวหนัง (Dense Powder Stippling) รอบปากแผลเข้า',
       hasSootOrBurns: true,
+      isContactRange: false,
     };
   }
   if (distanceMeters <= 4.0) {
@@ -928,6 +1032,7 @@ export function analyzeForensicDistance(
           ? 'ไม่พบเขม่าดำ แต่พบจุดรอยสักดินปืน (Powder Tattooing) และกลุ่มลูกปรายเริ่มกระจายเป็นรูปกลีบดอกไม้ (Scalloped Margin / Satellite Pellets)'
           : 'ไม่พบเขม่าดินปืนเกาะผิว แต่พบจุดรอยสักดินปืน (Powder Tattooing / Stippling) กระจายรอบวงถลอกปากแผล (Abrasion Collar)',
       hasSootOrBurns: false,
+      isContactRange: false,
     };
   }
   return {
@@ -937,6 +1042,7 @@ export function analyzeForensicDistance(
         ? 'ไม่พบเขม่าหรือรอยสักดินปืน ลูกปรายกระจายแยกเป็นหลายรูแผลอิสระ (Multiple Independent Pellet Entry Wounds) พร้อมวงถลอก (Abrasion Collar)'
         : 'ไม่พบเขม่าหรือรอยสักดินปืน พบเพียงวงถลอกรอบปากแผล (Abrasion Collar) และคราบเช็ดหัวกระสุน (Bullet Wipe)',
     hasSootOrBurns: false,
+    isContactRange: false,
   };
 }
 
@@ -979,15 +1085,27 @@ export function buildShotReport(
   let throughAndThroughCount = 0;
   let retainedCount = 0;
   let primaryHitWorldPos: Vec3Config | null = null;
+  let primaryProj: ProjectileResult | null = null;
+  let maxDepthCm = 0;
+  let maxExitRatio = 1.6;
+  let maxResidualVel = 0;
+
+  const pathStepMap = new Map<OrganId, OrganPathStep>();
 
   for (const proj of projectiles) {
     if (!proj.hitCharacter) continue;
     pelletsHitCount++;
-    if (!primaryHitWorldPos && proj.entryPoint) {
-      primaryHitWorldPos = proj.entryPoint;
+    if (!primaryProj) {
+      primaryProj = proj;
+      if (proj.entryPoint) primaryHitWorldPos = proj.entryPoint;
     }
-    if (proj.isThroughAndThrough) throughAndThroughCount++;
+    if (proj.isThroughAndThrough) {
+      throughAndThroughCount++;
+      maxExitRatio = Math.max(maxExitRatio, proj.exitToEntryRatio);
+      maxResidualVel = Math.max(maxResidualVel, proj.residualVelocityMs);
+    }
     if (proj.isRetained) retainedCount++;
+    if (proj.trackLengthCm > maxDepthCm) maxDepthCm = proj.trackLengthCm;
     for (const mn of proj.hitMeshNames) meshNameSet.add(mn);
 
     for (const oh of proj.organHits) {
@@ -995,6 +1113,20 @@ export function buildShotReport(
         directSet.add(oh.organId);
       } else {
         shockwaveSet.add(oh.organId);
+      }
+      const existing = pathStepMap.get(oh.organId);
+      if (
+        !existing ||
+        (existing.hitType === 'shockwave' && oh.hitType === 'direct') ||
+        (existing.hitType === oh.hitType && oh.depthFromEntryCm < existing.depthCm)
+      ) {
+        pathStepMap.set(oh.organId, {
+          organId: oh.organId,
+          nameTh: ORGAN_MEDICAL_DATA[oh.organId].nameTh.split(' (')[0],
+          depthCm: oh.depthFromEntryCm,
+          normalizedDepth: oh.normalizedTrackT,
+          hitType: oh.hitType,
+        });
       }
     }
     if (proj.fallbackZone) {
@@ -1010,6 +1142,39 @@ export function buildShotReport(
   const directOrgans = Array.from(directSet);
   const shockwaveOrgans = Array.from(shockwaveSet);
   const zonesHit = Array.from(zoneSet);
+  const organPathSteps = Array.from(pathStepMap.values()).sort((a, b) => a.depthCm - b.depthCm);
+
+  // Entry, Exit, and Retained anatomical location descriptions
+  const entryLocationTh = primaryProj?.entryPoint
+    ? describeAnatomicalPoint(primaryProj.entryPoint, primaryProj.entryNormal)
+    : 'ไม่ระบุตำแหน่ง';
+
+  const entryCaliberMm = Math.round(weapon.permanentCavityMm);
+  const entryWoundBriefTh = forensic.isContactRange
+    ? `แผลฉีกเป็นแฉกจากแก๊ส Ø ~${entryCaliberMm}mm + เขม่า/รอยไหม้ประชิดผิว`
+    : forensic.hasSootOrBurns
+      ? `รูกลม Ø ~${entryCaliberMm}mm + วงช้ำถลอกและเขม่าดินปืน`
+      : `รูกลมขอบเรียบ Ø ~${entryCaliberMm}mm มีวงช้ำถลอก (Abrasion Collar)`;
+
+  const throughProj = projectiles.find((p) => p.hitCharacter && p.isThroughAndThrough && p.exitPoint);
+  const retainedProj = projectiles.find((p) => p.hitCharacter && p.isRetained && p.endPoint);
+
+  const exitLocationTh = throughProj?.exitPoint
+    ? describeAnatomicalPoint(throughProj.exitPoint, throughProj.exitNormal)
+    : null;
+
+  let stoppedLocationTh: string | null = null;
+  if (retainedProj) {
+    const directHitsSorted = retainedProj.organHits
+      .filter((h) => h.hitType === 'direct')
+      .sort((a, b) => b.depthFromEntryCm - a.depthFromEntryCm);
+    if (directHitsSorted.length > 0) {
+      const stopOrgan = ORGAN_MEDICAL_DATA[directHitsSorted[0].organId];
+      stoppedLocationTh = `เนื้อเยื่อ${stopOrgan.nameTh.split(' (')[0]} (${stopOrgan.nameEn})`;
+    } else if (retainedProj.endPoint) {
+      stoppedLocationTh = `ชั้นกล้ามเนื้อ/เนื้อเยื่อลึกบริเวณ${describeAnatomicalPoint(retainedProj.endPoint)}`;
+    }
+  }
 
   const triageState: { level: TriageLevel; windowText: string } = {
     level: 'green',
@@ -1090,6 +1255,14 @@ export function buildShotReport(
     directOrgans,
     shockwaveOrgans,
     zonesHit,
+    entryLocationTh,
+    entryWoundBriefTh,
+    exitLocationTh,
+    stoppedLocationTh,
+    exitToEntryRatio: Number(maxExitRatio.toFixed(1)),
+    residualVelocityMs: Math.round(maxResidualVel),
+    maxDepthCm: Number(maxDepthCm.toFixed(1)),
+    organPathSteps,
     sensationEntries,
     pathophysiologyTh,
     triageLevel: worstTriage,

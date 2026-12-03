@@ -165,11 +165,26 @@ export interface ZoneMedicalSpec {
   firstAidAtlsTh: string[];
 }
 
+export type SlowMoSpeed = 'normal' | 'slow' | 'ultra';
+
+export interface OrganPathStep {
+  organId: OrganId;
+  nameTh: string;
+  depthCm: number;
+  /** Normalized depth along tissue track (0..1) for progressive highlight during scrubbing */
+  normalizedDepth: number;
+  hitType: 'direct' | 'shockwave';
+}
+
 export interface OrganHitRecord {
   organId: OrganId;
   hitType: 'direct' | 'shockwave';
   entryPoint: Vec3Config;
   distanceFromRayCm: number;
+  /** Distance from skin entry point along bullet track (cm) */
+  depthFromEntryCm: number;
+  /** Normalized progress along internal track (0..1) */
+  normalizedTrackT: number;
 }
 
 export interface ProjectileResult {
@@ -184,6 +199,14 @@ export interface ProjectileResult {
   isRetained: boolean;
   penetrationUsedCm: number;
   maxPenetrationCm: number;
+  /** Physical depth traversed inside body in cm */
+  trackLengthCm: number;
+  /** Exit wound diameter ratio relative to entry wound (e.g., 1.6x, 2.8x) */
+  exitToEntryRatio: number;
+  /** Estimated remaining velocity (m/s) upon exiting body (0 if retained) */
+  residualVelocityMs: number;
+  /** Whether projectile struck dense bone (ribcage/spine) */
+  hitBone: boolean;
   organHits: OrganHitRecord[];
   fallbackZone: AnatomicalZoneId | null;
   hitMeshNames: string[];
@@ -193,6 +216,7 @@ export interface ForensicDistanceAssessment {
   rangeClassTh: string;
   entryWoundCharacteristicsTh: string;
   hasSootOrBurns: boolean;
+  isContactRange: boolean;
 }
 
 export interface ShotReport {
@@ -208,6 +232,15 @@ export interface ShotReport {
   directOrgans: OrganId[];
   shockwaveOrgans: OrganId[];
   zonesHit: AnatomicalZoneId[];
+  /** Flowchart summary fields */
+  entryLocationTh: string;
+  entryWoundBriefTh: string;
+  exitLocationTh: string | null;
+  stoppedLocationTh: string | null;
+  exitToEntryRatio: number;
+  residualVelocityMs: number;
+  maxDepthCm: number;
+  organPathSteps: OrganPathStep[];
   sensationEntries: ShotSensationEntry[];
   pathophysiologyTh: string[];
   triageLevel: TriageLevel;
@@ -216,6 +249,14 @@ export interface ShotReport {
   firstAidAtlsTh: string[];
   hitMeshNames: string[];
   primaryHitWorldPos: Vec3Config | null;
+}
+
+export interface ReplayScrubberState {
+  hasShot: boolean;
+  progress: number;
+  playing: boolean;
+  speed: SlowMoSpeed;
+  phaseLabelTh: string;
 }
 
 export interface MeshLayerItem {
@@ -255,6 +296,9 @@ export interface BallisticsDebugApi {
   setWeapon: (weaponId: WeaponId) => void;
   setDistance: (meters: number) => void;
   fireAtScreenPoint: (clientX: number, clientY: number) => ShotReport | null;
+  setSlowMoSpeed: (speed: SlowMoSpeed) => void;
+  setPlaybackProgress: (u01: number) => void;
+  setPinsVisible: (visible: boolean) => void;
   resetShots: () => void;
   getOrganBoundsReport: () => {
     characterBounds: { min: number[]; max: number[]; size: number[] } | null;

@@ -152,7 +152,7 @@ export function computeBallisticsAtDistance(
   weapon: WeaponSpec,
   distanceMeters: number
 ): DistanceBallistics {
-  const d = Math.max(1, Math.min(50, distanceMeters));
+  const d = Math.max(0.2, Math.min(50, distanceMeters));
   const retention = Math.exp(-weapon.velocityDecayPerMeter * d);
   const impactVelocityMs = Math.round(weapon.muzzleVelocityMs * retention);
 

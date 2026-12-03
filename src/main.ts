@@ -35,6 +35,12 @@ async function bootstrap(): Promise<void> {
     onLandmarksChanged: (visible) => {
       hud?.syncLandmarksUi(visible);
     },
+    onPinsChanged: (visible) => {
+      hud?.syncPinsUi(visible);
+    },
+    onScrubberChanged: (state) => {
+      hud?.syncScrubberUi(state);
+    },
     onBackgroundChanged: (preset) => {
       hud?.syncBackgroundUi(preset);
     },
@@ -81,14 +87,27 @@ async function bootstrap(): Promise<void> {
       },
       setInteractionMode: (mode) => {
         sceneManager.setInteractionMode(mode);
+        sceneManager.scene.render();
       },
       setWeapon: (weaponId) => {
         hud?.selectWeapon(weaponId);
+        sceneManager.scene.render();
       },
       setDistance: (meters) => {
         sceneManager.setFiringDistance(meters);
       },
       fireAtScreenPoint: (clientX, clientY) => sceneManager.fireAtScreenPoint(clientX, clientY),
+      setSlowMoSpeed: (speed) => {
+        sceneManager.setSlowMoSpeed(speed);
+      },
+      setPlaybackProgress: (u01) => {
+        sceneManager.setPlaybackProgress(u01);
+        sceneManager.scene.render();
+      },
+      setPinsVisible: (visible) => {
+        sceneManager.setPinsVisible(visible);
+        sceneManager.scene.render();
+      },
       resetShots: () => sceneManager.resetAllShots(),
       getOrganBoundsReport: () => sceneManager.getOrganBoundsReport(),
     };

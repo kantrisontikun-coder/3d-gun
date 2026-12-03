@@ -856,6 +856,7 @@ body.mode-aim-cursor #render-canvas {
 /* Forensic & Medical Report Bottom Sheet */
 .report-sheet {
   padding: 8px 12px 12px;
+  background: var(--bg-surface-strong);
 }
 
 .report-sheet-top {
@@ -1161,6 +1162,305 @@ body.mode-aim-cursor #render-canvas {
 .toast.visible {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
+}
+
+/* Retina-Crisp HTML Ballistic Entry/Exit/Retained Pins */
+.ballistics-pins-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 13;
+  overflow: hidden;
+}
+
+.ballistics-pins-overlay.hidden {
+  display: none;
+}
+
+.ballistic-pin {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 99px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  line-height: 1.15;
+  letter-spacing: 0.01em;
+  background: rgba(10, 16, 22, 0.88);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1.25px solid;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  white-space: nowrap;
+  will-change: transform;
+  transition: opacity 0.14s ease;
+}
+
+.ballistic-pin::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.ballistic-pin.pin-entry {
+  color: #fed7aa;
+  border-color: rgba(249, 115, 22, 0.82);
+}
+
+.ballistic-pin.pin-entry::before {
+  background: #f97316;
+  box-shadow: 0 0 6px #f97316;
+}
+
+.ballistic-pin.pin-exit {
+  color: #fecaca;
+  border-color: rgba(239, 68, 68, 0.88);
+}
+
+.ballistic-pin.pin-exit::before {
+  background: #ef4444;
+  box-shadow: 0 0 6px #ef4444;
+}
+
+.ballistic-pin.pin-retained {
+  color: #fef08a;
+  border-color: rgba(245, 158, 11, 0.88);
+}
+
+.ballistic-pin.pin-retained::before {
+  background: #f59e0b;
+  box-shadow: 0 0 6px #f59e0b;
+}
+
+/* 3-Speed Slow-Mo Segmented Control */
+.segmented-group.speed-group {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  width: 100%;
+}
+
+/* Collapsible Slow-Motion Replay Scrubber Bar */
+.replay-scrubber-wrap {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+}
+
+.replay-scrubber-wrap.hidden,
+.replay-scrubber.hidden,
+.scrubber-expand-pill.hidden {
+  display: none;
+}
+
+.replay-scrubber {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  border-radius: 12px;
+  animation: slideUp 0.18s ease-out;
+}
+
+.scrubber-icon-btn {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid rgba(45, 212, 191, 0.48);
+  background: rgba(45, 212, 191, 0.2);
+  color: #e6fffa;
+  font-size: 0.78rem;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.scrubber-track-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.scrubber-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.scrubber-phase {
+  font-size: 0.64rem;
+  font-weight: 600;
+  color: #cbd5e1;
+  font-family: var(--font-sans);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scrubber-slider {
+  width: 100%;
+  height: 4px;
+  accent-color: var(--accent-coral);
+  cursor: pointer;
+}
+
+.scrubber-speed-btn {
+  appearance: none;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.16);
+  color: #fde68a;
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.scrubber-collapse-btn {
+  appearance: none;
+  width: 24px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(26, 39, 50, 0.7);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.scrubber-expand-pill {
+  appearance: none;
+  padding: 4px 10px;
+  border-radius: 99px;
+  color: #e2e8f0;
+  font-family: var(--font-sans);
+  font-size: 0.7rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Ballistic Path Flowchart inside Medical Report */
+.ballistic-flowchart {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.flow-node {
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(11, 18, 26, 0.78);
+}
+
+.flow-node-entry {
+  border-left: 3px solid #f97316;
+  background: rgba(249, 115, 22, 0.1);
+}
+
+.flow-node-path {
+  border-left: 3px solid #38bdf8;
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.flow-node-exit {
+  border-left: 3px solid #ef4444;
+  background: rgba(239, 68, 68, 0.12);
+}
+
+.flow-node-retained {
+  border-left: 3px solid #f59e0b;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.flow-node-title {
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: #f8fafc;
+  margin-bottom: 2px;
+}
+
+.flow-node-sub {
+  font-size: 0.7rem;
+  line-height: 1.4;
+  color: #cbd5e1;
+}
+
+.flow-arrow {
+  text-align: center;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  line-height: 1;
+}
+
+.flow-organ-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.flow-organ-pill {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 0.7rem;
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: rgba(15, 24, 34, 0.85);
+  border: 1px solid rgba(148, 179, 198, 0.18);
+  color: #e2e8f0;
+}
+
+.flow-step-direct {
+  border-color: rgba(239, 68, 68, 0.42);
+}
+
+.flow-step-shock {
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.flow-step-soft {
+  color: var(--text-secondary);
+}
+
+.flow-step-idx {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: rgba(56, 189, 248, 0.22);
+  color: #bae6fd;
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.flow-step-meta {
+  margin-left: auto;
+  font-family: var(--font-mono);
+  font-size: 0.63rem;
+  color: var(--text-secondary);
 }
 
 /* Mobile-First Refinements */

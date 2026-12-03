@@ -25,13 +25,16 @@ import type {
   MeshLayerItem,
   OrganBoundEntry,
   OrganId,
+  ReplayScrubberState,
   ShotReport,
+  SlowMoSpeed,
   WeaponId,
 } from '../types';
 import { BallisticsEngine } from './ballisticsEngine';
 import { loadCharacterModel, type LoadedCharacter } from './characterLoader';
 import { AnatomicalLandmarksRig } from './landmarks';
 import { buildFullBodyOrgansRig, type BuiltOrgansRig } from './organBuilder';
+import { WeaponRigController } from './weaponBuilder';
 
 const CALIBRATION_STORAGE_KEY = 'ballistics_anatomy_calibration_v1';
 
@@ -87,6 +90,8 @@ export interface BallisticsSceneCallbacks {
   onXRayChanged?: (enabled: boolean, opacity: number) => void;
   onSkeletonChanged?: (visible: boolean) => void;
   onLandmarksChanged?: (visible: boolean) => void;
+  onPinsChanged?: (visible: boolean) => void;
+  onScrubberChanged?: (state: ReplayScrubberState) => void;
   onBackgroundChanged?: (preset: BackgroundPreset) => void;
   onModeChanged?: (mode: InteractionMode) => void;
   onDebugUpdated?: (telemetry: DebugTelemetry) => void;
@@ -106,6 +111,7 @@ export class BallisticsSceneManager {
   private organsRig: BuiltOrgansRig | null = null;
   private ballistics: BallisticsEngine | null = null;
   private landmarksRig: AnatomicalLandmarksRig | null = null;
+  private weaponRig: WeaponRigController | null = null;
 
   private floorMat: PBRMaterial;
   private ringMat: PBRMaterial;
@@ -304,12 +310,25 @@ export class BallisticsSceneManager {
     );
 
     this.organsRig = buildFullBodyOrgansRig(this.scene);
-    this.ballistics = new BallisticsEngine(this.scene, this.organsRig, this.glowLayer);
+    this.ballistics = new BallisticsEngine(this.scene, this.organsRig, this.glowLayer, {
+      onPenetrationAutoXRay: () => {
+        const xray = this.getXRayState();
+        if (!xray.enabled) {
+          this.setXRayMode(true, Math.max(0.26, xray.opacity));
+        }
+      },
+      onScrubberStateChanged: (state) => {
+        this.callbacks.onScrubberChanged?.(state);
+      },
+    });
     this.landmarksRig = new AnatomicalLandmarksRig(
       this.scene,
       this.calibration.landmarksNormalizedY,
       this.calibration.organRoot.position.z
     );
+    this.weaponRig = new WeaponRigController(this.scene);
+    this.weaponRig.setWeapon(this.activeWeaponId);
+    this.weaponRig.setVisible(this.interactionMode === 'aim');
 
     this.applyCalibration(this.calibration, false);
   }
@@ -348,9 +367,11 @@ export class BallisticsSceneManager {
         }
       }
 
+      this.weaponRig?.update(this.camera, dt, this.camera.target);
       this.ballistics?.update(dt, this.elapsedTotalSec);
       this.scene.render();
       this.landmarksRig?.updateScreenLabels(this.camera, this.canvas);
+      this.ballistics?.updateScreenPins(this.camera, this.canvas);
     });
   }
 
@@ -362,6 +383,7 @@ export class BallisticsSceneManager {
     } else {
       this.camera.detachControl();
     }
+    this.weaponRig?.setVisible(mode === 'aim');
     this.callbacks.onModeChanged?.(mode);
   }
 
@@ -372,6 +394,7 @@ export class BallisticsSceneManager {
   // --- Weapon & Distance ---
   setWeapon(weaponId: WeaponId): void {
     this.activeWeaponId = weaponId;
+    this.weaponRig?.setWeapon(weaponId);
   }
 
   getWeaponId(): WeaponId {
@@ -379,7 +402,8 @@ export class BallisticsSceneManager {
   }
 
   setFiringDistance(meters: number): void {
-    this.firingDistanceMeters = Math.max(1, Math.min(50, meters));
+    const clamped = Math.max(0.2, Math.min(50, meters));
+    this.firingDistanceMeters = Math.round(clamped * 10) / 10;
   }
 
   getFiringDistance(): number {
@@ -394,11 +418,15 @@ export class BallisticsSceneManager {
     const x = clientX - rect.left;
     const y = clientY - rect.top;
 
+    // Ensure 3D weapon transform is fresh right before reading its barrel muzzle position
+    this.weaponRig?.update(this.camera, 0, this.camera.target);
+    const muzzleOrigin = this.weaponRig?.getMuzzleWorldPosition(this.camera);
+
     // Create picking ray from camera through exact screen coordinates (works on HiDPI/mobile too)
     const ray = this.scene.createPickingRay(x, y, null, this.camera, false);
     const weapon = WEAPONS[this.activeWeaponId];
 
-    const report = this.ballistics.fireRay(ray, weapon, this.firingDistanceMeters);
+    const report = this.ballistics.fireRay(ray, weapon, this.firingDistanceMeters, muzzleOrigin);
     if (!report) {
       this.debugState.lastHitSummary = 'Missed character silhouette';
       this.callbacks.onDebugUpdated?.({ ...this.debugState });
@@ -406,13 +434,17 @@ export class BallisticsSceneManager {
       return null;
     }
 
-    // Play procedural Web Audio gunshot
+    // Play procedural Web Audio gunshot & 3D weapon recoil/muzzle flash/shell ejection
     this.audio.playShot(weapon, this.firingDistanceMeters);
-
-    // Automatically enter X-Ray Fresnel mode after firing so internal trajectories & organs are visible!
-    const xray = this.getXRayState();
-    if (!xray.enabled) {
-      this.setXRayMode(true, Math.max(0.24, xray.opacity));
+    if (report.primaryHitWorldPos) {
+      const hitPos = new Vector3(
+        report.primaryHitWorldPos.x,
+        report.primaryHitWorldPos.y,
+        report.primaryHitWorldPos.z
+      );
+      const speed = this.getSlowMoSpeed();
+      const slowMoFactor = speed === 'ultra' ? 2.6 : speed === 'slow' ? 1.6 : 1.0;
+      this.weaponRig?.triggerFire(hitPos, slowMoFactor);
     }
 
     // Update mobile debug telemetry
@@ -432,24 +464,69 @@ export class BallisticsSceneManager {
     return report;
   }
 
-  setSlowMoEnabled(enabled: boolean): void {
-    this.ballistics?.setSlowMoEnabled(enabled);
+  setSlowMoSpeed(speed: SlowMoSpeed): void {
+    this.ballistics?.setSlowMoSpeed(speed);
   }
 
-  isSlowMoEnabled(): boolean {
-    return this.ballistics?.isSlowMoEnabled() ?? true;
+  getSlowMoSpeed(): SlowMoSpeed {
+    return this.ballistics?.getSlowMoSpeed() ?? 'slow';
+  }
+
+  setPlaybackProgress(u01: number): void {
+    this.ballistics?.setPlaybackProgress(u01);
+    this.ballistics?.updateScreenPins(this.camera, this.canvas);
+  }
+
+  setPlaybackPlaying(playing: boolean): void {
+    this.ballistics?.setPlaybackPlaying(playing);
+  }
+
+  getScrubberState(): ReplayScrubberState {
+    return (
+      this.ballistics?.getScrubberState() ?? {
+        hasShot: false,
+        progress: 0,
+        playing: false,
+        speed: 'slow',
+        phaseLabelTh: 'พร้อมจำลอง',
+      }
+    );
+  }
+
+  setPinsVisible(visible: boolean): void {
+    this.ballistics?.setPinsVisible(visible);
+    if (visible) {
+      this.ballistics?.updateScreenPins(this.camera, this.canvas);
+    }
+    this.callbacks.onPinsChanged?.(visible);
+  }
+
+  isPinsVisible(): boolean {
+    return this.ballistics?.isPinsVisible() ?? true;
   }
 
   replayLastShot(): boolean {
     const ok = this.ballistics?.replayLastShot() ?? false;
     if (ok) {
-      this.audio.playShot(WEAPONS[this.activeWeaponId], this.firingDistanceMeters);
+      const latest = this.ballistics?.getLatestReport();
+      this.audio.playShot(latest?.weapon ?? WEAPONS[this.activeWeaponId], this.firingDistanceMeters);
+      if (latest?.primaryHitWorldPos && this.weaponRig?.isVisible()) {
+        const hitPos = new Vector3(
+          latest.primaryHitWorldPos.x,
+          latest.primaryHitWorldPos.y,
+          latest.primaryHitWorldPos.z
+        );
+        const speed = this.getSlowMoSpeed();
+        const slowMoFactor = speed === 'ultra' ? 2.6 : speed === 'slow' ? 1.6 : 1.0;
+        this.weaponRig.triggerFire(hitPos, slowMoFactor);
+      }
     }
     return ok;
   }
 
   resetAllShots(): void {
     this.ballistics?.clearAllShots();
+    this.weaponRig?.clearShells();
     this.debugState.totalShots = 0;
     this.debugState.lastHitSummary = 'ล้างรอยกระสุนทั้งหมดแล้ว';
     this.callbacks.onDebugUpdated?.({ ...this.debugState });
