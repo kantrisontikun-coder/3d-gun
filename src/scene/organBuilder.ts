@@ -12,7 +12,7 @@ import {
 import type { OrganId } from '../types';
 import { createOrganMaterialSet, type OrganMaterialSet } from './materials';
 
-export type OrganDamageLevel = 'none' | 'direct' | 'shockwave';
+export type OrganDamageLevel = 'none' | 'direct' | 'fragment' | 'shockwave';
 
 export interface BuiltOrgansRig {
   organRoot: TransformNode;
@@ -1037,11 +1037,17 @@ export function buildFullBodyOrgansRig(scene: Scene): BuiltOrgansRig {
   };
 
   const damageStates = new Map<OrganId, OrganDamageLevel>();
+  const DAMAGE_RANK: Record<OrganDamageLevel, number> = {
+    none: 0,
+    shockwave: 1,
+    fragment: 2,
+    direct: 3,
+  };
 
   const setOrganDamageState = (organId: OrganId, level: OrganDamageLevel) => {
     const prev = damageStates.get(organId) ?? 'none';
-    // Never downgrade a direct hit to shockwave when accumulating multiple shots
-    if (prev === 'direct' && level === 'shockwave') return;
+    // Never downgrade a higher-severity hit when accumulating multiple shots/fragments
+    if (level !== 'none' && DAMAGE_RANK[prev] > DAMAGE_RANK[level]) return;
     if (level === 'none') {
       damageStates.delete(organId);
       for (const mat of organMatMap[organId]) {
@@ -1073,6 +1079,9 @@ export function buildFullBodyOrgansRig(scene: Scene): BuiltOrgansRig {
         if (level === 'direct') {
           // Vivid crimson-red alert pulse for direct ballistic perforation
           mat.emissiveColor.set(0.95 * pulse, 0.08 * pulse, 0.08 * pulse);
+        } else if (level === 'fragment') {
+          // Sharp coral-magenta pulse for secondary bone fragment laceration
+          mat.emissiveColor.set(0.96 * pulse, 0.24 * pulse, 0.52 * pulse);
         } else if (level === 'shockwave') {
           // Bright amber-orange pulse for temporary cavity shockwave contusion
           mat.emissiveColor.set(0.92 * softPulse, 0.48 * softPulse, 0.04 * softPulse);

@@ -33,10 +33,16 @@ function classifyMeshLayer(nodeName: string, matName: string): {
   category: MeshLayerItem['category'];
 } {
   const m = matName.toLowerCase();
-  if (m.includes('hair_back')) return { labelTh: 'ผมด้านหลัง (Hair Back)', category: 'hair' };
-  if (m.includes('hair_bang')) return { labelTh: 'ผมหน้าม้า (Hair Bangs)', category: 'hair' };
-  if (m.includes('cloth_sleeve')) return { labelTh: 'แขนเสื้อ / ผ้าคลุม (Sleeves)', category: 'clothing' };
-  if (m.includes('cloth_legring')) return { labelTh: 'สายรัดขา (Leg Ring)', category: 'clothing' };
+  if (m.includes('hair_back') || nodeName === 'Object_556') {
+    return { labelTh: 'ผมด้านหลัง (Hair_Back)', category: 'hair' };
+  }
+  if (m.includes('hair_bang')) return { labelTh: 'ผมหน้าม้า (Hair_Bangs)', category: 'hair' };
+  if (m.includes('cloth_sleeve') || nodeName === 'Object_560') {
+    return { labelTh: 'แขนเสื้อ/ผ้าคลุม (Cloth_Sleeve)', category: 'clothing' };
+  }
+  if (m.includes('cloth_legring') || nodeName === 'Object_561') {
+    return { labelTh: 'สายรัด (Cloth_LegRing)', category: 'clothing' };
+  }
   if (m.includes('star')) return { labelTh: 'เครื่องประดับดาว (Star Acc.)', category: 'clothing' };
   if (m.includes('up_nail')) return { labelTh: 'ลำตัวส่วนบน & แขน (Upper Body)', category: 'body' };
   if (m.includes('down_nail')) return { labelTh: 'ชุดช่วงล่าง & สะโพก (Lower Outfit)', category: 'body' };
@@ -170,7 +176,7 @@ export async function loadCharacterModel(
   const xrayHairMat = createXRayHologramMaterial('mat_character_xray_hair', scene, 0.14);
 
   const layers: MeshLayerItem[] = [];
-  const meshByLayerId = new Map<string, AbstractMesh>();
+  const meshesByLayerId = new Map<string, AbstractMesh[]>();
   const bodyHitMeshes: AbstractMesh[] = [];
 
   renderMeshes.forEach((mesh, idx) => {
@@ -202,15 +208,20 @@ export async function loadCharacterModel(
       bodyHitMeshes.push(mesh);
     }
 
-    meshByLayerId.set(layerId, mesh);
-    layers.push({
-      id: layerId,
-      meshName: mesh.name,
-      materialName: matName,
-      labelTh,
-      category,
-      visible: mesh.isVisible,
-    });
+    const list = meshesByLayerId.get(layerId) ?? [];
+    list.push(mesh);
+    meshesByLayerId.set(layerId, list);
+
+    if (!layers.some((l) => l.id === layerId)) {
+      layers.push({
+        id: layerId,
+        meshName: mesh.name,
+        materialName: matName,
+        labelTh,
+        category,
+        visible: mesh.isVisible,
+      });
+    }
   });
 
   let xrayEnabled = false;
@@ -227,7 +238,8 @@ export async function loadCharacterModel(
     for (const mesh of renderMeshes) {
       if (xrayEnabled) {
         const matName = (originalMaterials.get(mesh)?.name || '').toLowerCase();
-        const isHairOrOuter = matName.includes('hair') || matName.includes('sleeve');
+        const isHairOrOuter =
+          matName.includes('hair') || matName.includes('sleeve') || matName.includes('legring');
         mesh.material = isHairOrOuter ? xrayHairMat : xrayMat;
       } else {
         mesh.material = originalMaterials.get(mesh) ?? null;
@@ -242,9 +254,18 @@ export async function loadCharacterModel(
   };
 
   const setLayerVisible = (layerId: string, visible: boolean) => {
-    const mesh = meshByLayerId.get(layerId);
-    if (mesh) {
-      mesh.isVisible = visible;
+    const meshes = meshesByLayerId.get(layerId);
+    if (meshes) {
+      for (const mesh of meshes) {
+        mesh.isVisible = visible;
+        // Re-sync X-Ray material if toggled back on while X-Ray is active
+        if (visible && xrayEnabled) {
+          const matName = (originalMaterials.get(mesh)?.name || '').toLowerCase();
+          const isHairOrOuter =
+            matName.includes('hair') || matName.includes('sleeve') || matName.includes('legring');
+          mesh.material = isHairOrOuter ? xrayHairMat : xrayMat;
+        }
+      }
     }
     const item = layers.find((l) => l.id === layerId);
     if (item) item.visible = visible;

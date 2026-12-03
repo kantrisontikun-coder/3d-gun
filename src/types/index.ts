@@ -167,24 +167,33 @@ export interface ZoneMedicalSpec {
 
 export type SlowMoSpeed = 'normal' | 'slow' | 'ultra';
 
+export type OrganHitType = 'direct' | 'shockwave' | 'fragment';
+
 export interface OrganPathStep {
   organId: OrganId;
   nameTh: string;
   depthCm: number;
   /** Normalized depth along tissue track (0..1) for progressive highlight during scrubbing */
   normalizedDepth: number;
-  hitType: 'direct' | 'shockwave';
+  hitType: OrganHitType;
 }
 
 export interface OrganHitRecord {
   organId: OrganId;
-  hitType: 'direct' | 'shockwave';
+  hitType: OrganHitType;
   entryPoint: Vec3Config;
   distanceFromRayCm: number;
   /** Distance from skin entry point along bullet track (cm) */
   depthFromEntryCm: number;
   /** Normalized progress along internal track (0..1) */
   normalizedTrackT: number;
+}
+
+export interface BoneFragmentResult {
+  origin: Vec3Config;
+  end: Vec3Config;
+  lengthCm: number;
+  hitOrganId: OrganId | null;
 }
 
 export interface ProjectileResult {
@@ -195,6 +204,12 @@ export interface ProjectileResult {
   exitPoint: Vec3Config | null;
   exitNormal: Vec3Config | null;
   endPoint: Vec3Config | null;
+  /** Point where projectile struck bone (ribcage/spine) and deflected */
+  deflectionPoint: Vec3Config | null;
+  /** Deflection angle in degrees (5–20 deg) upon striking bone */
+  deflectionAngleDeg: number;
+  /** Secondary bone fragments ejected from high-energy bone impact */
+  boneFragments: BoneFragmentResult[];
   isThroughAndThrough: boolean;
   isRetained: boolean;
   penetrationUsedCm: number;
@@ -230,8 +245,12 @@ export interface ShotReport {
   throughAndThroughCount: number;
   retainedCount: number;
   directOrgans: OrganId[];
+  fragmentOrgans: OrganId[];
   shockwaveOrgans: OrganId[];
   zonesHit: AnatomicalZoneId[];
+  /** Bone deflection & fragmentation summary */
+  boneDeflectionDeg: number;
+  boneFragmentCount: number;
   /** Flowchart summary fields */
   entryLocationTh: string;
   entryWoundBriefTh: string;
@@ -249,6 +268,26 @@ export interface ShotReport {
   firstAidAtlsTh: string[];
   hitMeshNames: string[];
   primaryHitWorldPos: Vec3Config | null;
+}
+
+export type VitalsTimeframeMin = 0 | 5 | 15 | 30;
+
+export interface VitalsSnapshot {
+  timeframeMin: VitalsTimeframeMin;
+  totalShotsAccumulated: number;
+  atlsClass: 0 | 1 | 2 | 3 | 4;
+  atlsLabelTh: string;
+  statusColor: 'green' | 'yellow' | 'orange' | 'red' | 'black';
+  hrBpm: number;
+  bpSys: number;
+  bpDia: number;
+  spo2Pct: number;
+  rrPerMin: number;
+  bleedRateMlPerMin: number;
+  bloodLossMl: number;
+  bloodLossPct: number;
+  consciousnessTh: string;
+  clinicalSummaryTh: string;
 }
 
 export interface ReplayScrubberState {

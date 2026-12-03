@@ -21,6 +21,7 @@ import {
 } from '../data/medicalData';
 import { computeBallisticsAtDistance } from '../data/weapons';
 import type {
+  BoneFragmentResult,
   OrganHitRecord,
   OrganId,
   ProjectileResult,
@@ -44,6 +45,15 @@ interface SprayDroplet {
   speed: number;
 }
 
+interface BoneFragmentVisual {
+  origin: Vector3;
+  end: Vector3;
+  dir: Vector3;
+  length: number;
+  shardMesh: Mesh;
+  trailMesh: Mesh;
+}
+
 interface PinItem {
   el: HTMLDivElement;
   worldPos: Vector3;
@@ -53,10 +63,15 @@ interface PinItem {
 interface AnimatedPelletVisual {
   muzzleOrigin: Vector3;
   entry: Vector3;
+  deflectionPoint: Vector3 | null;
+  deflectFrac: number;
   end: Vector3;
   exitOut: Vector3;
   airDir: Vector3;
   tissueDir: Vector3;
+  seg2Dir: Vector3;
+  seg1Length: number;
+  seg2Length: number;
   channelLength: number;
   isThroughAndThrough: boolean;
   isRetained: boolean;
@@ -68,6 +83,7 @@ interface AnimatedPelletVisual {
   jhpPetals: Mesh[];
   airTracerMesh: Mesh;
   channelMesh: Mesh;
+  channelMesh2: Mesh | null;
   postExitTailMesh: Mesh | null;
   entryMarker: TransformNode;
   exitMarker: TransformNode | null;
@@ -77,6 +93,7 @@ interface AnimatedPelletVisual {
   tempCavityTargetRadius: number;
   tempCavityHalfLen: number;
   sprayDroplets: SprayDroplet[];
+  boneShards: BoneFragmentVisual[];
   organHits: OrganHitRecord[];
 }
 
@@ -310,6 +327,8 @@ export class BallisticsEngine {
   private readonly matRetained: StandardMaterial;
   private readonly matRetainedBeacon: StandardMaterial;
   private readonly matTempCavity: StandardMaterial;
+  private readonly matBoneShard: StandardMaterial;
+  private readonly matBoneTrail: StandardMaterial;
 
   constructor(
     scene: Scene,
@@ -406,6 +425,17 @@ export class BallisticsEngine {
     this.matTempCavity.alpha = 0.2;
     this.matTempCavity.backFaceCulling = false;
     this.matTempCavity.disableDepthWrite = true;
+
+    this.matBoneShard = new StandardMaterial('mat_ballistics_bone_shard', scene);
+    this.matBoneShard.diffuseColor = new Color3(0.96, 0.93, 0.84);
+    this.matBoneShard.emissiveColor = new Color3(0.65, 0.6, 0.46);
+    this.matBoneShard.specularColor = new Color3(1, 1, 0.95);
+
+    this.matBoneTrail = new StandardMaterial('mat_ballistics_bone_trail', scene);
+    this.matBoneTrail.emissiveColor = new Color3(0.95, 0.86, 0.68);
+    this.matBoneTrail.diffuseColor = new Color3(0.95, 0.86, 0.68);
+    this.matBoneTrail.alpha = 0.58;
+    this.matBoneTrail.disableLighting = true;
   }
 
   setSlowMoSpeed(speed: SlowMoSpeed): void {
@@ -649,6 +679,9 @@ export class BallisticsEngine {
         exitPoint: null,
         exitNormal: null,
         endPoint: null,
+        deflectionPoint: null,
+        deflectionAngleDeg: 0,
+        boneFragments: [],
         isThroughAndThrough: false,
         isRetained: false,
         penetrationUsedCm: 0,
@@ -672,39 +705,6 @@ export class BallisticsEngine {
       hitMeshNames.push(primaryEntryHit.pickedMesh.name);
     }
 
-    // Reverse ray for true exit surface on character body
-    const bodyRevHits = (this.scene.multiPickWithRay(revRay, bodyPredicate) || [])
-      .filter((h) => h.hit && h.pickedPoint)
-      .sort((a, b) => a.distance - b.distance);
-
-    let dExitRaw = dEntry + 0.14;
-    let exitPointRaw = entryPoint.add(dir.scale(0.14));
-    let exitNormalRaw = dir.clone();
-
-    if (bodyRevHits.length > 0) {
-      const farHit = bodyRevHits[0];
-      const candidateD = maxLen - farHit.distance;
-      if (candidateD > dEntry + 0.012) {
-        dExitRaw = candidateD;
-        exitPointRaw = farHit.pickedPoint!.clone();
-        exitNormalRaw = farHit.getNormal(true)?.clone() || dir.clone();
-      }
-    }
-
-    // Reverse ray against organs for organ thickness
-    const organRevHitsRaw = (this.scene.multiPickWithRay(revRay, organPredicate) || []).filter(
-      (h) => h.hit && h.pickedPoint
-    );
-    const organRevExitDist = new Map<AbstractMesh, number>();
-    for (const h of organRevHitsRaw) {
-      if (!h.pickedMesh) continue;
-      const exitD = maxLen - h.distance;
-      const existing = organRevExitDist.get(h.pickedMesh);
-      if (existing === undefined || exitD > existing) {
-        organRevExitDist.set(h.pickedMesh, exitD);
-      }
-    }
-
     interface OrganSpan {
       organId: OrganId;
       dStart: number;
@@ -712,51 +712,122 @@ export class BallisticsEngine {
       entryPt: Vector3;
       meshName: string;
     }
-    const organSpansMap = new Map<OrganId, OrganSpan>();
-    for (const h of organFwdHitsRaw) {
-      if (!h.pickedMesh || !h.pickedPoint) continue;
-      const organId = h.pickedMesh.metadata?.organId as OrganId | undefined;
-      if (!organId) continue;
-      const dStart = h.distance;
-      const revExit = organRevExitDist.get(h.pickedMesh) ?? dStart + 0.025;
-      const dEnd = Math.max(dStart + 0.015, revExit);
 
-      const prev = organSpansMap.get(organId);
-      if (!prev) {
-        organSpansMap.set(organId, {
-          organId,
-          dStart,
-          dEnd,
-          entryPt: h.pickedPoint.clone(),
-          meshName: h.pickedMesh.name,
-        });
-      } else {
-        prev.dStart = Math.min(prev.dStart, dStart);
-        prev.dEnd = Math.max(prev.dEnd, dEnd);
+    const collectOrganSpans = (
+      segOrigin: Vector3,
+      segDir: Vector3,
+      segLen: number,
+      preFwdHits?: ReturnType<Scene['multiPickWithRay']>
+    ): OrganSpan[] => {
+      const fHits = (
+        preFwdHits ?? this.scene.multiPickWithRay(new Ray(segOrigin, segDir, segLen), organPredicate) ?? []
+      )
+        .filter((h) => h.hit && h.pickedPoint)
+        .sort((a, b) => a.distance - b.distance);
+
+      const rOrigin = segOrigin.add(segDir.scale(segLen));
+      const rHits = (
+        this.scene.multiPickWithRay(new Ray(rOrigin, segDir.scale(-1), segLen), organPredicate) ?? []
+      ).filter((h) => h.hit && h.pickedPoint);
+
+      const revExitMap = new Map<AbstractMesh, number>();
+      for (const h of rHits) {
+        if (!h.pickedMesh) continue;
+        const exitD = segLen - h.distance;
+        const existing = revExitMap.get(h.pickedMesh);
+        if (existing === undefined || exitD > existing) {
+          revExitMap.set(h.pickedMesh, exitD);
+        }
       }
-    }
 
-    const sortedSpans = Array.from(organSpansMap.values()).sort((a, b) => a.dStart - b.dStart);
+      const map = new Map<OrganId, OrganSpan>();
+      for (const h of fHits) {
+        if (!h.pickedMesh || !h.pickedPoint) continue;
+        const organId = h.pickedMesh.metadata?.organId as OrganId | undefined;
+        if (!organId) continue;
+        const dStart = h.distance;
+        const revExit = revExitMap.get(h.pickedMesh) ?? dStart + 0.025;
+        const dEnd = Math.max(dStart + 0.015, revExit);
 
-    // Penetration depth stepping
+        const prev = map.get(organId);
+        if (!prev) {
+          map.set(organId, {
+            organId,
+            dStart,
+            dEnd,
+            entryPt: h.pickedPoint.clone(),
+            meshName: h.pickedMesh.name,
+          });
+        } else {
+          prev.dStart = Math.min(prev.dStart, dStart);
+          prev.dEnd = Math.max(prev.dEnd, dEnd);
+        }
+      }
+      return Array.from(map.values()).sort((a, b) => a.dStart - b.dStart);
+    };
+
+    const findBodyExit = (
+      segOrigin: Vector3,
+      segDir: Vector3,
+      minDist: number,
+      segLen: number,
+      preRevHits?: ReturnType<Scene['multiPickWithRay']>
+    ): { dExit: number; point: Vector3; normal: Vector3 } => {
+      const rOrigin = segOrigin.add(segDir.scale(segLen));
+      const rHits = (
+        preRevHits ?? this.scene.multiPickWithRay(new Ray(rOrigin, segDir.scale(-1), segLen), bodyPredicate) ?? []
+      )
+        .filter((h) => h.hit && h.pickedPoint)
+        .sort((a, b) => a.distance - b.distance);
+
+      if (rHits.length > 0) {
+        const farHit = rHits[0];
+        const candidateD = segLen - farHit.distance;
+        if (candidateD > minDist + 0.012) {
+          return {
+            dExit: candidateD,
+            point: farHit.pickedPoint!.clone(),
+            normal: farHit.getNormal(true)?.clone() || segDir.clone(),
+          };
+        }
+      }
+      return {
+        dExit: minDist + 0.14,
+        point: segOrigin.add(segDir.scale(minDist + 0.14)),
+        normal: segDir.clone(),
+      };
+    };
+
+    // Reverse ray for initial straight exit surface
+    const bodyRevHits = this.scene.multiPickWithRay(revRay, bodyPredicate);
+    let bodyExit = findBodyExit(ray.origin, dir, dEntry, maxLen, bodyRevHits);
+    const sortedSpans = collectOrganSpans(ray.origin, dir, maxLen, organFwdHitsRaw);
+
+    // Penetration stepping with Bone Deflection (5-20 deg) + Secondary Raycast + Bone Shards
     const dragMult = weapon.expandsOnImpact ? 1.42 : 1.0;
     const maxPenCm = ballistics.effectivePenetrationCm;
     let penLeftCm = maxPenCm;
     let cursorD = dEntry;
-    let stoppedD: number | null = null;
+    let stoppedPoint: Vector3 | null = null;
     let hitBone = false;
+    let deflectionPoint: Vector3 | null = null;
+    let deflectionAngleDeg = 0;
+    let finalDir = dir.clone();
+    const boneFragments: BoneFragmentResult[] = [];
     const rawDirectHits: { organId: OrganId; entryPt: Vector3; depthM: number }[] = [];
+    const rawFragmentHits: { organId: OrganId; entryPt: Vector3; depthM: number }[] = [];
     const directSet = new Set<OrganId>();
 
     for (const span of sortedSpans) {
-      if (span.dStart > dExitRaw + 0.02) break;
+      if (span.dStart > bodyExit.dExit + 0.02) break;
 
       if (span.dStart > cursorD) {
         const gapCm = (span.dStart - cursorD) * 100;
         const gapCost = gapCm * 1.0 * dragMult;
         if (penLeftCm <= gapCost) {
           const frac = gapCost > 1e-6 ? Math.max(0, Math.min(1, penLeftCm / gapCost)) : 0;
-          stoppedD = cursorD + (span.dStart - cursorD) * frac;
+          const stopD = cursorD + (span.dStart - cursorD) * frac;
+          stoppedPoint = ray.origin.add(dir.scale(stopD));
           penLeftCm = 0;
           break;
         }
@@ -765,47 +836,203 @@ export class BallisticsEngine {
       }
 
       directSet.add(span.organId);
-      if (span.organId === 'ribcage' || span.organId === 'spine') hitBone = true;
       hitMeshNames.push(span.meshName);
+      const isBoneOrgan = span.organId === 'ribcage' || span.organId === 'spine';
+      if (isBoneOrgan) hitBone = true;
       rawDirectHits.push({
         organId: span.organId,
         entryPt: span.entryPt,
         depthM: Math.max(0.005, span.dStart - dEntry),
       });
 
-      const effectiveEnd = Math.max(cursorD + 0.012, Math.min(span.dEnd, dExitRaw));
+      const effectiveEnd = Math.max(cursorD + 0.012, Math.min(span.dEnd, bodyExit.dExit));
       const thicknessCm = (effectiveEnd - cursorD) * 100;
       const resistance = ORGAN_MEDICAL_DATA[span.organId].tissueResistance;
-      const organCost = thicknessCm * resistance * dragMult;
+      // Extra cortical bone impact resistance when striking ribcage/spine
+      const boneImpactExtra = isBoneOrgan ? 2.2 : 0;
+      const organCost = thicknessCm * resistance * dragMult + boneImpactExtra;
 
       if (penLeftCm <= organCost) {
         const frac = organCost > 1e-6 ? Math.max(0.15, Math.min(1, penLeftCm / organCost)) : 0.15;
-        stoppedD = Math.min(dExitRaw - 0.004, cursorD + (effectiveEnd - cursorD) * frac);
+        const stopD = Math.min(bodyExit.dExit - 0.004, cursorD + (effectiveEnd - cursorD) * frac);
+        stoppedPoint = ray.origin.add(dir.scale(stopD));
         penLeftCm = 0;
         break;
       }
 
       penLeftCm -= organCost;
       cursorD = effectiveEnd;
+
+      // FIRST bone impact with remaining energy -> Deflect 5°–20° + Secondary Raycast + Bone Shards!
+      if (isBoneOrgan && !deflectionPoint && penLeftCm > 1.5) {
+        deflectionPoint = span.entryPt.clone();
+        const seg1DistM = Math.max(0.01, Vector3.Distance(entryPoint, deflectionPoint));
+
+        // Deterministic-feeling natural deflection angle: rifles deflect less (6-13°), pistols/shotgun more (10-20°)
+        const rawDeg =
+          weapon.category === 'rifle'
+            ? 6 + Math.random() * 7
+            : 10 + Math.random() * 10;
+        deflectionAngleDeg = Number(Math.max(5, Math.min(20, rawDeg)).toFixed(1));
+        const deflectRad = (deflectionAngleDeg * Math.PI) / 180;
+
+        // Build perpendicular basis around incoming ray for deflection & bone shard cone
+        const refUp = Math.abs(dir.y) > 0.9 ? new Vector3(1, 0, 0) : Vector3.Up();
+        const perp1 = Vector3.Cross(refUp, dir).normalize();
+        const perp2 = Vector3.Cross(dir, perp1).normalize();
+        const azimuth = Math.random() * Math.PI * 2;
+        const deflectAxis = perp1.scale(Math.cos(azimuth)).add(perp2.scale(Math.sin(azimuth))).normalize();
+
+        finalDir = dir
+          .scale(Math.cos(deflectRad))
+          .add(deflectAxis.scale(Math.sin(deflectRad)))
+          .normalize();
+
+        // Spawn 2–3 secondary bone fragment shards (4–9 cm) when impact energy is sufficient!
+        if (ballistics.impactEnergyJ >= 360) {
+          const shardCount = ballistics.impactEnergyJ >= 900 ? 3 : 2;
+          const softOrganPredicate = (m: AbstractMesh): boolean => {
+            if (!m.metadata?.isOrgan) return false;
+            const oId = m.metadata.organId as OrganId | undefined;
+            return oId !== 'ribcage' && oId !== 'spine';
+          };
+
+          for (let s = 0; s < shardCount; s++) {
+            const shardAz = azimuth + Math.PI * 0.45 + (s / shardCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+            const shardAngleRad = ((14 + Math.random() * 20) * Math.PI) / 180;
+            const shardPerp = perp1.scale(Math.cos(shardAz)).add(perp2.scale(Math.sin(shardAz))).normalize();
+            const shardDir = finalDir
+              .scale(Math.cos(shardAngleRad))
+              .add(shardPerp.scale(Math.sin(shardAngleRad)))
+              .normalize();
+            const shardLenM = 0.04 + Math.random() * 0.05; // 4 – 9 cm
+            const shardOrigin = deflectionPoint.add(shardDir.scale(0.004));
+            const shardHits = (
+              this.scene.multiPickWithRay(new Ray(shardOrigin, shardDir, shardLenM), softOrganPredicate) ?? []
+            )
+              .filter((h) => h.hit && h.pickedPoint && h.distance <= shardLenM)
+              .sort((a, b) => a.distance - b.distance);
+
+            let shardEnd = shardOrigin.add(shardDir.scale(shardLenM));
+            let hitOrganId: OrganId | null = null;
+            if (shardHits.length > 0 && shardHits[0].pickedMesh && shardHits[0].pickedPoint) {
+              hitOrganId = (shardHits[0].pickedMesh.metadata?.organId as OrganId) ?? null;
+              shardEnd = shardHits[0].pickedPoint.add(shardDir.scale(0.012));
+              if (hitOrganId) {
+                rawFragmentHits.push({
+                  organId: hitOrganId,
+                  entryPt: shardHits[0].pickedPoint.clone(),
+                  depthM: seg1DistM + shardHits[0].distance,
+                });
+              }
+            }
+
+            boneFragments.push({
+              origin: toVec3Config(deflectionPoint),
+              end: toVec3Config(shardEnd),
+              lengthCm: Number((Vector3.Distance(deflectionPoint, shardEnd) * 100).toFixed(1)),
+              hitOrganId,
+            });
+          }
+        }
+
+        // Secondary Raycast along deflected direction starting just past bone impact
+        const secStart = deflectionPoint.add(finalDir.scale(0.008));
+        const secMaxLen = 2.0;
+        const secExit = findBodyExit(secStart, finalDir, 0.004, secMaxLen);
+        bodyExit = secExit;
+
+        const secSpans = collectOrganSpans(secStart, finalDir, secMaxLen);
+        let secCursor = 0;
+
+        for (const sSpan of secSpans) {
+          if (sSpan.dStart > secExit.dExit + 0.015) break;
+          if (directSet.has(sSpan.organId)) continue;
+
+          if (sSpan.dStart > secCursor) {
+            const gapCm = (sSpan.dStart - secCursor) * 100;
+            const gapCost = gapCm * 1.0 * dragMult;
+            if (penLeftCm <= gapCost) {
+              const frac = gapCost > 1e-6 ? Math.max(0, Math.min(1, penLeftCm / gapCost)) : 0;
+              const stopSecD = secCursor + (sSpan.dStart - secCursor) * frac;
+              stoppedPoint = secStart.add(finalDir.scale(stopSecD));
+              penLeftCm = 0;
+              break;
+            }
+            penLeftCm -= gapCost;
+            secCursor = sSpan.dStart;
+          }
+
+          directSet.add(sSpan.organId);
+          hitMeshNames.push(sSpan.meshName);
+          rawDirectHits.push({
+            organId: sSpan.organId,
+            entryPt: sSpan.entryPt,
+            depthM: seg1DistM + sSpan.dStart,
+          });
+
+          const secEffEnd = Math.max(secCursor + 0.012, Math.min(sSpan.dEnd, secExit.dExit));
+          const secThickCm = (secEffEnd - secCursor) * 100;
+          const secRes = ORGAN_MEDICAL_DATA[sSpan.organId].tissueResistance;
+          const secCost = secThickCm * secRes * dragMult;
+
+          if (penLeftCm <= secCost) {
+            const frac = secCost > 1e-6 ? Math.max(0.15, Math.min(1, penLeftCm / secCost)) : 0.15;
+            const stopSecD = Math.min(secExit.dExit - 0.004, secCursor + (secEffEnd - secCursor) * frac);
+            stoppedPoint = secStart.add(finalDir.scale(stopSecD));
+            penLeftCm = 0;
+            break;
+          }
+
+          penLeftCm -= secCost;
+          secCursor = secEffEnd;
+        }
+
+        // Remaining soft tissue from last deflected organ to deflected body exit
+        if (stoppedPoint === null && secCursor < secExit.dExit) {
+          const remCm = (secExit.dExit - secCursor) * 100;
+          const remCost = remCm * 1.0 * dragMult;
+          if (penLeftCm <= remCost) {
+            const frac = remCost > 1e-6 ? Math.max(0.05, Math.min(1, penLeftCm / remCost)) : 0.05;
+            const stopSecD = Math.min(secExit.dExit - 0.004, secCursor + (secExit.dExit - secCursor) * frac);
+            stoppedPoint = secStart.add(finalDir.scale(stopSecD));
+            penLeftCm = 0;
+          } else {
+            penLeftCm -= remCost;
+          }
+        }
+
+        // Deflected secondary path completely replaces the rest of the straight path
+        break;
+      }
     }
 
-    if (stoppedD === null && cursorD < dExitRaw) {
-      const remCm = (dExitRaw - cursorD) * 100;
+    // Remaining soft tissue along straight path (only if NOT deflected)
+    if (!deflectionPoint && stoppedPoint === null && cursorD < bodyExit.dExit) {
+      const remCm = (bodyExit.dExit - cursorD) * 100;
       const remCost = remCm * 1.0 * dragMult;
       if (penLeftCm <= remCost) {
         const frac = remCost > 1e-6 ? Math.max(0.05, Math.min(1, penLeftCm / remCost)) : 0.05;
-        stoppedD = Math.min(dExitRaw - 0.004, cursorD + (dExitRaw - cursorD) * frac);
+        const stopD = Math.min(bodyExit.dExit - 0.004, cursorD + (bodyExit.dExit - cursorD) * frac);
+        stoppedPoint = ray.origin.add(dir.scale(stopD));
         penLeftCm = 0;
       } else {
         penLeftCm -= remCost;
       }
     }
 
-    const isRetained = stoppedD !== null;
+    const isRetained = stoppedPoint !== null;
     const isThroughAndThrough = !isRetained;
-    const finalD = isRetained ? Math.max(dEntry + 0.006, stoppedD!) : dExitRaw;
-    const endPoint = isRetained ? ray.origin.add(dir.scale(finalD)) : exitPointRaw.clone();
-    const trackLenM = Math.max(0.012, Vector3.Distance(entryPoint, endPoint));
+    const endPoint = isRetained ? stoppedPoint! : bodyExit.point.clone();
+
+    // True physical path length (sum of seg1 + seg2 if deflected!)
+    const seg1LenM = deflectionPoint
+      ? Math.max(0.008, Vector3.Distance(entryPoint, deflectionPoint))
+      : Math.max(0.012, Vector3.Distance(entryPoint, endPoint));
+    const seg2LenM = deflectionPoint
+      ? Math.max(0.006, Vector3.Distance(deflectionPoint, endPoint))
+      : 0;
+    const trackLenM = Math.max(0.012, seg1LenM + seg2LenM);
     const trackLengthCm = Number((trackLenM * 100).toFixed(1));
 
     const directHits: OrganHitRecord[] = rawDirectHits.map((dh) => ({
@@ -817,20 +1044,46 @@ export class BallisticsEngine {
       normalizedTrackT: Math.max(0.05, Math.min(0.95, dh.depthM / trackLenM)),
     }));
 
-    // Temporary Cavity / Shockwave check for high-velocity rifles
-    const allOrganHits: OrganHitRecord[] = [...directHits];
+    const fragmentSet = new Set<OrganId>();
+    const fragmentHits: OrganHitRecord[] = [];
+    for (const fh of rawFragmentHits) {
+      if (directSet.has(fh.organId) || fragmentSet.has(fh.organId)) continue;
+      fragmentSet.add(fh.organId);
+      fragmentHits.push({
+        organId: fh.organId,
+        hitType: 'fragment',
+        entryPoint: toVec3Config(fh.entryPt),
+        distanceFromRayCm: Number((Math.max(0.01, fh.depthM - seg1LenM) * 100).toFixed(1)),
+        depthFromEntryCm: Number((fh.depthM * 100).toFixed(1)),
+        normalizedTrackT: Math.max(0.08, Math.min(0.96, fh.depthM / trackLenM)),
+      });
+    }
+
+    // Temporary Cavity / Shockwave check along bent or straight path for high-velocity rifles
+    const allOrganHits: OrganHitRecord[] = [...directHits, ...fragmentHits];
     if (ballistics.effectiveTempCavityCm >= 2.0) {
       const radiusM = ballistics.effectiveTempCavityCm / 100;
       const sampleCount = 12;
       const samples: { pt: Vector3; t: number }[] = [];
+      const splitT = deflectionPoint ? seg1LenM / trackLenM : 1;
       for (let s = 1; s < sampleCount; s++) {
         const t = s / sampleCount;
-        samples.push({ pt: Vector3.Lerp(entryPoint, endPoint, t), t });
+        let pt: Vector3;
+        if (deflectionPoint && t > splitT) {
+          const localT = (t - splitT) / Math.max(0.01, 1 - splitT);
+          pt = Vector3.Lerp(deflectionPoint, endPoint, localT);
+        } else if (deflectionPoint) {
+          const localT = t / Math.max(0.01, splitT);
+          pt = Vector3.Lerp(entryPoint, deflectionPoint, localT);
+        } else {
+          pt = Vector3.Lerp(entryPoint, endPoint, t);
+        }
+        samples.push({ pt, t });
       }
 
       for (const [organKey, meshes] of Object.entries(this.organsRig.organMeshes)) {
         const organId = organKey as OrganId;
-        if (directSet.has(organId)) continue;
+        if (directSet.has(organId) || fragmentSet.has(organId)) continue;
 
         let minDistM = Infinity;
         let closestSample = samples[Math.floor(samples.length / 2)];
@@ -873,9 +1126,12 @@ export class BallisticsEngine {
       hitCharacter: true,
       entryPoint: toVec3Config(entryPoint),
       entryNormal: toVec3Config(entryNormal),
-      exitPoint: isThroughAndThrough ? toVec3Config(exitPointRaw) : null,
-      exitNormal: isThroughAndThrough ? toVec3Config(exitNormalRaw) : null,
+      exitPoint: isThroughAndThrough ? toVec3Config(bodyExit.point) : null,
+      exitNormal: isThroughAndThrough ? toVec3Config(bodyExit.normal) : null,
       endPoint: toVec3Config(endPoint),
+      deflectionPoint: deflectionPoint ? toVec3Config(deflectionPoint) : null,
+      deflectionAngleDeg,
+      boneFragments,
       isThroughAndThrough,
       isRetained,
       penetrationUsedCm: Number((maxPenCm - penLeftCm).toFixed(1)),
@@ -1082,9 +1338,21 @@ export class BallisticsEngine {
     hitProjectiles.forEach((proj, idx) => {
       const entry = new Vector3(proj.entryPoint!.x, proj.entryPoint!.y, proj.entryPoint!.z);
       const end = new Vector3(proj.endPoint!.x, proj.endPoint!.y, proj.endPoint!.z);
-      const span = end.subtract(entry);
-      const channelLength = Math.max(0.015, span.length());
-      const tissueDir = span.lengthSquared() > 1e-6 ? span.normalize() : baseDir.clone();
+      const deflectionPoint = proj.deflectionPoint
+        ? new Vector3(proj.deflectionPoint.x, proj.deflectionPoint.y, proj.deflectionPoint.z)
+        : null;
+
+      const seg1Vec = deflectionPoint ? deflectionPoint.subtract(entry) : end.subtract(entry);
+      const seg1Length = Math.max(0.012, seg1Vec.length());
+      const tissueDir = seg1Vec.lengthSquared() > 1e-6 ? seg1Vec.normalize() : baseDir.clone();
+
+      const seg2Vec = deflectionPoint ? end.subtract(deflectionPoint) : Vector3.Zero();
+      const seg2Length = deflectionPoint ? Math.max(0.008, seg2Vec.length()) : 0;
+      const seg2Dir =
+        deflectionPoint && seg2Vec.lengthSquared() > 1e-6 ? seg2Vec.normalize() : tissueDir.clone();
+
+      const channelLength = Math.max(0.015, seg1Length + seg2Length);
+      const deflectFrac = deflectionPoint ? Math.max(0.08, Math.min(0.92, seg1Length / channelLength)) : 1.0;
 
       // Launch from actual 3D weapon muzzle (bundled together for shotgun so cone spread is super clear!)
       const startMuzzle = muzzleOrigin
@@ -1092,7 +1360,7 @@ export class BallisticsEngine {
         : entry.subtract(tissueDir.scale(0.85));
       const airVec = entry.subtract(startMuzzle);
       const airDir = airVec.lengthSquared() > 1e-6 ? airVec.normalize() : tissueDir.clone();
-      const exitOut = end.add(tissueDir.scale(0.36));
+      const exitOut = end.add(seg2Dir.scale(0.36));
 
       // 1. Weapon-specific 3D Bullet
       const { root: bulletRoot, core: bulletCore, jhpPetals } = this.buildBulletModel(
@@ -1115,18 +1383,33 @@ export class BallisticsEngine {
       airTracerMesh.isVisible = false;
       alignUpAxis(airTracerMesh, airDir);
 
-      // 3. Tapered Semi-Translucent Permanent Wound Channel (pivot at local y=0 -> entry!)
+      // 3. Tapered Semi-Translucent Permanent Wound Channel (splits into 2 bent segments on bone deflection!)
       const channelMesh = this.buildTaperedChannelMesh(
         `channel_${report.shotNumber}_${proj.pelletIndex}`,
         weapon,
-        proj.isThroughAndThrough,
-        proj.exitToEntryRatio,
+        deflectionPoint ? false : proj.isThroughAndThrough,
+        deflectionPoint ? 1.4 : proj.exitToEntryRatio,
         shotRoot
       );
       channelMesh.position.copyFrom(entry);
       alignUpAxis(channelMesh, tissueDir);
       channelMesh.scaling.set(1, 0.001, 1);
       channelMesh.isVisible = false;
+
+      let channelMesh2: Mesh | null = null;
+      if (deflectionPoint) {
+        channelMesh2 = this.buildTaperedChannelMesh(
+          `channel2_${report.shotNumber}_${proj.pelletIndex}`,
+          weapon,
+          proj.isThroughAndThrough,
+          proj.exitToEntryRatio,
+          shotRoot
+        );
+        channelMesh2.position.copyFrom(deflectionPoint);
+        alignUpAxis(channelMesh2, seg2Dir);
+        channelMesh2.scaling.set(1, 0.001, 1);
+        channelMesh2.isVisible = false;
+      }
 
       // 4. Procedural Forensic Entry Wound Decal (aligned flush to entry surface normal)
       const entryMarker = new TransformNode(`entry_mk_${report.shotNumber}_${proj.pelletIndex}`, this.scene);
@@ -1160,18 +1443,19 @@ export class BallisticsEngine {
       let retainedMarker: TransformNode | null = null;
       let retainedBeacon: Mesh | null = null;
       const sprayDroplets: SprayDroplet[] = [];
+      const boneShards: BoneFragmentVisual[] = [];
 
       if (proj.isThroughAndThrough && proj.exitPoint) {
         exitMarker = new TransformNode(`exit_mk_${report.shotNumber}_${proj.pelletIndex}`, this.scene);
         exitMarker.parent = shotRoot;
         const xNorm = proj.exitNormal
           ? new Vector3(proj.exitNormal.x, proj.exitNormal.y, proj.exitNormal.z).normalize()
-          : tissueDir.clone();
+          : seg2Dir.clone();
         exitMarker.position.copyFrom(end).addInPlace(xNorm.scale(0.0038));
         alignUpAxis(exitMarker, xNorm);
 
-        // Scaled clearly larger than entry wound according to ballistic physics!
-        const exitDiam = Math.min(0.11, entryBaseDiam * proj.exitToEntryRatio * 1.15);
+        // Scaled clearly larger than entry wound according to ballistic physics (1.5x–4.0x)!
+        const exitDiam = Math.min(0.115, entryBaseDiam * proj.exitToEntryRatio * 1.18);
         const exitDisc = MeshBuilder.CreateDisc(
           `exit_decal_${report.shotNumber}_${proj.pelletIndex}`,
           { radius: exitDiam * 0.5, tessellation: 24 },
@@ -1183,7 +1467,7 @@ export class BallisticsEngine {
         exitDisc.isPickable = false;
         exitMarker.setEnabled(false);
 
-        // Post-Exit Trajectory Tail (~32 cm flying into air behind exit skin!)
+        // Post-Exit Trajectory Tail (~32 cm flying into air behind exit skin along seg2Dir!)
         postExitTailMesh = MeshBuilder.CreateCylinder(
           `post_exit_tail_${report.shotNumber}_${proj.pelletIndex}`,
           { height: 1, diameterTop: 0.0018, diameterBottom: 0.0052, tessellation: 10 },
@@ -1193,19 +1477,19 @@ export class BallisticsEngine {
         postExitTailMesh.parent = shotRoot;
         postExitTailMesh.isPickable = false;
         postExitTailMesh.position.copyFrom(end);
-        alignUpAxis(postExitTailMesh, tissueDir);
+        alignUpAxis(postExitTailMesh, seg2Dir);
         postExitTailMesh.isVisible = false;
 
         // Post-exit outward blood/tissue mist spray droplets (for primary or every 2nd shotgun pellet)
         if (idx < 3) {
-          const refUp = Math.abs(tissueDir.y) > 0.9 ? new Vector3(1, 0, 0) : Vector3.Up();
-          const spRight = Vector3.Cross(refUp, tissueDir).normalize();
-          const spUp = Vector3.Cross(tissueDir, spRight).normalize();
+          const refUp = Math.abs(seg2Dir.y) > 0.9 ? new Vector3(1, 0, 0) : Vector3.Up();
+          const spRight = Vector3.Cross(refUp, seg2Dir).normalize();
+          const spUp = Vector3.Cross(seg2Dir, spRight).normalize();
           const dropletCount = weapon.category === 'rifle' ? 10 : 6;
           for (let d = 0; d < dropletCount; d++) {
             const ang = (d / dropletCount) * Math.PI * 2 + d * 0.4;
             const spread = 0.14 + (d % 4) * 0.11;
-            const dDir = tissueDir
+            const dDir = seg2Dir
               .add(spRight.scale(Math.cos(ang) * spread))
               .add(spUp.scale(Math.sin(ang) * spread))
               .normalize();
@@ -1226,7 +1510,7 @@ export class BallisticsEngine {
         retainedMarker = new TransformNode(`retained_mk_${report.shotNumber}_${proj.pelletIndex}`, this.scene);
         retainedMarker.parent = shotRoot;
         retainedMarker.position.copyFrom(end);
-        alignUpAxis(retainedMarker, tissueDir);
+        alignUpAxis(retainedMarker, seg2Dir);
 
         const deformedHead = MeshBuilder.CreateCylinder(
           `retained_slug_${report.shotNumber}_${proj.pelletIndex}`,
@@ -1253,6 +1537,48 @@ export class BallisticsEngine {
         retainedBeacon.isPickable = false;
         retainedMarker.setEnabled(false);
       }
+
+      // 5b. Secondary Bone Fragment Shards (2–3 jagged ivory shards ejected from bone impact!)
+      proj.boneFragments.forEach((frag, fIdx) => {
+        const fOrig = new Vector3(frag.origin.x, frag.origin.y, frag.origin.z);
+        const fEnd = new Vector3(frag.end.x, frag.end.y, frag.end.z);
+        const fVec = fEnd.subtract(fOrig);
+        const fLen = Math.max(0.015, fVec.length());
+        const fDir = fVec.lengthSquared() > 1e-6 ? fVec.normalize() : seg2Dir.clone();
+
+        const shardMesh = MeshBuilder.CreateBox(
+          `bone_shard_${report.shotNumber}_${proj.pelletIndex}_${fIdx}`,
+          { width: 0.005, height: 0.011, depth: 0.0035 },
+          this.scene
+        );
+        shardMesh.material = this.matBoneShard;
+        shardMesh.parent = shotRoot;
+        shardMesh.isPickable = false;
+        shardMesh.isVisible = false;
+        shardMesh.position.copyFrom(fOrig);
+        alignUpAxis(shardMesh, fDir);
+
+        const trailMesh = MeshBuilder.CreateCylinder(
+          `bone_trail_${report.shotNumber}_${proj.pelletIndex}_${fIdx}`,
+          { height: 1, diameterTop: 0.0014, diameterBottom: 0.0026, tessellation: 6 },
+          this.scene
+        );
+        trailMesh.material = this.matBoneTrail;
+        trailMesh.parent = shotRoot;
+        trailMesh.isPickable = false;
+        trailMesh.isVisible = false;
+        trailMesh.position.copyFrom(fOrig);
+        alignUpAxis(trailMesh, fDir);
+
+        boneShards.push({
+          origin: fOrig,
+          end: fEnd,
+          dir: fDir,
+          length: fLen,
+          shardMesh,
+          trailMesh,
+        });
+      });
 
       // 6. Real-Time Rifle Temporary Cavity Shockwave Mesh
       let tempCavityMesh: Mesh | null = null;
@@ -1302,10 +1628,15 @@ export class BallisticsEngine {
       pellets.push({
         muzzleOrigin: startMuzzle,
         entry,
+        deflectionPoint,
+        deflectFrac,
         end,
         exitOut,
         airDir,
         tissueDir,
+        seg2Dir,
+        seg1Length,
+        seg2Length,
         channelLength,
         isThroughAndThrough: proj.isThroughAndThrough,
         isRetained: proj.isRetained,
@@ -1317,6 +1648,7 @@ export class BallisticsEngine {
         jhpPetals,
         airTracerMesh,
         channelMesh,
+        channelMesh2,
         postExitTailMesh,
         entryMarker,
         exitMarker,
@@ -1326,6 +1658,7 @@ export class BallisticsEngine {
         tempCavityTargetRadius,
         tempCavityHalfLen,
         sprayDroplets,
+        boneShards,
         organHits: proj.organHits,
       });
     });
@@ -1347,7 +1680,7 @@ export class BallisticsEngine {
   /**
    * Deterministically renders a shot at normalized timeline progress u ∈ [0, 1]:
    *   0.00 – 0.35 : Air Flight from 3D weapon muzzle -> entry wound (shotgun cone spreads visibly!)
-   *   0.35 – 0.85 : Tissue Penetration -> auto X-Ray, tapered channel grows, JHP mushrooms, Rifle cavitation wave blooms, organs highlight progressively!
+   *   0.35 – 0.85 : Tissue Penetration -> auto X-Ray, tapered (or deflected 2-segment) channel grows, bone shards burst, JHP mushrooms, Rifle cavitation blooms!
    *   0.85 – 1.00 : Terminal Exit (Exit Decal + Post-Exit Tail + Blood Spray) OR Retained Deformed Bullet!
    */
   private applyShotAtProgress(
@@ -1406,17 +1739,67 @@ export class BallisticsEngine {
 
         p.entryMarker.setEnabled(false);
         p.channelMesh.isVisible = false;
+        if (p.channelMesh2) p.channelMesh2.isVisible = false;
         p.exitMarker?.setEnabled(false);
         p.retainedMarker?.setEnabled(false);
         if (p.postExitTailMesh) p.postExitTailMesh.isVisible = false;
         if (p.tempCavityMesh) p.tempCavityMesh.isVisible = false;
         for (const dr of p.sprayDroplets) dr.mesh.isVisible = false;
+        for (const sh of p.boneShards) {
+          sh.shardMesh.isVisible = false;
+          sh.trailMesh.isVisible = false;
+        }
       } else if (u < 0.85) {
-        // PHASE 2: Tissue penetration
+        // PHASE 2: Tissue penetration (supports bent 2-segment bone deflection & bone shards!)
         const t = (u - 0.35) / 0.50;
-        // Deceleration curve for retained JHP bullets
         const easedT = p.isRetained ? 1 - Math.pow(1 - t, 1.55) : t;
-        const curPos = Vector3.Lerp(p.entry, p.end, easedT);
+
+        let curPos: Vector3;
+        let curDir: Vector3;
+        if (p.deflectionPoint && p.channelMesh2) {
+          if (easedT <= p.deflectFrac) {
+            const localT = easedT / Math.max(0.01, p.deflectFrac);
+            curPos = Vector3.Lerp(p.entry, p.deflectionPoint, localT);
+            curDir = p.tissueDir;
+            p.channelMesh.isVisible = true;
+            p.channelMesh.scaling.set(1, Math.max(0.004, p.seg1Length * localT), 1);
+            p.channelMesh2.isVisible = false;
+          } else {
+            const localT = (easedT - p.deflectFrac) / Math.max(0.01, 1 - p.deflectFrac);
+            curPos = Vector3.Lerp(p.deflectionPoint, p.end, localT);
+            curDir = p.seg2Dir;
+            p.channelMesh.isVisible = true;
+            p.channelMesh.scaling.set(1, p.seg1Length, 1);
+            p.channelMesh2.isVisible = true;
+            p.channelMesh2.scaling.set(1, Math.max(0.004, p.seg2Length * localT), 1);
+          }
+        } else {
+          curPos = Vector3.Lerp(p.entry, p.end, easedT);
+          curDir = p.tissueDir;
+          p.channelMesh.isVisible = true;
+          p.channelMesh.scaling.set(1, Math.max(0.004, p.channelLength * easedT), 1);
+        }
+
+        // Animate bone fragment shards bursting out right after bone strike!
+        if (p.boneShards.length > 0) {
+          const shardRawT = (easedT - p.deflectFrac) / Math.max(0.08, 1 - p.deflectFrac);
+          const shardT = Math.max(0, Math.min(1, shardRawT * 1.25));
+          for (const sh of p.boneShards) {
+            if (shardT <= 0.01) {
+              sh.shardMesh.isVisible = false;
+              sh.trailMesh.isVisible = false;
+            } else {
+              const sPos = Vector3.Lerp(sh.origin, sh.end, shardT);
+              sh.shardMesh.isVisible = true;
+              sh.shardMesh.position.copyFrom(sPos);
+              sh.shardMesh.rotation.y = shardT * 10;
+              sh.trailMesh.isVisible = true;
+              const tLen = Math.max(0.004, sh.length * shardT);
+              sh.trailMesh.scaling.set(1, tLen, 1);
+              sh.trailMesh.position.copyFrom(Vector3.Lerp(sh.origin, sPos, 0.5));
+            }
+          }
+        }
 
         // Keep faint air tracer behind entry during penetration (especially nice for shotgun cone!)
         const fullAirLen = Vector3.Distance(p.muzzleOrigin, p.entry);
@@ -1429,17 +1812,13 @@ export class BallisticsEngine {
         p.entryMarker.setEnabled(true);
         p.bulletRoot.setEnabled(true);
         p.bulletRoot.position.copyFrom(curPos);
-        alignUpAxis(p.bulletRoot, p.tissueDir);
+        alignUpAxis(p.bulletRoot, curDir);
         if (p.isRifle) {
-          p.bulletRoot.rotate(p.tissueDir, u * 45);
+          p.bulletRoot.rotate(curDir, u * 45);
         }
         if (p.isJhp) {
           this.applyJhpExpansion(p, Math.min(1, easedT * 1.15));
         }
-
-        // Grow tapered permanent wound channel along entry -> curPos
-        p.channelMesh.isVisible = true;
-        p.channelMesh.scaling.set(1, Math.max(0.004, p.channelLength * easedT), 1);
 
         // Real-time traveling Temporary Cavity shockwave wave behind rifle bullet!
         if (p.tempCavityMesh) {
@@ -1459,10 +1838,26 @@ export class BallisticsEngine {
         // PHASE 3: Terminal Exit (Through-and-Through) OR Embedded Retained Bullet
         const t = (u - 0.85) / 0.15;
         p.entryMarker.setEnabled(true);
-        p.channelMesh.isVisible = true;
-        p.channelMesh.scaling.set(1, p.channelLength, 1);
+        if (p.deflectionPoint && p.channelMesh2) {
+          p.channelMesh.isVisible = true;
+          p.channelMesh.scaling.set(1, p.seg1Length, 1);
+          p.channelMesh2.isVisible = true;
+          p.channelMesh2.scaling.set(1, p.seg2Length, 1);
+        } else {
+          p.channelMesh.isVisible = true;
+          p.channelMesh.scaling.set(1, p.channelLength, 1);
+        }
 
-        // Fade out air tracer cleanly (keep faint shotgun lines briefly)
+        // Settle bone shards at final embedded positions
+        for (const sh of p.boneShards) {
+          sh.shardMesh.isVisible = true;
+          sh.shardMesh.position.copyFrom(sh.end);
+          sh.trailMesh.isVisible = true;
+          sh.trailMesh.scaling.set(1, sh.length, 1);
+          sh.trailMesh.position.copyFrom(Vector3.Lerp(sh.origin, sh.end, 0.5));
+        }
+
+        // Fade out air tracer cleanly
         p.airTracerMesh.isVisible = false;
 
         if (p.isThroughAndThrough) {
@@ -1470,17 +1865,17 @@ export class BallisticsEngine {
           const curBulletPos = Vector3.Lerp(p.end, p.exitOut, t);
           p.bulletRoot.setEnabled(true);
           p.bulletRoot.position.copyFrom(curBulletPos);
-          alignUpAxis(p.bulletRoot, p.tissueDir);
+          alignUpAxis(p.bulletRoot, p.seg2Dir);
           if (p.isRifle) {
-            p.bulletRoot.rotate(p.tissueDir, u * 45);
+            p.bulletRoot.rotate(p.seg2Dir, u * 45);
           }
 
-          // Grow Post-Exit Trajectory Tail (~32cm extending cleanly out the back!)
+          // Grow Post-Exit Trajectory Tail (~32cm extending cleanly out the back along seg2Dir!)
           if (p.postExitTailMesh) {
             const tailLen = Math.max(0.02, 0.32 * Math.min(1, 0.25 + t * 0.85));
             p.postExitTailMesh.isVisible = true;
             p.postExitTailMesh.scaling.set(1, tailLen, 1);
-            p.postExitTailMesh.position.copyFrom(p.end.add(p.tissueDir.scale(tailLen * 0.5)));
+            p.postExitTailMesh.position.copyFrom(p.end.add(p.seg2Dir.scale(tailLen * 0.5)));
           }
 
           // Outward blood/tissue mist spray bursting from exit wound

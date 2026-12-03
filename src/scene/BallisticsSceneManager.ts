@@ -16,6 +16,7 @@ import {
 import { GunshotAudioSynth } from '../audio/gunshotAudio';
 import defaultCalibrationJson from '../config/calibration.json';
 import { WEAPONS } from '../data/weapons';
+import { CumulativeVitalsSimulator } from '../medical/vitalsSimulator';
 import type {
   BackgroundPreset,
   CalibrationConfig,
@@ -28,6 +29,8 @@ import type {
   ReplayScrubberState,
   ShotReport,
   SlowMoSpeed,
+  VitalsSnapshot,
+  VitalsTimeframeMin,
   WeaponId,
 } from '../types';
 import { BallisticsEngine } from './ballisticsEngine';
@@ -103,6 +106,7 @@ export class BallisticsSceneManager {
   public readonly camera: ArcRotateCamera;
   public readonly glowLayer: GlowLayer;
   public readonly audio: GunshotAudioSynth;
+  public readonly vitals: CumulativeVitalsSimulator;
 
   private readonly canvas: HTMLCanvasElement;
   private readonly callbacks: BallisticsSceneCallbacks;
@@ -141,6 +145,7 @@ export class BallisticsSceneManager {
     this.callbacks = callbacks;
     this.calibration = loadStoredCalibration();
     this.audio = new GunshotAudioSynth();
+    this.vitals = new CumulativeVitalsSimulator();
 
     this.engine = new Engine(canvas, true, {
       preserveDrawingBuffer: true,
@@ -235,8 +240,8 @@ export class BallisticsSceneManager {
     this.glowLayer.intensity = 0.9;
 
     // Direct canvas pointer handling:
-    // - In 'orbit' mode: camera handles drag/pinch; tapping inspects debug mesh info safely
-    // - In 'aim' mode: camera is detached so every tap fires directly without accidental rotation!
+    // - In 'orbit' mode: Babylon camera handles 1-finger orbit + 2-finger zoom normally
+    // - In 'aim' mode: 1-finger tap (<=10px, no multi-touch) fires; 2-finger drag/pinch orbits & zooms smoothly!
     this.bindCanvasPointerHandlers();
 
     window.addEventListener('resize', () => {
@@ -245,47 +250,110 @@ export class BallisticsSceneManager {
   }
 
   private bindCanvasPointerHandlers(): void {
+    const activePointers = new Map<number, { x: number; y: number }>();
     let downX = 0;
     let downY = 0;
-    let activePointerId: number | null = null;
     let downMode: InteractionMode = this.interactionMode;
+    let hadMultiTouch = false;
+    let prevMidX = 0;
+    let prevMidY = 0;
+    let prevPinchDist = 0;
+
+    const getTwoPointers = (): [{ x: number; y: number }, { x: number; y: number }] | null => {
+      if (activePointers.size < 2) return null;
+      const it = activePointers.values();
+      const p1 = it.next().value;
+      const p2 = it.next().value;
+      return p1 && p2 ? [p1, p2] : null;
+    };
+
+    const syncTwoFingerAnchor = () => {
+      const pair = getTwoPointers();
+      if (!pair) return;
+      const [p1, p2] = pair;
+      prevMidX = (p1.x + p2.x) * 0.5;
+      prevMidY = (p1.y + p2.y) * 0.5;
+      prevPinchDist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+    };
 
     this.canvas.addEventListener('pointerdown', (ev) => {
       this.camLerpTarget = null;
-      if (!ev.isPrimary || activePointerId !== null) {
-        // Multi-touch gesture (e.g. pinch-zoom) — cancel single-tap shot/inspect
-        activePointerId = null;
+      if (activePointers.size === 0) {
+        downMode = this.interactionMode;
+        downX = ev.clientX;
+        downY = ev.clientY;
+        hadMultiTouch = false;
+      }
+      activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+      if (activePointers.size >= 2) {
+        hadMultiTouch = true;
+        syncTwoFingerAnchor();
+      }
+    });
+
+    this.canvas.addEventListener('pointermove', (ev) => {
+      if (!activePointers.has(ev.pointerId)) return;
+      activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+
+      // In Aim mode, 2-finger drag orbits camera around character and pinch adjusts zoom!
+      if (this.interactionMode === 'aim' && activePointers.size === 2) {
+        const pair = getTwoPointers();
+        if (!pair) return;
+        const [p1, p2] = pair;
+        const midX = (p1.x + p2.x) * 0.5;
+        const midY = (p1.y + p2.y) * 0.5;
+        const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+
+        const dx = midX - prevMidX;
+        const dy = midY - prevMidY;
+        const dDist = dist - prevPinchDist;
+
+        this.camera.alpha -= dx * 0.0085;
+        this.camera.beta = Math.max(0.18, Math.min(Math.PI - 0.18, this.camera.beta - dy * 0.0075));
+
+        const minR = this.camera.lowerRadiusLimit ?? 0.45;
+        const maxR = this.camera.upperRadiusLimit ?? 4.0;
+        this.camera.radius = Math.max(minR, Math.min(maxR, this.camera.radius - dDist * 0.0055));
+
+        prevMidX = midX;
+        prevMidY = midY;
+        prevPinchDist = dist;
+      }
+    });
+
+    const handlePointerEnd = (ev: PointerEvent, isCancel: boolean) => {
+      const wasActive = activePointers.delete(ev.pointerId);
+
+      // Re-anchor if going from 3+ fingers down to 2
+      if (activePointers.size === 2) {
+        syncTwoFingerAnchor();
+      }
+
+      if (activePointers.size > 0) {
+        // Still holding another finger — NEVER fire (Misfire Guard!)
         return;
       }
-      activePointerId = ev.pointerId;
-      downMode = this.interactionMode;
-      downX = ev.clientX;
-      downY = ev.clientY;
-    });
 
-    this.canvas.addEventListener('pointercancel', () => {
-      activePointerId = null;
-    });
+      // All fingers lifted: evaluate single-tap only if no multi-touch occurred in this gesture
+      const allowTap = !isCancel && wasActive && !hadMultiTouch && downMode === this.interactionMode;
+      hadMultiTouch = false;
 
-    this.canvas.addEventListener('pointerup', (ev) => {
-      if (activePointerId === null || ev.pointerId !== activePointerId) return;
-      activePointerId = null;
-
-      // Never fire if interaction mode changed mid-gesture
-      if (downMode !== this.interactionMode) return;
+      if (!allowTap) return;
 
       const moved = Math.hypot(ev.clientX - downX, ev.clientY - downY);
-
       if (this.interactionMode === 'aim') {
-        // Allow small finger jitter when tapping to fire on mobile
-        if (moved <= 22) {
+        if (moved <= 10) {
           this.fireAtScreenPoint(ev.clientX, ev.clientY);
         }
       } else if (moved <= 8) {
         // In orbit mode, quick tap updates debug mesh inspector without firing
         this.inspectPoint(ev.clientX, ev.clientY);
       }
-    });
+    };
+
+    this.canvas.addEventListener('pointerup', (ev) => handlePointerEnd(ev, false));
+    this.canvas.addEventListener('pointercancel', (ev) => handlePointerEnd(ev, true));
   }
 
   private inspectPoint(clientX: number, clientY: number): void {
@@ -434,6 +502,9 @@ export class BallisticsSceneManager {
       return null;
     }
 
+    // Record cumulative trauma & bleeding for ATLS Vitals Monitor
+    this.vitals.recordShot(report);
+
     // Play procedural Web Audio gunshot & 3D weapon recoil/muzzle flash/shell ejection
     this.audio.playShot(weapon, this.firingDistanceMeters);
     if (report.primaryHitWorldPos) {
@@ -457,11 +528,15 @@ export class BallisticsSceneManager {
     this.debugState.lastWorldPoint = report.primaryHitWorldPos
       ? `(${report.primaryHitWorldPos.x.toFixed(3)}, ${report.primaryHitWorldPos.y.toFixed(3)}, ${report.primaryHitWorldPos.z.toFixed(3)})`
       : '-';
-    this.debugState.lastHitSummary = `${weapon.shortName} @ ${this.firingDistanceMeters}m | Direct:${report.directOrgans.length} Shock:${report.shockwaveOrgans.length}`;
+    this.debugState.lastHitSummary = `${weapon.shortName} @ ${this.firingDistanceMeters}m | Direct:${report.directOrgans.length} Frag:${report.fragmentOrgans.length} Shock:${report.shockwaveOrgans.length}`;
     this.callbacks.onDebugUpdated?.({ ...this.debugState });
 
     this.callbacks.onShotFired(report);
     return report;
+  }
+
+  getVitalsSnapshot(minutes: VitalsTimeframeMin): VitalsSnapshot {
+    return this.vitals.computeAtTime(minutes);
   }
 
   setSlowMoSpeed(speed: SlowMoSpeed): void {
@@ -527,6 +602,7 @@ export class BallisticsSceneManager {
   resetAllShots(): void {
     this.ballistics?.clearAllShots();
     this.weaponRig?.clearShells();
+    this.vitals.reset();
     this.debugState.totalShots = 0;
     this.debugState.lastHitSummary = 'ล้างรอยกระสุนทั้งหมดแล้ว';
     this.callbacks.onDebugUpdated?.({ ...this.debugState });

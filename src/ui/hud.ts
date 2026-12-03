@@ -11,6 +11,7 @@ import type {
   ReplayScrubberState,
   ShotReport,
   SlowMoSpeed,
+  VitalsTimeframeMin,
   WeaponId,
 } from '../types';
 
@@ -39,6 +40,8 @@ const SPEED_SHORT_LABEL: Record<SlowMoSpeed, string> = {
   slow: '2.0s',
   ultra: '4.0s',
 };
+
+const FEATURED_LAYER_ORDER = ['Object_556', 'Object_560', 'Object_561'];
 
 export class BallisticsHudController {
   private readonly root: HTMLElement;
@@ -95,6 +98,7 @@ export class BallisticsHudController {
   private toastEl!: HTMLElement;
 
   private selectedCalibOrgan: OrganId = 'heart';
+  private selectedVitalsTime: VitalsTimeframeMin = 0;
   private toastTimer: number | null = null;
   private latestReport: ShotReport | null = null;
 
@@ -197,14 +201,22 @@ export class BallisticsHudController {
 
           <div class="control-group" style="margin-bottom:0;">
             <div class="panel-header-row">
-              <span class="section-label">เลเยอร์ตัวละคร (${layers.length})</span>
+              <span class="section-label">ชิ้นส่วนตัวละคร (Layers • ${layers.length})</span>
               <div style="display:flex;gap:4px;">
                 <button type="button" id="btn-hide-outer" class="btn btn-xs">ซ่อนผม/ผ้า</button>
                 <button type="button" id="btn-show-all-layers" class="btn btn-xs">ทั้งหมด</button>
               </div>
             </div>
             <div class="layer-list">
-              ${layers
+              ${[...layers]
+                .sort((a, b) => {
+                  const ia = FEATURED_LAYER_ORDER.indexOf(a.id);
+                  const ib = FEATURED_LAYER_ORDER.indexOf(b.id);
+                  if (ia !== -1 && ib !== -1) return ia - ib;
+                  if (ia !== -1) return -1;
+                  if (ib !== -1) return 1;
+                  return 0;
+                })
                 .map(
                   (l) => `
                 <label class="layer-item">
@@ -451,7 +463,7 @@ export class BallisticsHudController {
     this.modeAimBtn.addEventListener('click', () => {
       this.closeAllPopups();
       this.sceneManager.setInteractionMode('aim');
-      this.showToast('โหมดเล็งยิง: แตะบนตัวละครเพื่อยิง');
+      this.showToast('โหมดเล็งยิง: 1 นิ้วแตะยิง • 2 นิ้วหมุน/ซูม');
     });
 
     // Crosshair tracking (desktop mouse) & tap pulse
@@ -925,10 +937,98 @@ export class BallisticsHudController {
 
   private resetReportUi(): void {
     this.latestReport = null;
+    this.selectedVitalsTime = 0;
     this.reportSheetEl.classList.add('hidden');
     this.reportTriggerBtn.classList.add('hidden');
     this.scrubberWrapEl.classList.add('hidden');
     this.reportBodyEl.innerHTML = '';
+  }
+
+  private renderTraumaMonitorHtml(minutes: VitalsTimeframeMin): string {
+    const v = this.sceneManager.getVitalsSnapshot(minutes);
+    const timeOptions: { min: VitalsTimeframeMin; label: string }[] = [
+      { min: 0, label: 'ทันที' },
+      { min: 5, label: '+5 นาที' },
+      { min: 15, label: '+15 นาที' },
+      { min: 30, label: '+30 นาที' },
+    ];
+    const barPct = Math.min(100, Math.round((v.bloodLossPct / 50) * 100));
+    const bpText = v.bpSys === 0 ? '0/0' : `${v.bpSys}/${v.bpDia}`;
+
+    return `
+      <div class="trauma-mon-top">
+        <span class="atls-badge atls-${v.statusColor}">${v.atlsLabelTh}</span>
+        <span class="vitals-shots-tag">สะสม ${v.totalShotsAccumulated} นัด</span>
+      </div>
+
+      <div class="vitals-time-tabs" role="tablist" aria-label="ช่วงเวลาหลังถูกยิง">
+        ${timeOptions
+          .map(
+            (opt) => `
+          <button
+            type="button"
+            class="vitals-time-btn ${opt.min === minutes ? 'active' : ''}"
+            data-vitals-min="${opt.min}"
+          >${opt.label}</button>`
+          )
+          .join('')}
+      </div>
+
+      <div class="vitals-grid">
+        <div class="vital-cell">
+          <span class="vital-label">HR</span>
+          <span class="vital-val vital-hr">${v.hrBpm}</span>
+          <span class="vital-unit">bpm</span>
+        </div>
+        <div class="vital-cell">
+          <span class="vital-label">BP</span>
+          <span class="vital-val vital-bp">${bpText}</span>
+          <span class="vital-unit">mmHg</span>
+        </div>
+        <div class="vital-cell">
+          <span class="vital-label">SpO₂</span>
+          <span class="vital-val vital-spo2">${v.spo2Pct}%</span>
+          <span class="vital-unit">O₂ Sat</span>
+        </div>
+        <div class="vital-cell">
+          <span class="vital-label">RR</span>
+          <span class="vital-val vital-rr">${v.rrPerMin}</span>
+          <span class="vital-unit">/นาที</span>
+        </div>
+      </div>
+
+      <div class="blood-loss-box">
+        <div class="blood-loss-row">
+          <span>🩸 เสียเลือดสะสม: <strong>${v.bloodLossMl.toLocaleString()} mL (${v.bloodLossPct}%)</strong></span>
+          <span>อัตรา ~${v.bleedRateMlPerMin.toLocaleString()} mL/นาที</span>
+        </div>
+        <div class="blood-loss-bar-bg">
+          <div class="blood-loss-bar-fill" style="width:${barPct}%"></div>
+        </div>
+      </div>
+
+      <div class="vitals-summary">
+        <strong>ระดับความรู้สึกตัว:</strong> ${v.consciousnessTh}<br />
+        ${v.clinicalSummaryTh}
+      </div>
+
+      <div class="vitals-edu-note">
+        * ค่าสัญญาณชีพและอัตราเสียเลือดเป็นการจำลองตามเกณฑ์ ATLS (หากไม่ได้รับการห้ามเลือด/กู้ชีพ) เพื่อการศึกษาเท่านั้น
+      </div>
+    `;
+  }
+
+  private bindTraumaMonitorButtons(): void {
+    const monEl = this.reportBodyEl.querySelector<HTMLElement>('#trauma-monitor-card');
+    if (!monEl) return;
+    monEl.querySelectorAll<HTMLButtonElement>('.vitals-time-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const min = Number(btn.dataset.vitalsMin) as VitalsTimeframeMin;
+        this.selectedVitalsTime = min;
+        monEl.innerHTML = this.renderTraumaMonitorHtml(min);
+        this.bindTraumaMonitorButtons();
+      });
+    });
   }
 
   showShotReport(report: ShotReport): void {
@@ -973,8 +1073,18 @@ export class BallisticsHudController {
       report.organPathSteps.length > 0
         ? report.organPathSteps
             .map((step, idx) => {
-              const badge = step.hitType === 'direct' ? 'โดนตรง' : 'ช็อกเวฟ';
-              const cls = step.hitType === 'direct' ? 'flow-step-direct' : 'flow-step-shock';
+              const badge =
+                step.hitType === 'direct'
+                  ? 'โดนตรง'
+                  : step.hitType === 'fragment'
+                    ? 'สะเก็ดกระดูก'
+                    : 'ช็อกเวฟ';
+              const cls =
+                step.hitType === 'direct'
+                  ? 'flow-step-direct'
+                  : step.hitType === 'fragment'
+                    ? 'flow-step-fragment'
+                    : 'flow-step-shock';
               return `
                 <div class="flow-organ-pill ${cls}">
                   <span class="flow-step-idx">${idx + 1}</span>
@@ -984,6 +1094,11 @@ export class BallisticsHudController {
             })
             .join('')
         : `<div class="flow-organ-pill flow-step-soft">ชั้นกล้ามเนื้อและเนื้อเยื่ออ่อน (${report.zonesHit.map((z) => ZONE_MEDICAL_DATA[z].nameTh).join(', ') || 'ไม่ถูกอวัยวะหลัก'})</div>`;
+
+    const boneDeflectBanner =
+      report.boneDeflectionDeg > 0
+        ? `<div class="flow-bone-note">🦴 ชนกระดูกแฉลบเปลี่ยนทิศ ~${report.boneDeflectionDeg.toFixed(0)}°${report.boneFragmentCount > 0 ? ` • แตกสะเก็ดกระดูก ${report.boneFragmentCount} ชิ้น` : ''}</div>`
+        : '';
 
     const isThrough = report.throughAndThroughCount > 0;
     const outcomeNodeHtml = isThrough
@@ -1004,6 +1119,10 @@ export class BallisticsHudController {
 
     const directChips = report.directOrgans
       .map((id) => `<span class="injury-chip chip-direct">🔴 โดนตรง: ${ORGAN_MEDICAL_DATA[id].nameTh}</span>`)
+      .join('');
+
+    const fragmentChips = report.fragmentOrgans
+      .map((id) => `<span class="injury-chip chip-fragment">🦴 สะเก็ดกระดูก: ${ORGAN_MEDICAL_DATA[id].nameTh}</span>`)
       .join('');
 
     const shockChips = report.shockwaveOrgans
@@ -1062,9 +1181,18 @@ export class BallisticsHudController {
           <div class="flow-node flow-node-path">
             <div class="flow-node-title">🧬 โครงสร้างตามแนววิถีกระสุน</div>
             <div class="flow-organ-list">${pathStepsHtml}</div>
+            ${boneDeflectBanner}
           </div>
           <div class="flow-arrow" aria-hidden="true">↓</div>
           ${outcomeNodeHtml}
+        </div>
+      </div>
+
+      <!-- Cumulative ATLS Trauma & Vitals Monitor -->
+      <div class="report-section">
+        <h3>📟 มอนิเตอร์สัญญาณชีพจำลอง &amp; อัตราเสียเลือด (Trauma Monitor)</h3>
+        <div id="trauma-monitor-card" class="trauma-monitor">
+          ${this.renderTraumaMonitorHtml(this.selectedVitalsTime)}
         </div>
       </div>
 
@@ -1085,7 +1213,7 @@ export class BallisticsHudController {
       <!-- 2. Injured Organs / Zones -->
       <div class="report-section">
         <h3>2. อวัยวะและโครงสร้างที่บาดเจ็บ</h3>
-        ${directChips || shockChips ? `<div class="injury-chip-list">${directChips}${shockChips}</div>` : ''}
+        ${directChips || fragmentChips || shockChips ? `<div class="injury-chip-list">${directChips}${fragmentChips}${shockChips}</div>` : ''}
         ${zoneCards}
       </div>
 
@@ -1117,6 +1245,8 @@ export class BallisticsHudController {
         ⚠️ ข้อจำกัดความรับผิดชอบ (Educational Disclaimer): ข้อมูลและแบบจำลองวิถีกระสุนนี้จัดทำขึ้นเพื่อการศึกษาทางกายวิภาคศาสตร์ สรีรวิทยา และนิติวิทยาศาสตร์เท่านั้น ไม่สามารถใช้แทนการวินิจฉัยหรือการรักษาทางการแพทย์จริงได้
       </p>
     `;
+
+    this.bindTraumaMonitorButtons();
 
     // Show brief toast summarizing what was hit; user taps the glowing Report button to open full sheet
     this.showToast(`โดน: ${hitTargetsSummary || 'เนื้อเยื่ออ่อน'} — แตะปุ่ม "รายงาน" ด้านล่าง`);

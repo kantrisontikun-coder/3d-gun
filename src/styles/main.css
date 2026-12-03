@@ -1434,12 +1434,33 @@ body.mode-aim-cursor #render-canvas {
   border-color: rgba(239, 68, 68, 0.42);
 }
 
+.flow-step-fragment {
+  border-color: rgba(244, 63, 94, 0.56);
+  background: rgba(244, 63, 94, 0.12);
+}
+
 .flow-step-shock {
   border-color: rgba(245, 158, 11, 0.42);
 }
 
 .flow-step-soft {
   color: var(--text-secondary);
+}
+
+.flow-bone-note {
+  margin-top: 5px;
+  font-size: 0.68rem;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  border-radius: 6px;
+  padding: 4px 7px;
+}
+
+.chip-fragment {
+  background: rgba(244, 63, 94, 0.22);
+  border: 1px solid rgba(244, 63, 94, 0.6);
+  color: #fbcfe8;
 }
 
 .flow-step-idx {
@@ -1461,6 +1482,159 @@ body.mode-aim-cursor #render-canvas {
   font-family: var(--font-mono);
   font-size: 0.63rem;
   color: var(--text-secondary);
+}
+
+/* Compact Clinical ATLS Trauma Monitor Card */
+.trauma-monitor {
+  background: rgba(6, 12, 18, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  border-radius: 10px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trauma-mon-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.atls-badge {
+  font-size: 0.67rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid;
+}
+
+.atls-green { background: rgba(16, 185, 129, 0.18); border-color: rgba(16, 185, 129, 0.55); color: #6ee7b7; }
+.atls-yellow { background: rgba(245, 158, 11, 0.2); border-color: rgba(245, 158, 11, 0.6); color: #fde68a; }
+.atls-orange { background: rgba(249, 115, 22, 0.22); border-color: rgba(249, 115, 22, 0.65); color: #fed7aa; }
+.atls-red { background: rgba(239, 68, 68, 0.24); border-color: rgba(239, 68, 68, 0.7); color: #fecaca; }
+.atls-black { background: rgba(15, 23, 42, 0.96); border-color: rgba(244, 63, 94, 0.85); color: #ffe4e6; }
+
+.vitals-shots-tag {
+  font-size: 0.64rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.vitals-time-tabs {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+  background: rgba(14, 22, 31, 0.85);
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+}
+
+.vitals-time-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.69rem;
+  font-weight: 600;
+  padding: 4px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.vitals-time-btn.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #e0f2fe;
+}
+
+.vitals-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.vital-cell {
+  background: rgba(11, 18, 26, 0.9);
+  border: 1px solid rgba(148, 179, 198, 0.16);
+  border-radius: 7px;
+  padding: 5px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+}
+
+.vital-label {
+  font-size: 0.6rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.vital-val {
+  font-size: 0.88rem;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.vital-hr { color: #34d399; }
+.vital-bp { color: #f87171; }
+.vital-spo2 { color: #38bdf8; }
+.vital-rr { color: #fbbf24; }
+
+.vital-unit {
+  font-size: 0.56rem;
+  color: var(--text-muted);
+}
+
+.blood-loss-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.blood-loss-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.68rem;
+  color: #e2e8f0;
+  gap: 6px;
+}
+
+.blood-loss-bar-bg {
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: rgba(148, 179, 198, 0.16);
+  overflow: hidden;
+}
+
+.blood-loss-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #f59e0b 0%, #ef4444 65%, #be123c 100%);
+  transition: width 0.2s ease;
+}
+
+.vitals-summary {
+  font-size: 0.7rem;
+  line-height: 1.4;
+  color: #cbd5e1;
+}
+
+.vitals-edu-note {
+  font-size: 0.62rem;
+  color: var(--text-muted);
+  border-top: 1px solid rgba(148, 179, 198, 0.12);
+  padding-top: 5px;
 }
 
 /* Mobile-First Refinements */

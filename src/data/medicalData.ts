@@ -1077,6 +1077,7 @@ export function buildShotReport(
   const forensic = analyzeForensicDistance(ballistics.distanceMeters, weapon);
 
   const directSet = new Set<OrganId>();
+  const fragmentSet = new Set<OrganId>();
   const shockwaveSet = new Set<OrganId>();
   const zoneSet = new Set<AnatomicalZoneId>();
   const meshNameSet = new Set<string>();
@@ -1089,8 +1090,11 @@ export function buildShotReport(
   let maxDepthCm = 0;
   let maxExitRatio = 1.6;
   let maxResidualVel = 0;
+  let maxDeflectionDeg = 0;
+  let totalBoneFragments = 0;
 
   const pathStepMap = new Map<OrganId, OrganPathStep>();
+  const HIT_RANK = { shockwave: 1, fragment: 2, direct: 3 } as const;
 
   for (const proj of projectiles) {
     if (!proj.hitCharacter) continue;
@@ -1106,18 +1110,22 @@ export function buildShotReport(
     }
     if (proj.isRetained) retainedCount++;
     if (proj.trackLengthCm > maxDepthCm) maxDepthCm = proj.trackLengthCm;
+    if (proj.deflectionAngleDeg > maxDeflectionDeg) maxDeflectionDeg = proj.deflectionAngleDeg;
+    totalBoneFragments += proj.boneFragments.length;
     for (const mn of proj.hitMeshNames) meshNameSet.add(mn);
 
     for (const oh of proj.organHits) {
       if (oh.hitType === 'direct') {
         directSet.add(oh.organId);
+      } else if (oh.hitType === 'fragment') {
+        fragmentSet.add(oh.organId);
       } else {
         shockwaveSet.add(oh.organId);
       }
       const existing = pathStepMap.get(oh.organId);
       if (
         !existing ||
-        (existing.hitType === 'shockwave' && oh.hitType === 'direct') ||
+        HIT_RANK[oh.hitType] > HIT_RANK[existing.hitType] ||
         (existing.hitType === oh.hitType && oh.depthFromEntryCm < existing.depthCm)
       ) {
         pathStepMap.set(oh.organId, {
@@ -1134,12 +1142,17 @@ export function buildShotReport(
     }
   }
 
-  // If an organ was hit directly by one pellet/shot, don't duplicate it under shockwave
+  // Deduplicate by severity rank: direct > fragment > shockwave
   for (const d of directSet) {
+    fragmentSet.delete(d);
     shockwaveSet.delete(d);
+  }
+  for (const f of fragmentSet) {
+    shockwaveSet.delete(f);
   }
 
   const directOrgans = Array.from(directSet);
+  const fragmentOrgans = Array.from(fragmentSet);
   const shockwaveOrgans = Array.from(shockwaveSet);
   const zonesHit = Array.from(zoneSet);
   const organPathSteps = Array.from(pathStepMap.values()).sort((a, b) => a.depthCm - b.depthCm);
@@ -1206,6 +1219,16 @@ export function buildShotReport(
     addSensation(spec.nameTh, spec.sensation);
   }
 
+  for (const id of fragmentOrgans) {
+    const spec = ORGAN_MEDICAL_DATA[id];
+    updateTriage(spec.directTriage, spec.survivalWindowDirectTh);
+    pushUnique(pathophysiologyTh, [
+      `สะเก็ดกระดูกที่แตกกระจาย (Secondary Bone Missiles) ทิ่มแทงและกรีดฉีกเนื้อเยื่อ${spec.nameTh.split(' (')[0]}เพิ่มเติมนอกแนวกระสุนหลัก`,
+    ]);
+    pushUnique(firstAidAtlsTh, spec.firstAidAtlsTh);
+    addSensation(`${spec.nameTh} (สะเก็ดกระดูก)`, spec.sensation);
+  }
+
   for (const id of shockwaveOrgans) {
     const spec = ORGAN_MEDICAL_DATA[id];
     updateTriage(spec.shockwaveTriage, spec.survivalWindowShockwaveTh);
@@ -1223,12 +1246,18 @@ export function buildShotReport(
   }
 
   // Multi-pellet / multi-organ escalation
-  if (directOrgans.length >= 3 && triageState.level === 'red') {
+  if (directOrgans.length + fragmentOrgans.length >= 3 && triageState.level === 'red') {
     triageState.windowText = 'วิกฤตสูงสุด (Multi-Organ Polytrauma): 5 – 15 นาที เสี่ยงภาวะช็อกเสียเลือดหลายระบบพร้อมกัน';
   }
 
   const worstTriage = triageState.level;
   const survivalWindowTh = triageState.windowText;
+
+  if (maxDeflectionDeg > 0) {
+    pushUnique(pathophysiologyTh, [
+      `กระสุนชนกระดูกและแฉลบเปลี่ยนทิศทาง ~${maxDeflectionDeg.toFixed(0)}° (Bone Deflection) พร้อมแตกสะเก็ดกระดูก ${totalBoneFragments} ชิ้น ทำให้แนวบาดแผลภายในไม่เป็นเส้นตรงและขยายขนาดแผลทางออกกว้างขึ้น`,
+    ]);
+  }
 
   if (weapon.highVelocityYaw && (directOrgans.length > 0 || shockwaveOrgans.length > 0)) {
     pushUnique(pathophysiologyTh, [
@@ -1253,8 +1282,11 @@ export function buildShotReport(
     throughAndThroughCount,
     retainedCount,
     directOrgans,
+    fragmentOrgans,
     shockwaveOrgans,
     zonesHit,
+    boneDeflectionDeg: Number(maxDeflectionDeg.toFixed(1)),
+    boneFragmentCount: totalBoneFragments,
     entryLocationTh,
     entryWoundBriefTh,
     exitLocationTh,
