@@ -154,6 +154,7 @@ export class BallisticsSceneManager {
   private timeLapseMinutes = 0;
   private timeLapsePlaying = false;
   private graphicsQuality: GraphicsQualityMode = 'high';
+  private autoXRayOnShot = true;
 
   // Phase 4: Safe Unified Kinetic Impact Recoil & Shudder on subjectRig
   private readonly recoilPos = Vector3.Zero();
@@ -183,6 +184,13 @@ export class BallisticsSceneManager {
   constructor(canvas: HTMLCanvasElement, callbacks: BallisticsSceneCallbacks) {
     this.canvas = canvas;
     this.callbacks = callbacks;
+    try {
+      const savedAutoXRay = localStorage.getItem('ballistics_auto_xray_on_shot');
+      if (savedAutoXRay === '0') this.autoXRayOnShot = false;
+      else if (savedAutoXRay === '1') this.autoXRayOnShot = true;
+    } catch {
+      // Ignore storage errors
+    }
     this.calibration = loadStoredCalibration(this.activeCharacterId);
     this.audio = new GunshotAudioSynth();
     this.vitals = new CumulativeVitalsSimulator();
@@ -430,6 +438,7 @@ export class BallisticsSceneManager {
       this.glowLayer,
       {
         onPenetrationAutoXRay: () => {
+          if (!this.autoXRayOnShot) return;
           const xray = this.getXRayState();
           if (!xray.enabled) {
             this.setXRayMode(true, Math.max(0.26, xray.opacity));
@@ -722,6 +731,14 @@ export class BallisticsSceneManager {
       return null;
     }
 
+    // Immediately switch to X-Ray mode on shot when Auto X-Ray on Shot is enabled
+    if (this.autoXRayOnShot) {
+      const xray = this.getXRayState();
+      if (!xray.enabled) {
+        this.setXRayMode(true, Math.max(0.26, xray.opacity));
+      }
+    }
+
     // Record cumulative trauma, 3D Blood Simulation & Living Anatomy pathology
     // (Blood sites, back/forward spatter, GI/fracture marks & subject recoil wait until bullet actually hits u >= 0.35 / exits u >= 0.85!)
     this.vitals.recordShot(report);
@@ -967,6 +984,19 @@ export class BallisticsSceneManager {
 
   getXRayState(): { enabled: boolean; opacity: number } {
     return this.character?.getXRayState() ?? { enabled: false, opacity: 0.28 };
+  }
+
+  setAutoXRayOnShot(enabled: boolean): void {
+    this.autoXRayOnShot = enabled;
+    try {
+      localStorage.setItem('ballistics_auto_xray_on_shot', enabled ? '1' : '0');
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  isAutoXRayOnShotEnabled(): boolean {
+    return this.autoXRayOnShot;
   }
 
   setSkeletonVisible(visible: boolean): void {

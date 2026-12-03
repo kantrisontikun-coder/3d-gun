@@ -97,6 +97,7 @@ export class BallisticsHudController {
   private reportBodyEl!: HTMLElement;
 
   private menuDrawerEl!: HTMLElement;
+  private autoXRayCheckbox!: HTMLInputElement;
   private skeletonCheckbox!: HTMLInputElement;
   private landmarksCheckbox!: HTMLInputElement;
   private pinsCheckbox!: HTMLInputElement;
@@ -205,6 +206,10 @@ export class BallisticsHudController {
 
           <div class="control-group">
             <span class="section-label">การแสดงผลและเสียง</span>
+            <label class="layer-item">
+              <span>ยิงปุ๊บเปลี่ยนเป็นโหมด X-Ray ทันที</span>
+              <input type="checkbox" id="chk-auto-xray" ${this.sceneManager.isAutoXRayOnShotEnabled() ? 'checked' : ''} />
+            </label>
             <label class="layer-item">
               <span>แสดงป้ายจุดเข้า / จุดออก / ฝังใน</span>
               <input type="checkbox" id="chk-pins" checked />
@@ -443,6 +448,7 @@ export class BallisticsHudController {
     this.reportBodyEl = this.root.querySelector('#report-body')!;
 
     this.menuDrawerEl = this.root.querySelector('#menu-drawer')!;
+    this.autoXRayCheckbox = this.root.querySelector('#chk-auto-xray')!;
     this.skeletonCheckbox = this.root.querySelector('#chk-skeleton')!;
     this.landmarksCheckbox = this.root.querySelector('#chk-landmarks')!;
     this.pinsCheckbox = this.root.querySelector('#chk-pins')!;
@@ -672,7 +678,16 @@ export class BallisticsHudController {
       });
     });
 
-    // Menu checkboxes: Pins, Skeleton, Landmarks, Sound
+    // Menu checkboxes: Auto X-Ray on Shot, Pins, Skeleton, Landmarks, Sound
+    this.autoXRayCheckbox.addEventListener('change', () => {
+      const next = this.autoXRayCheckbox.checked;
+      this.sceneManager.setAutoXRayOnShot(next);
+      this.showToast(
+        next
+          ? 'เปิด: ยิงปุ๊บเปลี่ยนเป็นโหมด X-Ray ทันที'
+          : 'ปิด: คงมุมมองปกติเมื่อยิง (ไม่สลับ X-Ray อัตโนมัติ)'
+      );
+    });
     this.pinsCheckbox.addEventListener('change', () => {
       this.sceneManager.setPinsVisible(this.pinsCheckbox.checked);
     });
