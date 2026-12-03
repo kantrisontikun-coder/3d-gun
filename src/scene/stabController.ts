@@ -1,9 +1,11 @@
 import {
   AbstractMesh,
   Color3,
+  Matrix,
   Mesh,
   MeshBuilder,
   Observer,
+  Quaternion,
   Scene,
   StandardMaterial,
   TransformNode,
@@ -60,11 +62,27 @@ export interface StabControllerCallbacks {
 /** Max pointer travel (px) for a mobile/desktop tap to place the stab aim target */
 const TAP_DRAG_THRESHOLD_PX = 8;
 /** Ghost blade hover distance outside skin (m) */
-const GHOST_HOVER_OFFSET_WORLD = 0.018;
+const GHOST_HOVER_OFFSET_WORLD = 0.022;
 /** Blade approach pullback distance before thrust starts (m) */
 const THRUST_PULLBACK_WORLD = 0.12;
 /** Damped recoil/vibration duration upon cortical bone arrest (s) */
 const BONE_RECOIL_DURATION_SEC = 0.06;
+
+/**
+ * Exact Physical Guard-Stop Placement Formula:
+ * Weapon origin z = 0 is the guard/ricasso; blade spans [0, +bladeLength], handle spans [-handleLength, 0].
+ * Hard-clamps `actualEmbedDepth <= bladeLengthWorld` so the guard NEVER passes past entryPoint
+ * and the handle NEVER clips inside the body.
+ */
+function computeHiltPosForEmbedDepth(
+  entryPoint: Vector3,
+  thrustDir: Vector3,
+  bladeLengthWorld: number,
+  embedDepthWorld: number
+): Vector3 {
+  const actualEmbed = Math.min(embedDepthWorld, bladeLengthWorld);
+  return entryPoint.subtract(thrustDir.scale(bladeLengthWorld - actualEmbed));
+}
 
 /** Independent committed stab wound container owned across mode switches until FIFO eviction or Reset */
 class CommittedStabWound {
@@ -187,10 +205,11 @@ export class StabController {
   private stabCounter = 0;
   private xrayEnabled = false;
 
-  // Transient aim preview only
+  // Transient aim preview only (bullseye ring + dotted trajectory line + shaded preview blade)
   private readonly previewRoot: TransformNode;
   private ghostAssembly: BuiltBladeAssembly | null = null;
-  private aimDotMesh: Mesh | null = null;
+  private readonly previewGuideMeshes: Mesh[] = [];
+  private readonly previewTrajectoryMeshes: Mesh[] = [];
   private aimTarget: StabAimTarget | null = null;
 
   // Persistent committed stab wounds (never cleared on mode switch or new stab)
@@ -242,7 +261,14 @@ export class StabController {
     this.canvas.addEventListener('pointercancel', this.onPointerCancelBound);
   }
 
-  /** Clears ONLY the transient aim dot, ghost blade, and aim target; NEVER touches committed wounds */
+  private clearTrajectoryOnly(): void {
+    for (const m of this.previewTrajectoryMeshes) {
+      disposeStabMeshSafely(m);
+    }
+    this.previewTrajectoryMeshes.length = 0;
+  }
+
+  /** Clears ONLY the transient bullseye, trajectory line, and ghost blade; NEVER touches committed wounds */
   clearPreviewOnly(): void {
     if (this.ghostAssembly) {
       for (const m of this.ghostAssembly.meshes) {
@@ -253,10 +279,11 @@ export class StabController {
       }
       this.ghostAssembly = null;
     }
-    if (this.aimDotMesh) {
-      disposeStabMeshSafely(this.aimDotMesh);
-      this.aimDotMesh = null;
+    for (const m of this.previewGuideMeshes) {
+      disposeStabMeshSafely(m);
     }
+    this.previewGuideMeshes.length = 0;
+    this.clearTrajectoryOnly();
   }
 
   setEnabled(enabled: boolean): void {
@@ -348,24 +375,32 @@ export class StabController {
     if (withdraw && wound.isEmbedded) {
       this.animateWithdrawOnly(wound);
     } else if (!withdraw && !wound.isEmbedded) {
-      // Restore blade smoothly back into embedded state (re-applies Tamponade 25% bleed rate)
+      // Restore blade smoothly back into embedded state using strict physical guard stop (re-applies Tamponade 25%)
       wound.isEmbedded = true;
       for (const m of wound.blade.meshes) {
         if (!m.isDisposed()) m.isVisible = true;
       }
-      const embeddedTip = wound.result.entryPoint.add(
-        wound.result.basis.forward.scale(wound.result.actualDepthCm * CM_TO_WORLD)
+      const bladeLenW = wound.result.preset.bladeLengthCm * CM_TO_WORLD;
+      const embedDepthW = wound.result.visualEmbedDepthCm * CM_TO_WORLD;
+      const hiltPos = computeHiltPosForEmbedDepth(
+        wound.result.entryPoint,
+        wound.result.basis.forward,
+        bladeLenW,
+        embedDepthW
       );
-      alignNodeToBladeBasis(wound.blade.root, embeddedTip, wound.result.basis);
+      alignNodeToBladeBasis(wound.blade.root, hiltPos, wound.result.basis);
       this.callbacks.onStabEmbeddedChanged?.(wound.woundId, true);
     }
   }
 
-  /** Syncs ALL committed stab X-Ray wound channels with the app's X-Ray toggle */
+  /** Syncs ALL committed stab X-Ray wound channels & preview dotted trajectory line with X-Ray toggle */
   setXRayState(enabled: boolean, _opacity?: number): void {
     this.xrayEnabled = enabled;
     for (const w of this.committedWounds) {
       w.setXRayVisible(enabled);
+    }
+    if (this.enabled && this.aimTarget && !this.isAnimating) {
+      this.updateGhostTransform();
     }
   }
 
@@ -501,21 +536,102 @@ export class StabController {
     ghost.root.parent = this.previewRoot;
     this.ghostAssembly = ghost;
 
-    const aimDot = MeshBuilder.CreateSphere('stab_aim_dot', { diameter: 0.011, segments: 10 }, this.scene);
-    const dotMat = new StandardMaterial('mat_stab_aim_dot', this.scene);
-    dotMat.emissiveColor = new Color3(0.18, 0.92, 0.84);
-    dotMat.diffuseColor = new Color3(0.18, 0.92, 0.84);
-    dotMat.disableLighting = true;
-    dotMat.alpha = 0.9;
-    aimDot.material = dotMat;
-    aimDot.isPickable = false;
-    aimDot.metadata = { isStabVisual: true };
-    aimDot.renderingGroupId = 1;
-    aimDot.position.copyFrom(this.aimTarget.entryPoint);
-    aimDot.parent = this.previewRoot;
-    this.aimDotMesh = aimDot;
+    // Build crisp red/white target bullseye ring aligned flush to the skin surface normal
+    const norm = this.aimTarget.surfaceNormal.clone().normalize();
+    const ringPos = this.aimTarget.entryPoint.add(norm.scale(0.0032));
+    const refUp = Math.abs(Vector3.Dot(norm, Vector3.Up())) > 0.96 ? Vector3.Right() : Vector3.Up();
+    const tanX = Vector3.Cross(refUp, norm).normalize();
+    const tanZ = Vector3.Cross(norm, tanX).normalize();
+    const ringRotMat = Matrix.Identity();
+    // CreateTorus lies in XZ plane with normal along local +Y -> map local Y = surfaceNormal
+    Matrix.FromXYZAxesToRef(tanX, norm, tanZ, ringRotMat);
+    const ringQuat = Quaternion.FromRotationMatrix(ringRotMat);
+
+    const makeGuideMat = (name: string, r: number, g: number, b: number, alpha: number): StandardMaterial => {
+      const m = new StandardMaterial(name, this.scene);
+      m.emissiveColor = new Color3(r, g, b);
+      m.diffuseColor = new Color3(r, g, b);
+      m.disableLighting = true;
+      m.alpha = alpha;
+      return m;
+    };
+
+    const outerRing = MeshBuilder.CreateTorus(
+      'stab_bullseye_outer',
+      { diameter: 0.034, thickness: 0.0024, tessellation: 24 },
+      this.scene
+    );
+    outerRing.material = makeGuideMat('mat_stab_bullseye_outer', 0.96, 0.14, 0.24, 0.92);
+    outerRing.position.copyFrom(ringPos);
+    outerRing.rotationQuaternion = ringQuat.clone();
+    outerRing.isPickable = false;
+    outerRing.metadata = { isStabVisual: true };
+    outerRing.renderingGroupId = 1;
+    outerRing.parent = this.previewRoot;
+    this.previewGuideMeshes.push(outerRing);
+
+    const innerRing = MeshBuilder.CreateTorus(
+      'stab_bullseye_inner',
+      { diameter: 0.017, thickness: 0.0017, tessellation: 20 },
+      this.scene
+    );
+    innerRing.material = makeGuideMat('mat_stab_bullseye_inner', 1.0, 1.0, 1.0, 0.9);
+    innerRing.position.copyFrom(ringPos.add(norm.scale(0.0004)));
+    innerRing.rotationQuaternion = ringQuat.clone();
+    innerRing.isPickable = false;
+    innerRing.metadata = { isStabVisual: true };
+    innerRing.renderingGroupId = 1;
+    innerRing.parent = this.previewRoot;
+    this.previewGuideMeshes.push(innerRing);
+
+    const centerDot = MeshBuilder.CreateSphere(
+      'stab_bullseye_dot',
+      { diameter: 0.0055, segments: 10 },
+      this.scene
+    );
+    centerDot.material = makeGuideMat('mat_stab_bullseye_dot', 0.98, 0.16, 0.26, 0.96);
+    centerDot.position.copyFrom(ringPos.add(norm.scale(0.0008)));
+    centerDot.isPickable = false;
+    centerDot.metadata = { isStabVisual: true };
+    centerDot.renderingGroupId = 1;
+    centerDot.parent = this.previewRoot;
+    this.previewGuideMeshes.push(centerDot);
 
     this.updateGhostTransform();
+  }
+
+  private rebuildDottedTrajectory(basis: BladeBasis, bladeLengthWorld: number): void {
+    this.clearTrajectoryOnly();
+    if (!this.aimTarget) return;
+
+    // Subtle dotted trajectory line: shows short entry axis outside & full entry-to-reach path inside in X-Ray
+    const entry = this.aimTarget.entryPoint;
+    const maxLen = this.xrayEnabled ? Math.min(bladeLengthWorld, 0.36) : Math.min(bladeLengthWorld, 0.22);
+    const stepWorld = 0.022;
+    const count = Math.max(4, Math.min(16, Math.floor(maxLen / stepWorld)));
+
+    for (let i = 1; i <= count; i++) {
+      const d = i * stepWorld;
+      const isEven = i % 2 === 0;
+      const dot = MeshBuilder.CreateSphere(
+        `stab_traj_dot_${i}`,
+        { diameter: this.xrayEnabled ? 0.0044 : 0.0036, segments: 6 },
+        this.scene
+      );
+      const mat = new StandardMaterial(`mat_stab_traj_${i}`, this.scene);
+      const col = isEven ? new Color3(1.0, 0.94, 0.94) : new Color3(0.96, 0.18, 0.28);
+      mat.emissiveColor = col;
+      mat.diffuseColor = col.clone();
+      mat.disableLighting = true;
+      mat.alpha = this.xrayEnabled ? 0.85 : 0.45;
+      dot.material = mat;
+      dot.position.copyFrom(entry.add(basis.forward.scale(d)));
+      dot.isPickable = false;
+      dot.metadata = { isStabVisual: true };
+      dot.renderingGroupId = 1;
+      dot.parent = this.previewRoot;
+      this.previewTrajectoryMeshes.push(dot);
+    }
   }
 
   private updateGhostTransform(): void {
@@ -523,10 +639,17 @@ export class StabController {
     const basis = this.resolveCurrentBasis();
     if (!basis) return;
 
-    const hoverTip = this.aimTarget.entryPoint.subtract(
-      basis.forward.scale(GHOST_HOVER_OFFSET_WORLD)
+    const preset = getBladePreset(this.presetId);
+    const bladeLenWorld = preset.bladeLengthCm * CM_TO_WORLD;
+    // Tip hovers cleanly GHOST_HOVER_OFFSET_WORLD outside skin -> hilt sits at entryPoint - forward * (bladeLen + hover)
+    const hoverHiltPos = computeHiltPosForEmbedDepth(
+      this.aimTarget.entryPoint,
+      basis.forward,
+      bladeLenWorld,
+      -GHOST_HOVER_OFFSET_WORLD
     );
-    alignNodeToBladeBasis(this.ghostAssembly.root, hoverTip, basis);
+    alignNodeToBladeBasis(this.ghostAssembly.root, hoverHiltPos, basis);
+    this.rebuildDottedTrajectory(basis, bladeLenWorld);
   }
 
   /**
@@ -704,10 +827,14 @@ export class StabController {
     for (const m of wound.blade.meshes) {
       if (!m.isDisposed()) m.isVisible = true;
     }
-    const retractedTip = wound.result.entryPoint.add(
-      wound.result.basis.forward.scale(-THRUST_PULLBACK_WORLD * 1.15)
+    const bladeLenWorld = wound.result.preset.bladeLengthCm * CM_TO_WORLD;
+    const retractedHilt = computeHiltPosForEmbedDepth(
+      wound.result.entryPoint,
+      wound.result.basis.forward,
+      bladeLenWorld,
+      -THRUST_PULLBACK_WORLD * 1.15
     );
-    alignNodeToBladeBasis(wound.blade.root, retractedTip, wound.result.basis);
+    alignNodeToBladeBasis(wound.blade.root, retractedHilt, wound.result.basis);
   }
 
   private startThrustAnimation(wound: CommittedStabWound, zOffsetSlot: number): void {
@@ -717,12 +844,15 @@ export class StabController {
     const entryDecal = wound.entryDecal;
     const exitDecal = wound.exitDecal;
 
-    const targetDepthWorld = result.actualDepthCm * CM_TO_WORLD;
+    const bladeLenCm = Math.max(1, result.preset.bladeLengthCm);
+    const bladeLenWorld = bladeLenCm * CM_TO_WORLD;
+    // Visual blade embed is strictly clamped <= bladeLength so guard/handle never clips inside the body
+    const targetVisualEmbedWorld = Math.min(result.visualEmbedDepthCm, bladeLenCm) * CM_TO_WORLD;
+    const targetInternalReachWorld = result.actualDepthCm * CM_TO_WORLD;
     const channelLenWorld = Math.max(0.004, result.channelLengthCm * CM_TO_WORLD);
     const bodyThickWorld =
       result.bodyThicknessCm !== null ? result.bodyThicknessCm * CM_TO_WORLD : Infinity;
-    const bladeLenCm = Math.max(1, result.preset.bladeLengthCm);
-    const maxDepthRatio = Math.max(0.14, Math.min(1, result.actualDepthCm / bladeLenCm));
+    const maxDepthRatio = Math.max(0.14, Math.min(1, result.visualEmbedDepthCm / bladeLenCm));
     const stainTarget = Math.min(1, 0.58 + (result.actualDepthCm / 12) * 0.42);
 
     const approachDuration = 0.16;
@@ -740,11 +870,14 @@ export class StabController {
     let withdrawalTriggered = false;
     let completionEmitted = false;
 
-    const placeTip = (depthWorld: number, lateralJitterWorld = 0) => {
-      const tipPos = result.entryPoint
-        .add(result.basis.forward.scale(depthWorld))
-        .add(result.basis.thicknessAxis.scale(lateralJitterWorld));
-      alignNodeToBladeBasis(blade.root, tipPos, result.basis);
+    const placeAtEmbedDepth = (embedDepthWorld: number, lateralJitterWorld = 0) => {
+      const hiltPos = computeHiltPosForEmbedDepth(
+        result.entryPoint,
+        result.basis.forward,
+        bladeLenWorld,
+        embedDepthWorld
+      ).add(result.basis.thicknessAxis.scale(lateralJitterWorld));
+      alignNodeToBladeBasis(blade.root, hiltPos, result.basis);
     };
 
     const emitPunctureOnce = () => {
@@ -799,7 +932,7 @@ export class StabController {
         triggerWithdrawalOnce();
         this.parkWithdrawnBladeForDisplay(wound);
       } else {
-        placeTip(targetDepthWorld);
+        placeAtEmbedDepth(targetVisualEmbedWorld);
       }
       wound.clearActiveAnimation();
       this.isAnimating = false;
@@ -810,7 +943,7 @@ export class StabController {
       }
     };
 
-    placeTip(-THRUST_PULLBACK_WORLD);
+    placeAtEmbedDepth(-THRUST_PULLBACK_WORLD);
 
     const observer = this.scene.onBeforeRenderObservable.add(() => {
       const dtSec = Math.min(this.scene.getEngine().getDeltaTime() / 1000, 0.05);
@@ -820,7 +953,7 @@ export class StabController {
         const t = elapsed / approachDuration;
         const eased = t * t;
         const depth = -THRUST_PULLBACK_WORLD * (1 - eased);
-        placeTip(depth);
+        placeAtEmbedDepth(depth);
         return;
       }
 
@@ -828,22 +961,23 @@ export class StabController {
       if (thrustT < thrustDuration) {
         const u = thrustT / thrustDuration;
         const eased = 1 - Math.pow(1 - u, 2.6);
-        const depth = targetDepthWorld * eased;
-        placeTip(depth);
+        const visualDepth = targetVisualEmbedWorld * eased;
+        const internalDepth = targetInternalReachWorld * eased;
+        placeAtEmbedDepth(visualDepth);
 
-        if (!entryShown && depth >= 0.002) {
+        if (!entryShown && visualDepth >= 0.002) {
           entryShown = true;
           if (entryDecal && !entryDecal.isDisposed()) entryDecal.isVisible = true;
           emitPunctureOnce();
         }
-        if (depth >= 0.002) {
-          const liveDepthRatio = Math.max(0.12, Math.min(1, (depth / CM_TO_WORLD) / bladeLenCm));
+        if (visualDepth >= 0.002) {
+          const liveDepthRatio = Math.max(0.12, Math.min(1, visualDepth / bladeLenWorld));
           blade.applyBloodStain(stainTarget * Math.min(1, eased * 1.2), liveDepthRatio);
         }
         if (channel && !channel.isDisposed()) {
-          channel.scaling.z = Math.max(0.02, Math.min(1, depth / channelLenWorld));
+          channel.scaling.z = Math.max(0.02, Math.min(1, internalDepth / channelLenWorld));
         }
-        if (!exitShown && result.isPerforating && depth >= bodyThickWorld) {
+        if (!exitShown && result.isPerforating && internalDepth >= bodyThickWorld) {
           exitShown = true;
           emitExitPunctureOnce();
         }
@@ -874,7 +1008,7 @@ export class StabController {
         const decay = Math.exp(-recoilT / 0.022);
         const bounceBack = -0.0045 * decay * Math.sin((recoilT / recoilDuration) * Math.PI * 2.5);
         const lateralVib = 0.0018 * decay * Math.sin(recoilT * 310);
-        placeTip(Math.max(0, targetDepthWorld + bounceBack), lateralVib);
+        placeAtEmbedDepth(Math.max(0, targetVisualEmbedWorld + bounceBack), lateralVib);
         return;
       }
 
@@ -882,7 +1016,7 @@ export class StabController {
       const postT = recoilT - recoilDuration;
       if (this.withdrawAfterImpact) {
         if (postT < holdBeforeWithdraw) {
-          placeTip(targetDepthWorld);
+          placeAtEmbedDepth(targetVisualEmbedWorld);
           return;
         }
         triggerWithdrawalOnce();
@@ -890,8 +1024,8 @@ export class StabController {
         if (wT < withdrawDuration) {
           const u = wT / withdrawDuration;
           const eased = u * u * (3 - 2 * u);
-          const depth = targetDepthWorld * (1 - eased) - THRUST_PULLBACK_WORLD * 1.15 * eased;
-          placeTip(depth);
+          const depth = targetVisualEmbedWorld * (1 - eased) - THRUST_PULLBACK_WORLD * 1.15 * eased;
+          placeAtEmbedDepth(depth);
           return;
         }
       }
@@ -910,7 +1044,8 @@ export class StabController {
     wound.isEmbedded = false;
     this.callbacks.onStabEmbeddedChanged?.(wound.woundId, false);
 
-    const startDepth = wound.result.actualDepthCm * CM_TO_WORLD;
+    const bladeLenWorld = wound.result.preset.bladeLengthCm * CM_TO_WORLD;
+    const startDepth = Math.min(wound.result.visualEmbedDepthCm, wound.result.preset.bladeLengthCm) * CM_TO_WORLD;
     const duration = 0.38;
     let elapsed = 0;
 
@@ -927,8 +1062,13 @@ export class StabController {
       const u = Math.min(1, elapsed / duration);
       const eased = u * u * (3 - 2 * u);
       const depth = startDepth * (1 - eased) - THRUST_PULLBACK_WORLD * 1.15 * eased;
-      const tipPos = wound.result.entryPoint.add(wound.result.basis.forward.scale(depth));
-      alignNodeToBladeBasis(wound.blade.root, tipPos, wound.result.basis);
+      const hiltPos = computeHiltPosForEmbedDepth(
+        wound.result.entryPoint,
+        wound.result.basis.forward,
+        bladeLenWorld,
+        depth
+      );
+      alignNodeToBladeBasis(wound.blade.root, hiltPos, wound.result.basis);
 
       if (u >= 1) {
         finalize();

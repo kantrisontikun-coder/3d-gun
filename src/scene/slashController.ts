@@ -47,7 +47,7 @@ const PHYSICS_STEP_COUNT = 22;
 const MIN_HIT_SPACING_WORLD = 0.005; // 0.5 cm
 const MAX_CONTIGUOUS_GAP_WORLD = 0.045; // 4.5 cm air-gap split threshold
 const TAP_DRAG_THRESHOLD_PX = 8;
-const DRAW_CUT_BACK_ANGLE_RAD = (20 * Math.PI) / 180;
+const SLASH_DRAW_ANGLE_RAD = (22 * Math.PI) / 180;
 const TRAIL_SAMPLES = 10;
 
 // Cached <= 256x256 procedural DynamicTextures per Scene (NEVER regenerated per slash)
@@ -144,7 +144,13 @@ function interleaveDoubleSideRibbonIndices(mesh: Mesh, segmentCount: number): nu
   return 6;
 }
 
-/** Aligns locked local axes (+Z hilt->tip, -Y cutting edge, ±X flat thickness) using mandatory hilt anchor formula. */
+/**
+ * Aligns locked local weapon axes (+Z hilt->tip, -Y sharp cutting edge, ±X blade thickness)
+ * strictly from the slash arc tangent and inward cut direction:
+ * - Blade sweeps smoothly along `tangent` with a 22° draw-cut angle into `cutDir`,
+ *   ensuring `-bladeForward * bladeLength` places the hilt/handle cleanly OUTSIDE the body.
+ * - Cutting edge (`-Y`) faces strictly INTO the body along `cutDir` (spine `+Y` faces outward).
+ */
 function alignSlashWeaponHiltAnchored(
   root: TransformNode, contactTipPoint: Vector3, cutDir: Vector3, tangent: Vector3,
   bladeLengthWorld: number, lateralJitterWorld = 0
@@ -152,16 +158,23 @@ function alignSlashWeaponHiltAnchored(
   if (!isFiniteVec3(contactTipPoint) || !isFiniteVec3(cutDir) || !isFiniteVec3(tangent)) return;
   const c = cutDir.clone().normalize();
   const t = tangent.clone().normalize();
-  const bladeForward = c.scale(Math.cos(DRAW_CUT_BACK_ANGLE_RAD)).subtract(t.scale(Math.sin(DRAW_CUT_BACK_ANGLE_RAD)));
+
+  // Sweep forward along tangent angled slightly inward so hilt always stays outside the skin surface
+  const bladeForward = t.scale(Math.cos(SLASH_DRAW_ANGLE_RAD)).add(c.scale(Math.sin(SLASH_DRAW_ANGLE_RAD)));
   if (bladeForward.lengthSquared() < 1e-6) return;
   bladeForward.normalize();
 
-  let edgeDir = t.subtract(bladeForward.scale(Vector3.Dot(t, bladeForward)));
-  if (edgeDir.lengthSquared() < 1e-6) {
-    edgeDir = Vector3.Cross(Math.abs(Vector3.Dot(bladeForward, Vector3.Up())) > 0.95 ? Vector3.Right() : Vector3.Up(), bladeForward);
+  // Spine (+Y) faces OUTWARD away from body (-c), so cutting edge (-Y) faces strictly INTO the body (+c)
+  const outward = c.scale(-1);
+  let ySpine = outward.subtract(bladeForward.scale(Vector3.Dot(outward, bladeForward)));
+  if (ySpine.lengthSquared() < 1e-6) {
+    ySpine = Vector3.Cross(
+      Math.abs(Vector3.Dot(bladeForward, Vector3.Up())) > 0.95 ? Vector3.Right() : Vector3.Up(),
+      bladeForward
+    );
   }
-  edgeDir.normalize();
-  const ySpine = edgeDir.scale(-1);
+  ySpine.normalize();
+
   const xThick = Vector3.Cross(ySpine, bladeForward);
   if (xThick.lengthSquared() < 1e-6) return;
   xThick.normalize();
@@ -172,8 +185,10 @@ function alignSlashWeaponHiltAnchored(
   if (!root.rotationQuaternion) root.rotationQuaternion = Quaternion.Identity();
   Quaternion.FromRotationMatrixToRef(rotMat, root.rotationQuaternion);
 
-  // MANDATORY HILT ANCHOR: hiltPos(t) = contactTipPoint(t) - bladeForward * bladeLengthSceneUnits
-  root.position.copyFrom(contactTipPoint.subtract(bladeForward.scale(bladeLengthWorld)).add(xThick.scale(lateralJitterWorld)));
+  // HILT ANCHOR: hilt stays cleanly outside body behind start of cut path
+  root.position.copyFrom(
+    contactTipPoint.subtract(bladeForward.scale(bladeLengthWorld)).add(xThick.scale(lateralJitterWorld))
+  );
 }
 
 /**
@@ -346,6 +361,7 @@ export class SlashController {
   // Transient unsliced arc preview ONLY (cleared by Clear Arc, new draw, execute, or mode switch)
   private readonly previewRoot: TransformNode;
   private previewMeshes: Mesh[] = [];
+  private previewMaterials: StandardMaterial[] = [];
   private ghostWeapon: BuiltSlashWeapon | null = null;
   private rawArc: RawArcSample[] = [];
   private rawCameraViewDir: Vector3 | null = null;
@@ -427,12 +443,19 @@ export class SlashController {
     });
   }
 
-  /** Clears ONLY transient unsliced preview tube, arrow, and ghost weapon. NEVER touches committed slashes. */
+  /** Clears ONLY transient unsliced preview dashes, markers, and ghost weapon. NEVER touches committed slashes. */
   private clearPreviewVisualsOnly(): void {
     for (const m of this.previewMeshes) {
-      if (!m.isDisposed()) m.dispose(false, true);
+      if (!m.isDisposed()) {
+        m.material = null;
+        m.dispose(false, false);
+      }
     }
     this.previewMeshes = [];
+    for (const mat of this.previewMaterials) {
+      mat.dispose(false, false);
+    }
+    this.previewMaterials = [];
     if (this.ghostWeapon) {
       this.ghostWeapon.dispose();
       this.ghostWeapon = null;
@@ -496,10 +519,57 @@ export class SlashController {
 
   setQuickArcOrientation(orientation: QuickArcOrientation): void {
     this.activeQuickArc = orientation;
-    if (this.enabled && !this.isAnimating && this.quickArcAnchor) {
-      this.projectQuickArcFromAnchor(this.quickArcAnchor.point, this.quickArcAnchor.viewDir, orientation);
+    if (this.enabled && !this.isAnimating) {
+      if (this.quickArcAnchor) {
+        this.projectQuickArcFromAnchor(this.quickArcAnchor.point, this.quickArcAnchor.viewDir, orientation);
+      } else {
+        this.anchorQuickArcOnVisibleTorso(orientation);
+      }
     }
     this.emitState();
+  }
+
+  /** Automatically centers a Horizontal / Diag Down / Diag Up cut line across the visible torso area */
+  private anchorQuickArcOnVisibleTorso(orientation: QuickArcOrientation): void {
+    const bounds = this.getCharacterBounds();
+    const camPos = this.camera.position.clone();
+    if (bounds) {
+      const centerX = (bounds.min.x + bounds.max.x) * 0.5;
+      const centerZ = (bounds.min.z + bounds.max.z) * 0.5;
+      const height = Math.max(0.2, bounds.max.y - bounds.min.y);
+      const heightFractions = [0.64, 0.58, 0.70, 0.52];
+      for (const frac of heightFractions) {
+        const target = new Vector3(centerX, bounds.min.y + height * frac, centerZ);
+        const dir = target.subtract(camPos);
+        if (dir.lengthSquared() < 1e-6) continue;
+        const rayLen = dir.length() + 1.2;
+        dir.normalize();
+        const pick = this.scene.pickWithRay(new Ray(camPos, dir, rayLen), isOuterBodyMesh, false);
+        if (pick && pick.hit && isFiniteVec3(pick.pickedPoint)) {
+          const rawN = pick.getNormal(true);
+          const norm = isFiniteVec3(rawN) && rawN.lengthSquared() > 1e-6 ? rawN.normalize() : dir.scale(-1);
+          this.quickArcAnchor = { point: pick.pickedPoint.clone(), normal: norm, viewDir: dir };
+          this.projectQuickArcFromAnchor(pick.pickedPoint, dir, orientation);
+          return;
+        }
+      }
+    }
+
+    // Fallback: center-screen pick ray
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      const ray = this.scene.createPickingRay(rect.width * 0.5, rect.height * 0.48, null, this.camera, false);
+      if (isFiniteVec3(ray.direction) && ray.direction.lengthSquared() > 1e-8) {
+        const pick = this.scene.pickWithRay(ray, isOuterBodyMesh, false);
+        if (pick && pick.hit && isFiniteVec3(pick.pickedPoint)) {
+          const rawN = pick.getNormal(true);
+          const norm = isFiniteVec3(rawN) && rawN.lengthSquared() > 1e-6 ? rawN.normalize() : ray.direction.scale(-1).normalize();
+          const viewDir = ray.direction.clone().normalize();
+          this.quickArcAnchor = { point: pick.pickedPoint.clone(), normal: norm, viewDir };
+          this.projectQuickArcFromAnchor(pick.pickedPoint, viewDir, orientation);
+        }
+      }
+    }
   }
 
   /** Clears ONLY the transient unsliced preview line/arc. NEVER disposes committed slash wounds! */
@@ -777,38 +847,82 @@ export class SlashController {
   private buildPreviewVisuals(arc: ResampledArc, preset: SlashWeaponPreset): void {
     this.clearPreviewVisualsOnly();
 
-    const lifted = arc.points.map((p, i) => p.add(arc.normals[i].scale(0.0045)));
-    const arcTube = MeshBuilder.CreateTube('slash_preview_arc', { path: lifted, radius: 0.0032, tessellation: 10 }, this.scene);
-    const arcMat = new StandardMaterial('slash_preview_arc_mat', this.scene);
-    arcMat.emissiveColor = preset.woundClass === 'chop' ? new Color3(0.98, 0.56, 0.14) : new Color3(0.14, 0.92, 0.88);
-    arcMat.diffuseColor = arcMat.emissiveColor.clone();
-    arcMat.disableLighting = true;
-    arcMat.alpha = 0.92;
-    arcTube.material = arcMat;
-    arcTube.renderingGroupId = 1;
-    arcTube.parent = this.previewRoot;
-    arcTube.isPickable = false;
-    arcTube.metadata = { isSlashVisual: true };
-    this.previewMeshes.push(arcTube);
+    const lifted = arc.points.map((p, i) => p.add(arc.normals[i].scale(0.0038)));
 
-    const arrow = MeshBuilder.CreateCylinder('slash_preview_arrow', { height: 0.022, diameterTop: 0, diameterBottom: 0.015, tessellation: 10 }, this.scene);
-    const arrowMat = new StandardMaterial('slash_preview_arrow_mat', this.scene);
-    arrowMat.emissiveColor = new Color3(1.0, 0.84, 0.25);
-    arrowMat.diffuseColor = arrowMat.emissiveColor.clone();
-    arrowMat.disableLighting = true;
-    arrow.material = arrowMat;
-    arrow.renderingGroupId = 1;
-    const endTan = arc.tangents[arc.tangents.length - 1];
-    const rx = Vector3.Cross(Math.abs(Vector3.Dot(endTan, Vector3.Up())) > 0.96 ? Vector3.Right() : Vector3.Up(), endTan).normalize();
-    const rotMat = Matrix.Identity();
-    Matrix.FromXYZAxesToRef(rx, endTan, Vector3.Cross(endTan, rx).normalize(), rotMat);
-    arrow.rotationQuaternion = Quaternion.FromRotationMatrix(rotMat);
-    arrow.position.copyFrom(lifted[lifted.length - 1].add(endTan.scale(0.008)));
-    arrow.parent = this.previewRoot;
-    arrow.isPickable = false;
-    arrow.metadata = { isSlashVisual: true };
-    this.previewMeshes.push(arrow);
+    const registerPreviewMesh = (mesh: Mesh, mat: StandardMaterial) => {
+      mesh.material = mat;
+      mesh.renderingGroupId = 1;
+      mesh.parent = this.previewRoot;
+      mesh.isPickable = false;
+      mesh.metadata = { isSlashVisual: true };
+      this.previewMeshes.push(mesh);
+    };
 
+    const makeUnlitMat = (name: string, color: Color3, alpha = 0.96): StandardMaterial => {
+      const mat = new StandardMaterial(name, this.scene);
+      mat.emissiveColor = color.clone();
+      mat.diffuseColor = color.clone();
+      mat.disableLighting = true;
+      mat.alpha = alpha;
+      this.previewMaterials.push(mat);
+      return mat;
+    };
+
+    // 1. Sleek surface-hugging dashed red/white cut-line
+    const dashRedMat = makeUnlitMat('slash_preview_dash_red_mat', new Color3(0.95, 0.14, 0.18), 0.95);
+    const dashWhiteMat = makeUnlitMat('slash_preview_dash_white_mat', new Color3(0.98, 0.98, 1.0), 0.94);
+
+    for (let i = 0; i < lifted.length - 1; i++) {
+      const p0 = lifted[i];
+      const p1 = lifted[i + 1];
+      if (Vector3.Distance(p0, p1) < 0.0015) continue;
+      const segStart = Vector3.Lerp(p0, p1, 0.12);
+      const segEnd = Vector3.Lerp(p0, p1, 0.88);
+      const dash = MeshBuilder.CreateTube(
+        `slash_preview_dash_${i}`,
+        { path: [segStart, segEnd], radius: 0.0018, tessellation: 6 },
+        this.scene
+      );
+      registerPreviewMesh(dash, i % 2 === 0 ? dashRedMat : dashWhiteMat);
+    }
+
+    // 2. Start marker (crisp green dot + subtle white halo ring flush on skin)
+    const startMat = makeUnlitMat('slash_preview_start_mat', new Color3(0.14, 0.92, 0.44), 0.98);
+    const startDot = MeshBuilder.CreateSphere('slash_preview_start_dot', { diameter: 0.0115, segments: 10 }, this.scene);
+    startDot.position.copyFrom(lifted[0].add(arc.normals[0].scale(0.001)));
+    registerPreviewMesh(startDot, startMat);
+
+    // 3. Direction arrow(s) along the cut line pointing Start -> End
+    const arrowMat = makeUnlitMat('slash_preview_arrow_mat', new Color3(1.0, 0.94, 0.82), 0.98);
+    const arrowIndices =
+      arc.lengthCm > 16
+        ? [Math.max(1, Math.floor(lifted.length * 0.34)), Math.min(lifted.length - 2, Math.floor(lifted.length * 0.68))]
+        : [Math.max(1, Math.min(lifted.length - 2, Math.floor(lifted.length * 0.5)))];
+
+    for (let aIdx = 0; aIdx < arrowIndices.length; aIdx++) {
+      const idx = arrowIndices[aIdx];
+      const tan = arc.tangents[idx];
+      const arrow = MeshBuilder.CreateCylinder(
+        `slash_preview_arrow_${aIdx}`,
+        { height: 0.017, diameterTop: 0, diameterBottom: 0.0105, tessellation: 10 },
+        this.scene
+      );
+      const rx = Vector3.Cross(Math.abs(Vector3.Dot(tan, Vector3.Up())) > 0.96 ? Vector3.Right() : Vector3.Up(), tan).normalize();
+      const rotMat = Matrix.Identity();
+      Matrix.FromXYZAxesToRef(rx, tan, Vector3.Cross(tan, rx).normalize(), rotMat);
+      arrow.rotationQuaternion = Quaternion.FromRotationMatrix(rotMat);
+      arrow.position.copyFrom(lifted[idx].add(arc.normals[idx].scale(0.002)));
+      registerPreviewMesh(arrow, arrowMat);
+    }
+
+    // 4. End marker (crisp red dot)
+    const endMat = makeUnlitMat('slash_preview_end_mat', new Color3(0.96, 0.16, 0.22), 0.98);
+    const lastIdx = lifted.length - 1;
+    const endDot = MeshBuilder.CreateSphere('slash_preview_end_dot', { diameter: 0.0115, segments: 10 }, this.scene);
+    endDot.position.copyFrom(lifted[lastIdx].add(arc.normals[lastIdx].scale(0.001)));
+    registerPreviewMesh(endDot, endMat);
+
+    // 5. Realistic semi-transparent shaded preview weapon with crimson cutting-edge highlight
     this.ghostWeapon = buildSlashWeapon(preset, this.scene, SLASH_CM_TO_WORLD, { ghost: true, namePrefix: `slash_ghost_${preset.id}` });
     this.ghostWeapon.root.parent = this.previewRoot;
     this.updateGhostWeaponTransform();
@@ -822,9 +936,14 @@ export class SlashController {
       this.rawCameraViewDir, (this.bladePitchDeg * Math.PI) / 180
     );
     if (!cutDir) return;
+    const startNormal = this.resampledArc.normals[0];
+    const hoverTipPoint = this.resampledArc.points[0].add(startNormal.scale(0.022));
     alignSlashWeaponHiltAnchored(
-      this.ghostWeapon.root, this.resampledArc.points[0].subtract(cutDir.scale(0.018)),
-      cutDir, this.resampledArc.tangents[0], preset.bladeLengthCm * SLASH_CM_TO_WORLD
+      this.ghostWeapon.root,
+      hoverTipPoint,
+      cutDir,
+      this.resampledArc.tangents[0],
+      preset.bladeLengthCm * SLASH_CM_TO_WORLD
     );
   }
 

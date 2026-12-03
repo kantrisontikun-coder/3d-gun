@@ -119,6 +119,8 @@ export interface StabSimulationResult {
   readonly exitNormal: Vector3 | null;
   readonly exitMesh: AbstractMesh | null;
   readonly actualDepthCm: number;
+  /** Strictly clamped visual embed depth (<= bladeLengthCm) so the guard/handle NEVER clips inside the body */
+  readonly visualEmbedDepthCm: number;
   readonly channelLengthCm: number;
   readonly bodyThicknessCm: number | null;
   readonly boneStop: boolean;
@@ -1055,6 +1057,7 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
     exitNormal: isPerforating ? bodyExitNormal : null,
     exitMesh: isPerforating ? bodyExitMesh : null,
     actualDepthCm,
+    visualEmbedDepthCm: round2(Math.min(actualDepthCm, preset.bladeLengthCm)),
     channelLengthCm,
     bodyThicknessCm,
     boneStop,

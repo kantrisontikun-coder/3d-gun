@@ -34,25 +34,25 @@ export const SLASH_WEAPONS: Record<SlashWeaponId, SlashWeaponPreset> = {
     nameTh: 'มีดคัตเตอร์ (Box Cutter)', shortNameTh: 'คัตเตอร์',
     summaryTh: 'ใบมีดบางคมจัด สร้างแผลเฉือนผิวหนังขอบเรียบความลึกตื้น (≤2.2 ซม.)',
     woundClass: 'incised',
-    bladeLengthCm: 6.5, bladeWidthCm: 1.8, spineThicknessCm: 0.06, sharpness: 1.0, massKg: 0.08,
+    bladeLengthCm: 5.5, bladeWidthCm: 1.6, spineThicknessCm: 0.06, sharpness: 1.0, massKg: 0.08,
     tipWeightFactor: 0.8, maxBaseCutDepthCm: 1.5, maxContactLengthCm: 22, marginAbrasion: 0.05,
-    curveAmount: 0, isAxeHead: false, hasGuard: false, handleLengthCm: 13.0,
+    curveAmount: 0, isAxeHead: false, hasGuard: false, handleLengthCm: 8.5,
   },
   chef_knife: {
     id: 'chef_knife', name: "8\" Chef's Knife", shortName: 'Chef Knife',
     nameTh: 'มีดทำครัว 8 นิ้ว (Chef Knife)', shortNameTh: 'มีดทำครัว',
     summaryTh: 'ใบมีดคมยาว สร้างแผลฟันเฉือนขอบเรียบความลึกปานกลางถึงลึก',
     woundClass: 'incised',
-    bladeLengthCm: 21.0, bladeWidthCm: 4.6, spineThicknessCm: 0.25, sharpness: 0.94, massKg: 0.25,
+    bladeLengthCm: 20.0, bladeWidthCm: 4.5, spineThicknessCm: 0.25, sharpness: 0.94, massKg: 0.25,
     tipWeightFactor: 1.0, maxBaseCutDepthCm: 4.5, maxContactLengthCm: 25, marginAbrasion: 0.12,
-    curveAmount: 0.08, isAxeHead: false, hasGuard: false, handleLengthCm: 13.0,
+    curveAmount: 0.08, isAxeHead: false, hasGuard: false, handleLengthCm: 12.0,
   },
   machete: {
     id: 'machete', name: 'Heavy Bush Machete', shortName: 'Machete',
     nameTh: 'มีดพร้า / มาเชเต้ (Machete)', shortNameTh: 'มีดพร้า',
     summaryTh: 'ใบมีดยาวน้ำหนักปลายสูง สร้างแผลผสมฟัน-สับลึกและสามารถบากกระดูกได้',
     woundClass: 'mixed',
-    bladeLengthCm: 44.0, bladeWidthCm: 5.8, spineThicknessCm: 0.32, sharpness: 0.82, massKg: 0.75,
+    bladeLengthCm: 44.0, bladeWidthCm: 5.6, spineThicknessCm: 0.32, sharpness: 0.82, massKg: 0.75,
     tipWeightFactor: 1.45, maxBaseCutDepthCm: 8.5, maxContactLengthCm: 28, marginAbrasion: 0.35,
     curveAmount: 0.14, isAxeHead: false, hasGuard: true, handleLengthCm: 14.0,
   },
@@ -61,7 +61,7 @@ export const SLASH_WEAPONS: Record<SlashWeaponId, SlashWeaponPreset> = {
     nameTh: 'มีดปังตอ (Meat Cleaver)', shortNameTh: 'ปังตอ',
     summaryTh: 'ใบมีดสั้นหนักมาก สร้างแผลสับขอบช้ำถลอกพร้อมแรงกระแทกทำให้กระดูกแตกร้าว',
     woundClass: 'chop',
-    bladeLengthCm: 19.0, bladeWidthCm: 9.2, spineThicknessCm: 0.55, sharpness: 0.78, massKg: 0.95,
+    bladeLengthCm: 19.0, bladeWidthCm: 9.0, spineThicknessCm: 0.55, sharpness: 0.78, massKg: 0.95,
     tipWeightFactor: 1.55, maxBaseCutDepthCm: 7.0, maxContactLengthCm: 14, marginAbrasion: 0.65,
     curveAmount: 0.02, isAxeHead: false, hasGuard: false, handleLengthCm: 13.5,
   },
@@ -70,16 +70,16 @@ export const SLASH_WEAPONS: Record<SlashWeaponId, SlashWeaponPreset> = {
     nameTh: 'ดาบคาตานะ (Katana)', shortNameTh: 'คาตานะ',
     summaryTh: 'ดาบโค้งคมจัดและน้ำหนักสูง ฟันลากได้ยาวและลึกมากถึงอวัยวะภายในและกระดูก',
     woundClass: 'mixed',
-    bladeLengthCm: 70.0, bladeWidthCm: 3.2, spineThicknessCm: 0.72, sharpness: 0.98, massKg: 1.1,
+    bladeLengthCm: 65.0, bladeWidthCm: 3.2, spineThicknessCm: 0.72, sharpness: 0.98, massKg: 1.1,
     tipWeightFactor: 1.35, maxBaseCutDepthCm: 12.0, maxContactLengthCm: 35, marginAbrasion: 0.18,
-    curveAmount: 0.26, isAxeHead: false, hasGuard: true, handleLengthCm: 27.0,
+    curveAmount: 0.24, isAxeHead: false, hasGuard: true, handleLengthCm: 29.0,
   },
   hatchet: {
     id: 'hatchet', name: 'Camp Hatchet / Axe', shortName: 'Hatchet',
     nameTh: 'ขวานมือ (Camp Hatchet)', shortNameTh: 'ขวานมือ',
     summaryTh: 'หัวขวานรูปลิ่มน้ำหนักมาก สร้างแผลสับรุนแรง ขอบแผลช้ำถลอก และกระดูกแตกร้าวแบบลิ่ม',
     woundClass: 'chop',
-    bladeLengthCm: 36.0, bladeWidthCm: 10.5, spineThicknessCm: 2.2, sharpness: 0.66, massKg: 1.35,
+    bladeLengthCm: 36.0, bladeWidthCm: 10.2, spineThicknessCm: 2.0, sharpness: 0.66, massKg: 1.35,
     tipWeightFactor: 1.8, maxBaseCutDepthCm: 9.0, maxContactLengthCm: 11, marginAbrasion: 0.92,
     curveAmount: 0.1, isAxeHead: true, hasGuard: false, handleLengthCm: 34.0,
   },
@@ -146,7 +146,8 @@ function markVisual(mesh: Mesh, parent: TransformNode): void {
 
 /**
  * Parametric 3D builder for all 6 archetypes.
- * LOCKED LOCAL AXES (Babylon LH): Origin (0,0,0) = hilt/grip, +Z = bladeLength to tip, -Y = sharp edge, ±X = thickness.
+ * LOCKED LOCAL AXES (Babylon LH): Origin (0,0,0) = hilt/guard base, +Z = bladeLength to tip, -Y = sharp cutting edge, ±X = thickness.
+ * Ghost previews use crisp semi-transparent real PBR materials (alpha 0.80–0.85) + a thin crimson-red cutting-edge highlight.
  */
 export function buildSlashWeapon(
   preset: SlashWeaponPreset,
@@ -166,72 +167,76 @@ export function buildSlashWeapon(
 
   const baseSteelAlbedo =
     preset.id === 'katana'
-      ? new Color3(0.90, 0.93, 0.97)
+      ? new Color3(0.92, 0.94, 0.98)
       : preset.id === 'hatchet'
-        ? new Color3(0.48, 0.51, 0.56)
-        : new Color3(0.84, 0.88, 0.92);
+        ? new Color3(0.56, 0.59, 0.65)
+        : new Color3(0.86, 0.90, 0.94);
   const baseSteelMetallic =
-    preset.id === 'hatchet' ? 0.72 : preset.id === 'katana' ? 0.84 : 0.80;
+    preset.id === 'hatchet' ? 0.74 : preset.id === 'katana' ? 0.85 : 0.80;
   const baseSteelRoughness =
-    preset.id === 'hatchet' ? 0.28 : preset.id === 'katana' ? 0.18 : 0.22;
+    preset.id === 'hatchet' ? 0.26 : preset.id === 'katana' ? 0.18 : 0.22;
 
-  let bladeMat: PBRMaterial | StandardMaterial;
-  let handleMat: PBRMaterial | StandardMaterial;
-  let guardMat: PBRMaterial | StandardMaterial;
-
+  const bladeMat = new PBRMaterial(`${prefix}_blade_mat`, scene);
+  bladeMat.albedoColor = baseSteelAlbedo.clone();
+  bladeMat.metallic = baseSteelMetallic;
+  bladeMat.roughness = baseSteelRoughness;
+  bladeMat.environmentIntensity = ghost ? 1.45 : 1.35;
+  bladeMat.directIntensity = ghost ? 1.30 : 1.25;
+  bladeMat.specularIntensity = 1.22;
+  bladeMat.backFaceCulling = false;
+  bladeMat.twoSidedLighting = true;
   if (ghost) {
-    const gMat = new StandardMaterial(`${prefix}_ghost_mat`, scene);
-    gMat.diffuseColor = new Color3(0.18, 0.82, 0.96);
-    gMat.emissiveColor = new Color3(0.08, 0.36, 0.48);
-    gMat.alpha = 0.42;
-    gMat.backFaceCulling = false;
-    bladeMat = handleMat = guardMat = gMat;
-  } else {
-    const bMat = new PBRMaterial(`${prefix}_blade_mat`, scene);
-    bMat.albedoColor = baseSteelAlbedo.clone();
-    bMat.metallic = baseSteelMetallic;
-    bMat.roughness = baseSteelRoughness;
-    bMat.environmentIntensity = 1.35;
-    bMat.directIntensity = 1.25;
-    bMat.specularIntensity = 1.2;
-    bMat.backFaceCulling = false;
-    bMat.twoSidedLighting = true;
-    bladeMat = bMat;
-
-    const hMat = new PBRMaterial(`${prefix}_handle_mat`, scene);
-    hMat.albedoColor =
-      preset.id === 'box_cutter' ? new Color3(0.92, 0.62, 0.08)
-        : preset.id === 'hatchet' || preset.id === 'meat_cleaver' ? new Color3(0.46, 0.28, 0.15)
-          : preset.id === 'katana' ? new Color3(0.15, 0.16, 0.22)
-            : new Color3(0.18, 0.19, 0.22);
-    hMat.roughness = preset.id === 'box_cutter' ? 0.46 : 0.68;
-    hMat.metallic = 0.05;
-    handleMat = hMat;
-
-    const grdMat = new PBRMaterial(`${prefix}_guard_mat`, scene);
-    grdMat.albedoColor = preset.id === 'katana' ? new Color3(0.84, 0.68, 0.30) : new Color3(0.46, 0.50, 0.55);
-    grdMat.metallic = 0.78;
-    grdMat.roughness = 0.26;
-    grdMat.environmentIntensity = 1.25;
-    grdMat.twoSidedLighting = true;
-    guardMat = grdMat;
+    bladeMat.alpha = 0.80;
+    bladeMat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    bladeMat.needDepthPrePass = true;
   }
+
+  const handleMat = new PBRMaterial(`${prefix}_handle_mat`, scene);
+  handleMat.albedoColor =
+    preset.id === 'box_cutter' ? new Color3(0.88, 0.56, 0.08)
+      : preset.id === 'hatchet' || preset.id === 'meat_cleaver' ? new Color3(0.42, 0.25, 0.13)
+        : preset.id === 'katana' ? new Color3(0.14, 0.15, 0.20)
+          : new Color3(0.16, 0.17, 0.20);
+  handleMat.roughness = preset.id === 'box_cutter' ? 0.48 : 0.74;
+  handleMat.metallic = 0.05;
+  handleMat.environmentIntensity = 0.85;
+  if (ghost) {
+    handleMat.alpha = 0.85;
+    handleMat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    handleMat.needDepthPrePass = true;
+  }
+
+  const guardMat = new PBRMaterial(`${prefix}_guard_mat`, scene);
+  guardMat.albedoColor = preset.id === 'katana' ? new Color3(0.84, 0.68, 0.30) : new Color3(0.48, 0.52, 0.58);
+  guardMat.metallic = 0.78;
+  guardMat.roughness = 0.25;
+  guardMat.environmentIntensity = 1.25;
+  guardMat.twoSidedLighting = true;
+  if (ghost) {
+    guardMat.alpha = 0.84;
+    guardMat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    guardMat.needDepthPrePass = true;
+  }
+
+  let edgeHighlightMat: StandardMaterial | null = null;
+  const edgeHighlightPts: Vector3[] = [];
 
   let bladeMesh: Mesh;
   let stainOverlayMesh: Mesh | null = null;
   let stainOverlayMat: PBRMaterial | null = null;
 
   if (preset.isAxeHead) {
-    const headLen = Math.min(bladeLen * 0.36, 0.115);
+    const headLen = Math.min(bladeLen * 0.34, 0.11);
     const headZStart = bladeLen - headLen;
-    const haftY = bladeW * 0.58;
+    const haftY = bladeW * 0.56;
     const haftPaths: Vector3[][] = [];
     for (let i = 0; i <= 10; i++) {
       const u = i / 10;
-      const z = -0.05 + u * (bladeLen - headLen * 0.25 + 0.05);
-      const yCenter = haftY * (0.35 + 0.65 * Math.pow(u, 0.85)) - Math.sin(u * Math.PI) * 0.008;
-      const rx = 0.011 + 0.003 * Math.sin(u * Math.PI);
-      const ry = 0.017 + 0.004 * (1 - u);
+      // Haft strictly spans [0, bladeLen - headLen * 0.22] so total hatchet length is strictly 36cm
+      const z = u * (bladeLen - headLen * 0.22);
+      const yCenter = haftY * (0.38 + 0.62 * Math.pow(u, 0.85)) - Math.sin(u * Math.PI) * 0.007;
+      const rx = 0.011 + 0.0028 * Math.sin(u * Math.PI);
+      const ry = 0.016 + 0.004 * (1 - u);
       const ring: Vector3[] = [];
       for (let j = 0; j <= 8; j++) {
         const a = (j / 8) * Math.PI * 2;
@@ -250,7 +255,7 @@ export function buildSlashWeapon(
       const z = headZStart + u * headLen;
       const edgeY = 0.006 - Math.sin(u * Math.PI) * 0.012;
       const cheekY = bladeW * 0.42;
-      const pollY = bladeW * 0.92;
+      const pollY = bladeW * 0.90;
       const cheekX = halfThick * (0.65 + 0.35 * Math.sin(u * Math.PI));
       const pollX = halfThick * 0.85;
       headPaths.push([
@@ -259,6 +264,9 @@ export function buildSlashWeapon(
         new Vector3(-pollX, pollY, z), new Vector3(-cheekX, cheekY, z),
         new Vector3(-0.0005, edgeY + 0.004, z), new Vector3(0, edgeY, z),
       ]);
+      if (ghost) {
+        edgeHighlightPts.push(new Vector3(0, edgeY - 0.001, z));
+      }
     }
     bladeMesh = MeshBuilder.CreateRibbon(`${prefix}_axe_head`, { pathArray: headPaths, sideOrientation: Mesh.DOUBLESIDE }, scene);
     bladeMesh.createNormals(false);
@@ -306,7 +314,9 @@ export function buildSlashWeapon(
         new Vector3(localHalfT, spineY, z), new Vector3(-localHalfT, spineY, z),
         new Vector3(-localHalfT * 0.88, bevelY, z), new Vector3(0, edgeY, z),
       ]);
-      if (!ghost) {
+      if (ghost) {
+        edgeHighlightPts.push(new Vector3(0, edgeY - 0.0009, z));
+      } else {
         const offX = localHalfT * 0.96 + 0.00045;
         stainPaths.push([
           new Vector3(-offX, bevelY + localW * 0.18, z),
@@ -326,32 +336,61 @@ export function buildSlashWeapon(
       stainOverlayMesh = MeshBuilder.CreateRibbon(`${prefix}_blood_overlay`, { pathArray: stainPaths, sideOrientation: Mesh.DOUBLESIDE }, scene);
     }
 
-    const handleH = preset.id === 'box_cutter' ? bladeW * 1.45 : preset.id === 'meat_cleaver' ? 0.032 : Math.min(0.034, Math.max(0.022, bladeW * 0.68));
-    const handleW = preset.id === 'box_cutter' ? 0.015 : 0.022;
+    const handleH = preset.id === 'box_cutter' ? bladeW * 1.45 : preset.id === 'meat_cleaver' ? 0.030 : Math.min(0.032, Math.max(0.020, bladeW * 0.65));
+    const handleW = preset.id === 'box_cutter' ? 0.013 : 0.021;
     const handleCenterY = preset.id === 'meat_cleaver' ? bladeW * 0.72 : bladeW * 0.52;
     const handle = MeshBuilder.CreateBox(`${prefix}_handle`, { width: handleW, height: handleH, depth: handleLen }, scene);
-    handle.position.set(0, handleCenterY, -handleLen * 0.5 + (preset.id === 'box_cutter' ? 0.01 : 0));
+    handle.position.set(0, handleCenterY, -handleLen * 0.5);
     handle.material = handleMat;
     markVisual(handle, root);
     meshes.push(handle);
 
     if (preset.id === 'box_cutter') {
       const slider = MeshBuilder.CreateBox(`${prefix}_slider`, { width: handleW * 1.18, height: handleH * 0.34, depth: handleLen * 0.24 }, scene);
-      slider.position.set(0, handleCenterY + handleH * 0.45, -handleLen * 0.18);
+      slider.position.set(0, handleCenterY + handleH * 0.45, -handleLen * 0.24);
       slider.material = guardMat;
       markVisual(slider, root);
       meshes.push(slider);
     }
     if (preset.hasGuard) {
       const guard = preset.id === 'katana'
-        ? MeshBuilder.CreateCylinder(`${prefix}_tsuba`, { diameter: 0.078, height: 0.0055, tessellation: 18 }, scene)
-        : MeshBuilder.CreateBox(`${prefix}_guard`, { width: handleW * 1.35, height: bladeW * 1.28, depth: 0.008 }, scene);
+        ? MeshBuilder.CreateCylinder(`${prefix}_tsuba`, { diameter: 0.076, height: 0.0055, tessellation: 18 }, scene)
+        : MeshBuilder.CreateBox(`${prefix}_guard`, { width: handleW * 1.35, height: bladeW * 1.24, depth: 0.008 }, scene);
       if (preset.id === 'katana') guard.rotation.x = Math.PI / 2;
       guard.position.set(0, handleCenterY, 0.002);
       guard.material = guardMat;
       markVisual(guard, root);
       meshes.push(guard);
     }
+  }
+
+  // Crisp crimson-red highlight strictly along the -Y cutting edge & tip for ghost aim previews
+  if (ghost && edgeHighlightPts.length >= 2) {
+    edgeHighlightMat = new StandardMaterial(`${prefix}_edge_highlight_mat`, scene);
+    edgeHighlightMat.emissiveColor = new Color3(0.96, 0.10, 0.16);
+    edgeHighlightMat.diffuseColor = new Color3(1.0, 0.16, 0.20);
+    edgeHighlightMat.disableLighting = true;
+    edgeHighlightMat.alpha = 0.96;
+
+    const edgeTube = MeshBuilder.CreateTube(
+      `${prefix}_edge_highlight`,
+      { path: edgeHighlightPts, radius: 0.0012, tessellation: 6 },
+      scene
+    );
+    edgeTube.material = edgeHighlightMat;
+    markVisual(edgeTube, root);
+    meshes.push(edgeTube);
+
+    const tipPt = edgeHighlightPts[edgeHighlightPts.length - 1];
+    const tipDot = MeshBuilder.CreateSphere(
+      `${prefix}_tip_highlight`,
+      { diameter: 0.0045, segments: 8 },
+      scene
+    );
+    tipDot.position.copyFrom(tipPt);
+    tipDot.material = edgeHighlightMat;
+    markVisual(tipDot, root);
+    meshes.push(tipDot);
   }
 
   if (stainOverlayMesh) {
@@ -382,13 +421,11 @@ export function buildSlashWeapon(
     if (ghost || disposed) return;
     const c = Math.max(0, Math.min(1, Number.isFinite(intensity01) ? intensity01 : 0));
     const contactFrac = Math.max(0.2, Math.min(1, Number.isFinite(contactRatio01) ? contactRatio01 : 0.85));
-    if (bladeMat instanceof PBRMaterial) {
-      Color3.LerpToRef(baseSteelAlbedo, bloodTintColor, c * 0.24 * contactFrac, bladeMat.albedoColor);
-      bladeMat.roughness = Math.max(0.14, baseSteelRoughness - c * 0.06);
-      bladeMat.clearCoat.isEnabled = c > 0.12;
-      bladeMat.clearCoat.intensity = c * 0.72;
-      bladeMat.clearCoat.roughness = 0.06;
-    }
+    Color3.LerpToRef(baseSteelAlbedo, bloodTintColor, c * 0.24 * contactFrac, bladeMat.albedoColor);
+    bladeMat.roughness = Math.max(0.14, baseSteelRoughness - c * 0.06);
+    bladeMat.clearCoat.isEnabled = c > 0.12;
+    bladeMat.clearCoat.intensity = c * 0.72;
+    bladeMat.clearCoat.roughness = 0.06;
     if (stainOverlayMesh && !stainOverlayMesh.isDisposed() && stainOverlayMat) {
       stainOverlayMesh.isVisible = c > 0.02;
       stainOverlayMat.alpha = Math.min(0.96, c * 0.95);
@@ -400,6 +437,7 @@ export function buildSlashWeapon(
     disposed = true;
     if (stainOverlayMat) stainOverlayMat.albedoTexture = null;
     const uniqueMats = new Set<PBRMaterial | StandardMaterial>([bladeMat, handleMat, guardMat]);
+    if (edgeHighlightMat) uniqueMats.add(edgeHighlightMat);
     if (stainOverlayMat) uniqueMats.add(stainOverlayMat);
     for (const m of meshes) {
       if (!m.isDisposed()) { m.material = null; m.dispose(false, false); }
