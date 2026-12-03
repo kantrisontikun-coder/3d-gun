@@ -1,0 +1,2145 @@
+import {
+  Color3,
+  Material,
+  Mesh,
+  MeshBuilder,
+  PBRMaterial,
+  Scene,
+  TransformNode,
+  Vector3,
+  VertexData,
+} from '@babylonjs/core';
+
+/**
+ * Supported high-detail procedural weapon archetypes.
+ */
+export type HDWeaponArchetype =
+  | 'katana'
+  | 'chef_knife'
+  | 'combat_knife'
+  | 'dagger'
+  | 'pocket_knife'
+  | 'ice_pick'
+  | 'box_cutter'
+  | 'machete'
+  | 'meat_cleaver'
+  | 'hatchet';
+
+/**
+ * Default blade lengths in centimeters (100 cm = 1.0 scene unit).
+ * Aligned with existing forensic stab/slash weapon presets for drop-in compatibility.
+ */
+export const HD_WEAPON_DEFAULT_BLADE_LENGTH_CM: Readonly<Record<HDWeaponArchetype, number>> = {
+  katana: 70.0,
+  chef_knife: 20.5,
+  combat_knife: 17.5,
+  dagger: 16.0,
+  pocket_knife: 8.5,
+  ice_pick: 15.0,
+  box_cutter: 6.5,
+  machete: 44.0,
+  meat_cleaver: 19.0,
+  hatchet: 36.0,
+};
+
+export const HD_WEAPON_ARCHETYPES: readonly HDWeaponArchetype[] = [
+  'katana',
+  'chef_knife',
+  'combat_knife',
+  'dagger',
+  'pocket_knife',
+  'ice_pick',
+  'box_cutter',
+  'machete',
+  'meat_cleaver',
+  'hatchet',
+];
+
+const CM_TO_WORLD = 0.01;
+
+/** Tracks materials created for each built HD weapon so disposal is clean and leak-free. */
+const ownedMaterialsByRoot = new WeakMap<TransformNode, Material[]>();
+
+interface WeaponMaterialSet {
+  readonly spineSteel: PBRMaterial;
+  readonly razorBevel: PBRMaterial;
+  readonly grip: PBRMaterial;
+  readonly gripAccent: PBRMaterial;
+  readonly hardware: PBRMaterial;
+  readonly all: Material[];
+}
+
+interface BuildContext {
+  readonly scene: Scene;
+  readonly root: TransformNode;
+  readonly prefix: string;
+  readonly mats: WeaponMaterialSet;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function attachPart(mesh: Mesh, material: Material, ctx: BuildContext): Mesh {
+  mesh.material = material;
+  mesh.parent = ctx.root;
+  mesh.isPickable = false;
+  mesh.metadata = { isHDWeaponVisual: true };
+  return mesh;
+}
+
+function createPBR(
+  name: string,
+  scene: Scene,
+  albedo: Color3,
+  metallic: number,
+  roughness: number,
+  emissive?: Color3,
+  doubleSided = false
+): PBRMaterial {
+  const mat = new PBRMaterial(name, scene);
+  mat.albedoColor = albedo;
+  mat.metallic = metallic;
+  mat.roughness = roughness;
+  if (emissive) {
+    mat.emissiveColor = emissive;
+  }
+  if (doubleSided) {
+    mat.backFaceCulling = false;
+  }
+  return mat;
+}
+
+function createMaterialSet(archetype: HDWeaponArchetype, prefix: string, scene: Scene): WeaponMaterialSet {
+  let spineAlbedo = new Color3(0.46, 0.49, 0.54);
+  let spineMetallic = 0.88;
+  let spineRoughness = 0.34;
+
+  let bevelAlbedo = new Color3(0.92, 0.95, 0.98);
+  let bevelRoughness = 0.09;
+
+  let gripAlbedo = new Color3(0.13, 0.14, 0.16);
+  let gripRoughness = 0.72;
+
+  let gripAccentAlbedo = new Color3(0.24, 0.26, 0.3);
+  let gripAccentMetallic = 0.15;
+  let gripAccentRoughness = 0.55;
+
+  let hardwareAlbedo = new Color3(0.62, 0.65, 0.7);
+  let hardwareMetallic = 0.9;
+  let hardwareRoughness = 0.26;
+
+  switch (archetype) {
+    case 'katana':
+      spineAlbedo = new Color3(0.56, 0.59, 0.65);
+      spineMetallic = 0.92;
+      spineRoughness = 0.28;
+      bevelAlbedo = new Color3(0.95, 0.97, 1.0);
+      bevelRoughness = 0.07;
+      gripAlbedo = new Color3(0.09, 0.1, 0.15); // Deep indigo-charcoal tsuka-ito cord
+      gripRoughness = 0.8;
+      gripAccentAlbedo = new Color3(0.78, 0.75, 0.68); // Pale samegawa rayskin core
+      gripAccentMetallic = 0.02;
+      gripAccentRoughness = 0.68;
+      hardwareAlbedo = new Color3(0.78, 0.61, 0.24); // Brass habaki & fittings
+      hardwareMetallic = 0.91;
+      hardwareRoughness = 0.25;
+      break;
+
+    case 'chef_knife':
+      spineAlbedo = new Color3(0.64, 0.67, 0.71);
+      spineMetallic = 0.91;
+      spineRoughness = 0.27;
+      gripAlbedo = new Color3(0.12, 0.13, 0.15); // Matte POM ergonomic scales
+      gripRoughness = 0.58;
+      gripAccentAlbedo = new Color3(0.74, 0.77, 0.81); // Stainless full-tang & rivets
+      gripAccentMetallic = 0.92;
+      gripAccentRoughness = 0.22;
+      hardwareAlbedo = new Color3(0.72, 0.75, 0.79); // Forged steel bolster
+      hardwareMetallic = 0.92;
+      hardwareRoughness = 0.24;
+      break;
+
+    case 'combat_knife':
+      spineAlbedo = new Color3(0.16, 0.18, 0.21); // Dark black-oxide tactical steel
+      spineMetallic = 0.82;
+      spineRoughness = 0.44;
+      bevelAlbedo = new Color3(0.84, 0.88, 0.92);
+      bevelRoughness = 0.12;
+      gripAlbedo = new Color3(0.11, 0.12, 0.13); // Matte ribbed tactical rubber
+      gripRoughness = 0.84;
+      gripAccentAlbedo = new Color3(0.07, 0.08, 0.09); // Deep fuller / grip grooves
+      gripAccentMetallic = 0.45;
+      gripAccentRoughness = 0.58;
+      hardwareAlbedo = new Color3(0.22, 0.24, 0.28); // Parkerized steel guard & pommel
+      hardwareMetallic = 0.86;
+      hardwareRoughness = 0.36;
+      break;
+
+    case 'dagger':
+      spineAlbedo = new Color3(0.5, 0.53, 0.58);
+      spineMetallic = 0.91;
+      spineRoughness = 0.29;
+      bevelAlbedo = new Color3(0.94, 0.96, 0.99);
+      bevelRoughness = 0.08;
+      gripAlbedo = new Color3(0.14, 0.12, 0.13); // Dark fluted leather/ebony spindle
+      gripRoughness = 0.66;
+      gripAccentAlbedo = new Color3(0.68, 0.53, 0.22); // Brass wire grip bands
+      gripAccentMetallic = 0.88;
+      gripAccentRoughness = 0.28;
+      hardwareAlbedo = new Color3(0.74, 0.58, 0.25); // Antiqued brass crossguard & pommel
+      hardwareMetallic = 0.9;
+      hardwareRoughness = 0.26;
+      break;
+
+    case 'pocket_knife':
+      spineAlbedo = new Color3(0.58, 0.61, 0.65); // Stonewashed brushed steel
+      spineMetallic = 0.9;
+      spineRoughness = 0.32;
+      gripAlbedo = new Color3(0.32, 0.2, 0.13); // Warm contoured hardwood/micarta scales
+      gripRoughness = 0.62;
+      gripAccentAlbedo = new Color3(0.22, 0.24, 0.27); // Dark steel liner
+      gripAccentMetallic = 0.85;
+      gripAccentRoughness = 0.34;
+      hardwareAlbedo = new Color3(0.72, 0.75, 0.79); // Machined bolster & thumb stud
+      hardwareMetallic = 0.92;
+      hardwareRoughness = 0.22;
+      break;
+
+    case 'ice_pick':
+      spineAlbedo = new Color3(0.72, 0.75, 0.8); // Machined polished shaft
+      spineMetallic = 0.94;
+      spineRoughness = 0.2;
+      bevelAlbedo = new Color3(0.94, 0.96, 1.0); // Needle tip
+      bevelRoughness = 0.08;
+      gripAlbedo = new Color3(0.42, 0.23, 0.11); // Oiled fluted hardwood
+      gripRoughness = 0.56;
+      gripAccentAlbedo = new Color3(0.3, 0.16, 0.08);
+      gripAccentMetallic = 0.02;
+      gripAccentRoughness = 0.66;
+      hardwareAlbedo = new Color3(0.78, 0.62, 0.26); // Machined brass ferrule & butt cap
+      hardwareMetallic = 0.9;
+      hardwareRoughness = 0.24;
+      break;
+
+    case 'box_cutter':
+      spineAlbedo = new Color3(0.76, 0.79, 0.83); // Tempered snap-off blade steel
+      spineMetallic = 0.94;
+      spineRoughness = 0.18;
+      bevelAlbedo = new Color3(0.96, 0.98, 1.0); // Ultra-sharp razor edge
+      bevelRoughness = 0.06;
+      gripAlbedo = new Color3(0.9, 0.58, 0.06); // High-vis industrial utility casing
+      gripRoughness = 0.42;
+      gripAccentAlbedo = new Color3(0.14, 0.15, 0.17); // Ribbed elastomer grip & thumb lock
+      gripAccentMetallic = 0.06;
+      gripAccentRoughness = 0.74;
+      hardwareAlbedo = new Color3(0.56, 0.59, 0.63); // Steel blade-guide nose channel
+      hardwareMetallic = 0.88;
+      hardwareRoughness = 0.3;
+      break;
+
+    case 'machete':
+      spineAlbedo = new Color3(0.24, 0.26, 0.29); // Forged dark carbon steel flat
+      spineMetallic = 0.84;
+      spineRoughness = 0.42;
+      bevelAlbedo = new Color3(0.88, 0.91, 0.95); // Ground gleaming bevel
+      bevelRoughness = 0.11;
+      gripAlbedo = new Color3(0.15, 0.14, 0.13); // Textured matte polymer/hardwood grip
+      gripRoughness = 0.76;
+      gripAccentAlbedo = new Color3(0.38, 0.41, 0.45); // Exposed full tang
+      gripAccentMetallic = 0.84;
+      gripAccentRoughness = 0.36;
+      hardwareAlbedo = new Color3(0.76, 0.62, 0.28); // Heavy brass rivets
+      hardwareMetallic = 0.88;
+      hardwareRoughness = 0.28;
+      break;
+
+    case 'meat_cleaver':
+      spineAlbedo = new Color3(0.42, 0.45, 0.49); // Heavy brushed forged stainless
+      spineMetallic = 0.88;
+      spineRoughness = 0.35;
+      bevelAlbedo = new Color3(0.92, 0.95, 0.98); // Distinct razor chopping bevel
+      bevelRoughness = 0.09;
+      gripAlbedo = new Color3(0.36, 0.2, 0.11); // Heavy hardwood scales
+      gripRoughness = 0.6;
+      gripAccentAlbedo = new Color3(0.55, 0.58, 0.62); // Full-tang steel spine
+      gripAccentMetallic = 0.88;
+      gripAccentRoughness = 0.3;
+      hardwareAlbedo = new Color3(0.78, 0.62, 0.26); // Heavy brass rivets & bolster
+      hardwareMetallic = 0.9;
+      hardwareRoughness = 0.25;
+      break;
+
+    case 'hatchet':
+      spineAlbedo = new Color3(0.2, 0.22, 0.25); // Forged dark charcoal axe iron
+      spineMetallic = 0.82;
+      spineRoughness = 0.48;
+      bevelAlbedo = new Color3(0.9, 0.93, 0.97); // Honed bright curved bit
+      bevelRoughness = 0.1;
+      gripAlbedo = new Color3(0.47, 0.29, 0.15); // Curved oiled hickory haft
+      gripRoughness = 0.62;
+      gripAccentAlbedo = new Color3(0.28, 0.16, 0.08); // Darker palm swell stain
+      gripAccentMetallic = 0.02;
+      gripAccentRoughness = 0.68;
+      hardwareAlbedo = new Color3(0.32, 0.34, 0.38); // Forged steel eye wedge
+      hardwareMetallic = 0.86;
+      hardwareRoughness = 0.38;
+      break;
+  }
+
+  const spineSteel = createPBR(
+    `${prefix}_mat_spine_steel`,
+    scene,
+    spineAlbedo,
+    spineMetallic,
+    spineRoughness,
+    new Color3(0.015, 0.018, 0.022),
+    true
+  );
+  const razorBevel = createPBR(
+    `${prefix}_mat_razor_bevel`,
+    scene,
+    bevelAlbedo,
+    0.97,
+    bevelRoughness,
+    new Color3(0.045, 0.052, 0.062),
+    true
+  );
+  const grip = createPBR(`${prefix}_mat_grip`, scene, gripAlbedo, 0.04, gripRoughness);
+  const gripAccent = createPBR(
+    `${prefix}_mat_grip_accent`,
+    scene,
+    gripAccentAlbedo,
+    gripAccentMetallic,
+    gripAccentRoughness
+  );
+  const hardware = createPBR(
+    `${prefix}_mat_hardware`,
+    scene,
+    hardwareAlbedo,
+    hardwareMetallic,
+    hardwareRoughness
+  );
+
+  return {
+    spineSteel,
+    razorBevel,
+    grip,
+    gripAccent,
+    hardware,
+    all: [spineSteel, razorBevel, grip, gripAccent, hardware],
+  };
+}
+
+/**
+ * Builds a multi-facet loft mesh with split vertices along every cross-section crease
+ * so bevel shoulders, ridges (`shinogi`), and spines catch razor-crisp metallic highlights.
+ *
+ * Cross-section points in each station MUST be ordered clockwise when viewed from -Z toward +Z
+ * (`+Y -> +X -> -Y -> -X`) so triangles produce outward-facing normals in Babylon's LH system.
+ */
+function buildSplitFacetLoft(
+  name: string,
+  stations: readonly (readonly Vector3[])[],
+  facetEdgePairs: readonly (readonly [number, number])[],
+  scene: Scene,
+  options?: {
+    capStartRing?: readonly Vector3[];
+    capEndRing?: readonly Vector3[];
+  }
+): Mesh {
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const uvs: number[] = [];
+
+  const stationCount = stations.length;
+  const invStations = stationCount > 1 ? 1 / (stationCount - 1) : 1;
+
+  for (let f = 0; f < facetEdgePairs.length; f++) {
+    const [k0, k1] = facetEdgePairs[f];
+    const baseVertex = positions.length / 3;
+
+    for (let i = 0; i < stationCount; i++) {
+      const p0 = stations[i][k0];
+      const p1 = stations[i][k1];
+      const u = i * invStations;
+      positions.push(p0.x, p0.y, p0.z, p1.x, p1.y, p1.z);
+      uvs.push(u, 0, u, 1);
+    }
+
+    for (let i = 0; i < stationCount - 1; i++) {
+      const v00 = baseVertex + i * 2;
+      const v01 = v00 + 1;
+      const v10 = v00 + 2;
+      const v11 = v00 + 3;
+
+      const a = stations[i][k0];
+      const b = stations[i][k1];
+      const c = stations[i + 1][k1];
+      const d = stations[i + 1][k0];
+
+      // Skip zero-area degenerate triangles at sharp point tips
+      if (Vector3.DistanceSquared(a, b) > 1e-12 || Vector3.DistanceSquared(b, c) > 1e-12) {
+        if (Vector3.DistanceSquared(a, c) > 1e-12) {
+          indices.push(v00, v01, v11);
+        }
+      }
+      if (Vector3.DistanceSquared(a, c) > 1e-12 && Vector3.DistanceSquared(c, d) > 1e-12) {
+        if (Vector3.DistanceSquared(a, d) > 1e-12) {
+          indices.push(v00, v11, v10);
+        }
+      }
+    }
+  }
+
+  // Optional crisp flat start cap (facing -Z)
+  if (options?.capStartRing && options.capStartRing.length >= 3) {
+    appendPlanarCap(positions, indices, uvs, options.capStartRing, false);
+  }
+  // Optional crisp flat end cap (facing +Z)
+  if (options?.capEndRing && options.capEndRing.length >= 3) {
+    appendPlanarCap(positions, indices, uvs, options.capEndRing, true);
+  }
+
+  const normals = new Array<number>(positions.length).fill(0);
+  VertexData.ComputeNormals(positions, indices, normals);
+
+  // Guard against any degenerate vertex leaving a zero-length normal
+  for (let i = 0; i < normals.length; i += 3) {
+    const nx = normals[i];
+    const ny = normals[i + 1];
+    const nz = normals[i + 2];
+    if (nx * nx + ny * ny + nz * nz < 1e-10) {
+      normals[i] = 0;
+      normals[i + 1] = 1;
+      normals[i + 2] = 0;
+    }
+  }
+
+  const mesh = new Mesh(name, scene);
+  const vd = new VertexData();
+  vd.positions = positions;
+  vd.indices = indices;
+  vd.normals = normals;
+  vd.uvs = uvs;
+  vd.applyToMesh(mesh, false);
+  return mesh;
+}
+
+function appendPlanarCap(
+  positions: number[],
+  indices: number[],
+  uvs: number[],
+  ring: readonly Vector3[],
+  facingPlusZ: boolean
+): void {
+  const n = ring.length;
+  let cx = 0;
+  let cy = 0;
+  let cz = 0;
+  for (let i = 0; i < n; i++) {
+    cx += ring[i].x;
+    cy += ring[i].y;
+    cz += ring[i].z;
+  }
+  cx /= n;
+  cy /= n;
+  cz /= n;
+
+  const centerIdx = positions.length / 3;
+  positions.push(cx, cy, cz);
+  uvs.push(0.5, 0.5);
+
+  for (let i = 0; i < n; i++) {
+    positions.push(ring[i].x, ring[i].y, ring[i].z);
+    uvs.push(0.5 + ring[i].x * 10, 0.5 + ring[i].y * 10);
+  }
+
+  for (let i = 0; i < n; i++) {
+    const curr = centerIdx + 1 + i;
+    const next = centerIdx + 1 + ((i + 1) % n);
+    if (facingPlusZ) {
+      indices.push(centerIdx, next, curr);
+    } else {
+      indices.push(centerIdx, curr, next);
+    }
+  }
+}
+
+/**
+ * Builds a smooth watertight organic loft (for curved handles, oval grips, contoured scales)
+ * with closed endcaps at both ends. Rings are ordered CW in XY when looking from -Z toward +Z.
+ */
+function buildSmoothClosedLoft(
+  name: string,
+  rings: readonly (readonly Vector3[])[],
+  scene: Scene
+): Mesh {
+  const ringCount = rings.length;
+  const segCount = rings[0].length;
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const uvs: number[] = [];
+
+  for (let i = 0; i < ringCount; i++) {
+    const u = ringCount > 1 ? i / (ringCount - 1) : 0;
+    for (let j = 0; j < segCount; j++) {
+      const p = rings[i][j];
+      positions.push(p.x, p.y, p.z);
+      uvs.push(u, j / segCount);
+    }
+  }
+
+  for (let i = 0; i < ringCount - 1; i++) {
+    const row0 = i * segCount;
+    const row1 = (i + 1) * segCount;
+    for (let j = 0; j < segCount; j++) {
+      const jNext = (j + 1) % segCount;
+      const v00 = row0 + j;
+      const v01 = row0 + jNext;
+      const v10 = row1 + j;
+      const v11 = row1 + jNext;
+      indices.push(v00, v01, v11, v00, v11, v10);
+    }
+  }
+
+  appendPlanarCap(positions, indices, uvs, rings[0], false);
+  appendPlanarCap(positions, indices, uvs, rings[ringCount - 1], true);
+
+  const normals = new Array<number>(positions.length).fill(0);
+  VertexData.ComputeNormals(positions, indices, normals);
+
+  const mesh = new Mesh(name, scene);
+  const vd = new VertexData();
+  vd.positions = positions;
+  vd.indices = indices;
+  vd.normals = normals;
+  vd.uvs = uvs;
+  vd.applyToMesh(mesh, false);
+  return mesh;
+}
+
+/**
+ * Helper to generate a CW elliptical ring in XY at z with center `(0, centerY, z)`.
+ * Ordered CW from `+Y -> +X -> -Y -> -X` (matches Babylon LH outward normals).
+ */
+function createOvalRing(
+  z: number,
+  centerY: number,
+  rx: number,
+  ry: number,
+  segments: number,
+  superEllipsePower = 1.0
+): Vector3[] {
+  const ring: Vector3[] = [];
+  for (let j = 0; j < segments; j++) {
+    const a = (j / segments) * Math.PI * 2;
+    const rawSin = Math.sin(a);
+    const rawCos = Math.cos(a);
+    const sx = Math.sign(rawSin) * Math.pow(Math.abs(rawSin), superEllipsePower);
+    const cy = Math.sign(rawCos) * Math.pow(Math.abs(rawCos), superEllipsePower);
+    ring.push(new Vector3(sx * rx, centerY + cy * ry, z));
+  }
+  return ring;
+}
+
+function addRivetPins(
+  ctx: BuildContext,
+  zPositions: readonly number[],
+  yCenter: number,
+  halfHandleX: number,
+  radius: number,
+  material: Material
+): void {
+  for (let i = 0; i < zPositions.length; i++) {
+    const pin = MeshBuilder.CreateCylinder(
+      `${ctx.prefix}_rivet_${i}`,
+      { height: halfHandleX * 2 + 0.0014, diameter: radius * 2, tessellation: 12 },
+      ctx.scene
+    );
+    pin.rotation.z = Math.PI / 2;
+    pin.position.set(0, yCenter, zPositions[i]);
+    attachPart(pin, material, ctx);
+  }
+}
+
+// ============================================================================
+// 1. KATANA — Shinogi-zukuri curved blade, kissaki tip, habaki, tsuba, tsuka
+// ============================================================================
+function buildKatana(ctx: BuildContext, bladeLen: number): void {
+  const baseWidth = 0.0315;
+  const baseHalfT = 0.0036;
+  const soriPeak = Math.min(0.028, bladeLen * 0.036); // Authentic upward curve toward +Y
+
+  const stations: Vector3[][] = [];
+  const steps = 26;
+
+  // Cross-section indices (8 points CW):
+  // 0: muneRidge (0, spineY + gable)
+  // 1: spineR (+spineT, spineY)
+  // 2: shinogiR (+ridgeT, shinogiY)
+  // 3: bevelR (+bevelT, bevelY)
+  // 4: edge (0, edgeY)  <-- -Y cutting edge (ha)
+  // 5: bevelL (-bevelT, bevelY)
+  // 6: shinogiL (-ridgeT, shinogiY)
+  // 7: spineL (-spineT, spineY)
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps; // 0 = habaki base (z=0), 1 = kissaki tip (z=bladeLen)
+    const z = u * bladeLen;
+    const soriY = soriPeak * u * u;
+
+    // Gentle distal width taper up to yokote (u = 0.90), then sweeping kissaki fukura curve to point
+    const isTip = u > 0.9;
+    const tipU = isTip ? (u - 0.9) / 0.1 : 0;
+    const widthScale = isTip
+      ? Math.max(0.004, (1 - 0.14 * 0.9) * Math.pow(1 - tipU, 0.85))
+      : 1 - 0.14 * u;
+
+    const localW = baseWidth * widthScale;
+    const thickScale = isTip
+      ? Math.max(0.04, (1 - 0.34 * 0.9) * (1 - tipU * 0.94))
+      : 1 - 0.34 * u;
+
+    const spineY = soriY + baseWidth * 0.48 * (1 - 0.12 * u);
+    const edgeY = spineY - localW;
+    const shinogiY = spineY - localW * (isTip ? 0.32 + 0.15 * tipU : 0.32);
+    const bevelY = edgeY + localW * (isTip ? 0.14 * (1 - tipU * 0.7) : 0.14);
+
+    const ridgeHalfT = baseHalfT * thickScale;
+    const spineHalfT = ridgeHalfT * 0.76;
+    const bevelHalfT = ridgeHalfT * 0.34;
+    const gableLift = ridgeHalfT * 0.42;
+
+    stations.push([
+      new Vector3(0, spineY + gableLift, z),
+      new Vector3(spineHalfT, spineY, z),
+      new Vector3(ridgeHalfT, shinogiY, z),
+      new Vector3(bevelHalfT, bevelY, z),
+      new Vector3(0, edgeY, z),
+      new Vector3(-bevelHalfT, bevelY, z),
+      new Vector3(-ridgeHalfT, shinogiY, z),
+      new Vector3(-spineHalfT, spineY, z),
+    ]);
+  }
+
+  // Spine + shinogi-ji + ji flats (brushed satin folded steel)
+  const bodyMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_body`,
+    stations,
+    [
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [5, 6],
+      [6, 7],
+      [7, 0],
+    ],
+    ctx.scene,
+    { capStartRing: stations[0] }
+  );
+  attachPart(bodyMesh, ctx.mats.spineSteel, ctx);
+
+  // High-gloss honed razor bevel edge (ha)
+  const bevelMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_bevel`,
+    stations,
+    [
+      [3, 4],
+      [4, 5],
+    ],
+    ctx.scene
+  );
+  attachPart(bevelMesh, ctx.mats.razorBevel, ctx);
+
+  // Brass habaki collar hugging the blade base (z = 0 .. 0.025)
+  const habakiStations: Vector3[][] = [];
+  for (let i = 0; i <= 2; i++) {
+    const z = i * 0.0125;
+    const pad = i === 0 ? 0.0018 : i === 1 ? 0.0014 : 0.0008;
+    const topY = baseWidth * 0.48 + pad * 1.4;
+    const botY = -baseWidth * 0.52 - pad * 0.8;
+    const hx = baseHalfT + pad;
+    habakiStations.push([
+      new Vector3(0, topY + 0.0012, z),
+      new Vector3(hx, topY - 0.001, z),
+      new Vector3(hx * 0.92, botY + 0.004, z),
+      new Vector3(0, botY, z),
+      new Vector3(-hx * 0.92, botY + 0.004, z),
+      new Vector3(-hx, topY - 0.001, z),
+    ]);
+  }
+  const habaki = buildSplitFacetLoft(
+    `${ctx.prefix}_habaki`,
+    habakiStations,
+    [
+      [0, 1],
+      [1, 2],
+      [2, 3],
+      [3, 4],
+      [4, 5],
+      [5, 0],
+    ],
+    ctx.scene,
+    { capStartRing: habakiStations[0], capEndRing: habakiStations[2] }
+  );
+  attachPart(habaki, ctx.mats.hardware, ctx);
+
+  // Twin brass seppa spacers flanking tsuba
+  for (const offsetZ of [-0.0018, -0.0098]) {
+    const seppa = MeshBuilder.CreateCylinder(
+      `${ctx.prefix}_seppa_${offsetZ > -0.005 ? 'f' : 'b'}`,
+      { height: 0.0022, diameter: 0.036, tessellation: 18 },
+      ctx.scene
+    );
+    seppa.rotation.x = Math.PI / 2;
+    seppa.scaling.set(0.66, 1, 1.08);
+    seppa.position.set(0, 0, offsetZ);
+    attachPart(seppa, ctx.mats.hardware, ctx);
+  }
+
+  // Sculpted oval tsuba guard (dark iron body + raised brass rim ring)
+  const tsubaPlate = MeshBuilder.CreateCylinder(
+    `${ctx.prefix}_tsuba_plate`,
+    { height: 0.0046, diameter: 0.072, tessellation: 24 },
+    ctx.scene
+  );
+  tsubaPlate.rotation.x = Math.PI / 2;
+  tsubaPlate.scaling.set(0.92, 1, 1.08);
+  tsubaPlate.position.set(0, 0, -0.0058);
+  attachPart(tsubaPlate, ctx.mats.spineSteel, ctx);
+
+  const tsubaRim = MeshBuilder.CreateTorus(
+    `${ctx.prefix}_tsuba_rim`,
+    { diameter: 0.071, thickness: 0.0054, tessellation: 24 },
+    ctx.scene
+  );
+  tsubaRim.rotation.x = Math.PI / 2;
+  tsubaRim.scaling.set(0.92, 1, 1.08);
+  tsubaRim.position.set(0, 0, -0.0058);
+  attachPart(tsubaRim, ctx.mats.hardware, ctx);
+
+  // Brass fuchi collar behind tsuba
+  const fuchi = MeshBuilder.CreateCylinder(
+    `${ctx.prefix}_fuchi`,
+    { height: 0.014, diameter: 0.032, tessellation: 16 },
+    ctx.scene
+  );
+  fuchi.rotation.x = Math.PI / 2;
+  fuchi.scaling.set(0.68, 1, 1.12);
+  fuchi.position.set(0, 0, -0.018);
+  attachPart(fuchi, ctx.mats.hardware, ctx);
+
+  // Wrapped tsuka handle extending along -Z (subtly continuing sori curve!)
+  const tsukaLen = clamp(bladeLen * 0.37, 0.2, 0.28);
+  const tsukaStartZ = -0.024;
+  const tsukaEndZ = tsukaStartZ - tsukaLen;
+
+  // Inner pale samegawa (rayskin) oval core
+  const coreRings: Vector3[][] = [];
+  for (let i = 0; i <= 10; i++) {
+    const u = i / 10;
+    const z = tsukaEndZ + u * tsukaLen; // build from butt (-Z) toward fuchi (+Z) for CW outward winding
+    const fromGuard = 1 - u;
+    const curveY = 0.008 * fromGuard * fromGuard;
+    const waist = 1 - 0.07 * Math.sin(fromGuard * Math.PI);
+    coreRings.push(createOvalRing(z, curveY, 0.01 * waist, 0.0168 * waist, 14, 0.92));
+  }
+  const samegawaCore = buildSmoothClosedLoft(`${ctx.prefix}_tsuka_core`, coreRings, ctx.scene);
+  attachPart(samegawaCore, ctx.mats.gripAccent, ctx);
+
+  // Alternating diamond tsuka-ito cord wrap bands
+  const wrapCount = 13;
+  for (let w = 0; w < wrapCount; w++) {
+    const frac = (w + 0.5) / wrapCount;
+    const z = tsukaStartZ - frac * tsukaLen;
+    const curveY = 0.008 * frac * frac;
+    const waist = 1 - 0.07 * Math.sin(frac * Math.PI);
+    const band = MeshBuilder.CreateTorus(
+      `${ctx.prefix}_tsuka_wrap_${w}`,
+      { diameter: 0.032 * waist, thickness: 0.0046, tessellation: 14 },
+      ctx.scene
+    );
+    band.rotation.x = Math.PI / 2 + (w % 2 === 0 ? 0.24 : -0.24);
+    band.scaling.set(0.69, 1.0, 1.08);
+    band.position.set(0, curveY, z);
+    attachPart(band, ctx.mats.grip, ctx);
+  }
+
+  // Sculpted brass kashira pommel cap at butt end
+  const kashira = MeshBuilder.CreateSphere(
+    `${ctx.prefix}_kashira`,
+    { diameterX: 0.022, diameterY: 0.035, diameterZ: 0.022, segments: 12 },
+    ctx.scene
+  );
+  kashira.position.set(0, 0.008, tsukaEndZ - 0.004);
+  attachPart(kashira, ctx.mats.hardware, ctx);
+}
+
+// ============================================================================
+// 2. CHEF KNIFE — Tapered triangular spine, forged bolster, sharp belly, riveted grip
+// ============================================================================
+function buildChefKnife(ctx: BuildContext, bladeLen: number): void {
+  const heelHeight = 0.046;
+  const baseHalfT = 0.00145;
+  const spineBaseY = 0.011; // Spine sits slightly above grip centerline; tall heel drops into -Y!
+
+  const stations: Vector3[][] = [];
+  const steps = 20;
+
+  // 6-point CW single-bevel chef cross-section:
+  // 0: spineR, 1: bevelR, 2: edge (-Y), 3: bevelL, 4: spineL, 5: spineTop
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const z = u * bladeLen;
+
+    // Straight spine dropping gently near tip
+    const spineY = spineBaseY - 0.007 * Math.pow(u, 2.4);
+    // Tall heel sweeping smoothly upward along a classic French/Gyuto belly curve to fine tip
+    const edgeY = spineBaseY - heelHeight + heelHeight * Math.pow(u, 1.38);
+    const localH = Math.max(0.0005, spineY - edgeY);
+    const bevelY = edgeY + Math.min(0.0055, localH * 0.22);
+
+    // Full distal taper from forged bolster to razor tip
+    const halfSpineT = Math.max(0.00018, baseHalfT * (1 - 0.86 * Math.pow(u, 0.8)));
+    const halfBevelT = Math.max(0.0001, halfSpineT * 0.34);
+
+    stations.push([
+      new Vector3(halfSpineT, spineY, z),
+      new Vector3(halfBevelT, bevelY, z),
+      new Vector3(0, edgeY, z),
+      new Vector3(-halfBevelT, bevelY, z),
+      new Vector3(-halfSpineT, spineY, z),
+    ]);
+  }
+
+  const bodyMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_body`,
+    stations,
+    [
+      [4, 0], // Flat crisp spine top
+      [0, 1], // Right flat grind
+      [3, 4], // Left flat grind
+    ],
+    ctx.scene,
+    { capStartRing: stations[0] }
+  );
+  attachPart(bodyMesh, ctx.mats.spineSteel, ctx);
+
+  const bevelMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_bevel`,
+    stations,
+    [
+      [1, 2],
+      [2, 3],
+    ],
+    ctx.scene
+  );
+  attachPart(bevelMesh, ctx.mats.razorBevel, ctx);
+
+  // Forged integral steel bolster bridging heel into handle
+  const bolsterRings: Vector3[][] = [
+    createOvalRing(-0.018, 0.001, 0.0095, 0.0125, 12, 0.85),
+    createOvalRing(-0.006, 0.002, 0.0072, 0.0145, 12, 0.85),
+    createOvalRing(0.005, 0.003, 0.0032, 0.0135, 12, 0.85),
+  ];
+  const bolster = buildSmoothClosedLoft(`${ctx.prefix}_bolster`, bolsterRings, ctx.scene);
+  attachPart(bolster, ctx.mats.hardware, ctx);
+
+  // Ergonomic contoured handle (-Z) with curved palm swell & butt hook
+  const handleLen = 0.128;
+  const handleRings: Vector3[][] = [];
+  for (let i = 0; i <= 12; i++) {
+    const u = i / 12; // 0 = butt, 1 = bolster
+    const z = -0.016 - (1 - u) * handleLen;
+    const fromBolster = 1 - u;
+    const yOff = -0.005 * Math.sin(fromBolster * Math.PI * 0.85) - 0.003 * Math.pow(fromBolster, 2);
+    const rx = 0.0098 + 0.0018 * Math.sin(fromBolster * Math.PI);
+    const ry = 0.0122 + 0.0032 * Math.sin(fromBolster * Math.PI * 0.9) + 0.002 * Math.pow(fromBolster, 3);
+    handleRings.push(createOvalRing(z, yOff, rx, ry, 14, 0.78));
+  }
+  const handle = buildSmoothClosedLoft(`${ctx.prefix}_handle`, handleRings, ctx.scene);
+  attachPart(handle, ctx.mats.grip, ctx);
+
+  // Visible brushed full-tang steel spine strip
+  const tangStrip = MeshBuilder.CreateBox(
+    `${ctx.prefix}_full_tang`,
+    { width: 0.0032, height: 0.027, depth: handleLen * 0.94 },
+    ctx.scene
+  );
+  tangStrip.position.set(0, -0.003, -0.016 - handleLen * 0.49);
+  attachPart(tangStrip, ctx.mats.gripAccent, ctx);
+
+  // 3 stainless steel rivets
+  addRivetPins(
+    ctx,
+    [-0.042, -0.078, -0.114],
+    -0.004,
+    0.0112,
+    0.003,
+    ctx.mats.gripAccent
+  );
+}
+
+// ============================================================================
+// 3. COMBAT KNIFE — Clip-point, fuller groove, serrated spine, double guard, ribbed grip
+// ============================================================================
+function buildCombatKnife(ctx: BuildContext, bladeLen: number): void {
+  const bladeW = 0.033;
+  const baseHalfT = 0.0027;
+
+  const stations: Vector3[][] = [];
+  const steps = 22;
+
+  // 10-point CW cross-section with recessed fuller channel on both ±X flats:
+  // 0: spineR, 1: fullerTopR, 2: fullerDeepR, 3: fullerBotR, 4: bevelR,
+  // 5: edge (-Y),
+  // 6: bevelL, 7: fullerBotL, 8: fullerDeepL, 9: fullerTopL, 10: spineL
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const z = u * bladeLen;
+
+    // Clip-point spine drops steeply into a concave clipped swedge over final 30%
+    let spineY = bladeW * 0.46;
+    if (u > 0.68) {
+      const clipU = (u - 0.68) / 0.32;
+      const concaveDrop = Math.pow(clipU, 1.35);
+      spineY = bladeW * (0.46 - 0.5 * concaveDrop);
+    }
+
+    // Straight cutting edge curving smoothly up to meet clip point
+    let edgeY = -bladeW * 0.54;
+    if (u > 0.62) {
+      const bellyU = (u - 0.62) / 0.38;
+      edgeY = bladeW * (-0.54 + 0.5 * Math.pow(bellyU, 1.55));
+    }
+
+    const localH = Math.max(0.0006, spineY - edgeY);
+    const bevelY = edgeY + Math.min(0.0068, localH * 0.3);
+
+    // Recessed fuller groove runs between u = 0.14 and u = 0.66
+    const fullerMask =
+      smoothstep(0.11, 0.19, u) * (1 - smoothstep(0.6, 0.69, u));
+
+    const halfT = Math.max(0.00025, baseHalfT * (1 - 0.72 * Math.pow(u, 1.45)));
+    const spineHalfT = u > 0.72 ? halfT * (1 - 0.65 * ((u - 0.72) / 0.28)) : halfT;
+    const fullerDepth = halfT * (1 - 0.42 * fullerMask);
+    const bevelHalfT = halfT * 0.38;
+
+    const fullerTopY = spineY - localH * 0.18;
+    const fullerMidY = spineY - localH * 0.31;
+    const fullerBotY = spineY - localH * 0.44;
+
+    stations.push([
+      new Vector3(spineHalfT, spineY, z),
+      new Vector3(halfT, fullerTopY, z),
+      new Vector3(fullerDepth, fullerMidY, z),
+      new Vector3(halfT, fullerBotY, z),
+      new Vector3(bevelHalfT, bevelY, z),
+      new Vector3(0, edgeY, z),
+      new Vector3(-bevelHalfT, bevelY, z),
+      new Vector3(-halfT, fullerBotY, z),
+      new Vector3(-fullerDepth, fullerMidY, z),
+      new Vector3(-halfT, fullerTopY, z),
+      new Vector3(-spineHalfT, spineY, z),
+    ]);
+  }
+
+  // Main black-oxide tactical flats & spine
+  const bodyMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_body`,
+    stations,
+    [
+      [10, 0], // Spine top
+      [0, 1],
+      [3, 4],
+      [6, 7],
+      [9, 10],
+    ],
+    ctx.scene,
+    { capStartRing: stations[0] }
+  );
+  attachPart(bodyMesh, ctx.mats.spineSteel, ctx);
+
+  // Dark recessed fuller groove facets on ±X
+  const fullerMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_fuller`,
+    stations,
+    [
+      [1, 2],
+      [2, 3],
+      [7, 8],
+      [8, 9],
+    ],
+    ctx.scene
+  );
+  attachPart(fullerMesh, ctx.mats.gripAccent, ctx);
+
+  // High-gloss honed razor bevel edge (-Y)
+  const bevelMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_bevel`,
+    stations,
+    [
+      [4, 5],
+      [5, 6],
+    ],
+    ctx.scene
+  );
+  attachPart(bevelMesh, ctx.mats.razorBevel, ctx);
+
+  // Serrated sawback spine teeth along rear-mid spine (+Y)
+  const toothCount = 8;
+  const toothStartZ = bladeLen * 0.14;
+  const toothSpanZ = bladeLen * 0.36;
+  const toothPitch = toothSpanZ / toothCount;
+  const spineTopY = bladeW * 0.46;
+
+  for (let t = 0; t < toothCount; t++) {
+    const z0 = toothStartZ + t * toothPitch;
+    const zMid = z0 + toothPitch * 0.62;
+    const z1 = z0 + toothPitch * 0.92;
+    const toothH = 0.0036;
+    const toothHalfX = baseHalfT * 0.72;
+
+    const toothStations: Vector3[][] = [
+      [
+        new Vector3(toothHalfX, spineTopY - 0.0006, z0),
+        new Vector3(-toothHalfX, spineTopY - 0.0006, z0),
+        new Vector3(0, spineTopY - 0.0006, z0),
+      ],
+      [
+        new Vector3(toothHalfX * 0.55, spineTopY + toothH, zMid),
+        new Vector3(-toothHalfX * 0.55, spineTopY + toothH, zMid),
+        new Vector3(0, spineTopY - 0.0006, zMid),
+      ],
+      [
+        new Vector3(toothHalfX, spineTopY - 0.0006, z1),
+        new Vector3(-toothHalfX, spineTopY - 0.0006, z1),
+        new Vector3(0, spineTopY - 0.0006, z1),
+      ],
+    ];
+    const toothMesh = buildSplitFacetLoft(
+      `${ctx.prefix}_serration_${t}`,
+      toothStations,
+      [
+        [1, 0],
+        [0, 2],
+        [2, 1],
+      ],
+      ctx.scene
+    );
+    attachPart(toothMesh, ctx.mats.spineSteel, ctx);
+  }
+
+  // Double tactical crossguard (swept upper & lower quillons)
+  const guardCore = MeshBuilder.CreateBox(
+    `${ctx.prefix}_guard_core`,
+    { width: 0.022, height: 0.064, depth: 0.008 },
+    ctx.scene
+  );
+  guardCore.position.set(0, -0.001, -0.004);
+  attachPart(guardCore, ctx.mats.hardware, ctx);
+
+  for (const sign of [1, -1]) {
+    const quillon = MeshBuilder.CreateBox(
+      `${ctx.prefix}_guard_tip_${sign > 0 ? 'top' : 'bot'}`,
+      { width: 0.018, height: 0.012, depth: 0.009 },
+      ctx.scene
+    );
+    quillon.position.set(0, sign * 0.032, 0.001);
+    quillon.rotation.x = sign * 0.35;
+    attachPart(quillon, ctx.mats.hardware, ctx);
+  }
+
+  // Ribbed oval tactical rubberized grip (-Z)
+  const gripLen = 0.122;
+  const gripRings: Vector3[][] = [];
+  const gripSamples = 28;
+  for (let i = 0; i <= gripSamples; i++) {
+    const u = i / gripSamples; // 0 = pommel end, 1 = guard
+    const z = -0.008 - (1 - u) * gripLen;
+    const swell = 1 + 0.14 * Math.sin(u * Math.PI);
+    // 6 crisp ergonomic rib grooves
+    const ribWave = u > 0.1 && u < 0.9 ? Math.sin((u - 0.1) / 0.8 * Math.PI * 12) : 0;
+    const ribMod = 1 + 0.055 * ribWave;
+    gripRings.push(createOvalRing(z, -0.001, 0.0115 * swell * ribMod, 0.0155 * swell * ribMod, 16, 0.86));
+  }
+  const gripMesh = buildSmoothClosedLoft(`${ctx.prefix}_tactical_grip`, gripRings, ctx.scene);
+  attachPart(gripMesh, ctx.mats.grip, ctx);
+
+  // Heavy beveled steel pommel cap + lanyard ring
+  const pommel = MeshBuilder.CreateCylinder(
+    `${ctx.prefix}_pommel`,
+    { height: 0.016, diameterTop: 0.024, diameterBottom: 0.029, tessellation: 16 },
+    ctx.scene
+  );
+  pommel.rotation.x = Math.PI / 2;
+  pommel.scaling.set(0.84, 1, 1.06);
+  pommel.position.set(0, -0.001, -0.008 - gripLen - 0.008);
+  attachPart(pommel, ctx.mats.hardware, ctx);
+
+  const lanyardLoop = MeshBuilder.CreateTorus(
+    `${ctx.prefix}_lanyard_ring`,
+    { diameter: 0.012, thickness: 0.0032, tessellation: 14 },
+    ctx.scene
+  );
+  lanyardLoop.rotation.y = Math.PI / 2;
+  lanyardLoop.position.set(0, -0.001, -0.008 - gripLen - 0.019);
+  attachPart(lanyardLoop, ctx.mats.hardware, ctx);
+}
+
+// ============================================================================
+// 4. DAGGER — Symmetrical diamond cross-section double-edged stiletto, curved guard, weighted pommel
+// ============================================================================
+function buildDagger(ctx: BuildContext, bladeLen: number): void {
+  const maxHalfW = 0.0125;
+  const maxHalfT = 0.0032;
+
+  const stations: Vector3[][] = [];
+  const steps = 20;
+
+  // 8-point symmetrical CW diamond cross-section with crisp central median ridge & dual razor bevels:
+  // 0: topEdge (+Y), 1: topBevelR, 2: medianRidgeR (+X), 3: botBevelR,
+  // 4: botEdge (-Y), 5: botBevelL, 6: medianRidgeL (-X), 7: topBevelL
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const z = u * bladeLen;
+
+    // Slight ricasso shoulder near z=0, then graceful continuous diamond taper to needle point
+    const widthScale =
+      u < 0.08
+        ? 0.88 + 0.12 * (u / 0.08)
+        : Math.max(0.003, Math.pow(1 - (u - 0.08) / 0.92, 0.86));
+    const thickScale = Math.max(0.02, Math.pow(1 - u, 0.72));
+
+    const hw = maxHalfW * widthScale;
+    const ht = maxHalfT * thickScale;
+    const bevelW = hw * 0.76;
+    const bevelT = ht * 0.28;
+
+    stations.push([
+      new Vector3(0, hw, z),
+      new Vector3(bevelT, bevelW, z),
+      new Vector3(ht, 0, z),
+      new Vector3(bevelT, -bevelW, z),
+      new Vector3(0, -hw, z),
+      new Vector3(-bevelT, -bevelW, z),
+      new Vector3(-ht, 0, z),
+      new Vector3(-bevelT, bevelW, z),
+    ]);
+  }
+
+  // Central diamond facets meeting at crisp median ridge
+  const bodyMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_body`,
+    stations,
+    [
+      [1, 2],
+      [2, 3],
+      [5, 6],
+      [6, 7],
+    ],
+    ctx.scene,
+    { capStartRing: stations[0] }
+  );
+  attachPart(bodyMesh, ctx.mats.spineSteel, ctx);
+
+  // Dual high-gloss honed razor bevels (both -Y and +Y edges!)
+  const bevelMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_bevel`,
+    stations,
+    [
+      [3, 4],
+      [4, 5],
+      [7, 0],
+      [0, 1],
+    ],
+    ctx.scene
+  );
+  attachPart(bevelMesh, ctx.mats.razorBevel, ctx);
+
+  // Curved brass crossguard sweeping gracefully forward toward blade
+  const guardRings: Vector3[][] = [];
+  const guardSteps = 14;
+  for (let i = 0; i <= guardSteps; i++) {
+    const t = (i / guardSteps) * 2 - 1; // -1 (bottom quillon) .. +1 (top quillon)
+    const y = t * 0.036;
+    const zCurve = -0.003 + 0.011 * t * t; // Forward curved sweep
+    const rx = 0.0085 - 0.003 * Math.abs(t) + 0.0022 * Math.pow(Math.abs(t), 4);
+    const rz = 0.0042 + 0.0018 * Math.pow(Math.abs(t), 4);
+    const ring: Vector3[] = [];
+    for (let j = 0; j < 10; j++) {
+      const a = (j / 10) * Math.PI * 2;
+      ring.push(new Vector3(Math.cos(a) * rx, y, zCurve + Math.sin(a) * rz));
+    }
+    guardRings.push(ring);
+  }
+  const guardMesh = buildSmoothClosedLoft(`${ctx.prefix}_crossguard`, guardRings, ctx.scene);
+  attachPart(guardMesh, ctx.mats.hardware, ctx);
+
+  // Waisted ergonomic spindle grip (-Z) with brass accent wire rings
+  const gripLen = 0.114;
+  const gripRings: Vector3[][] = [];
+  for (let i = 0; i <= 16; i++) {
+    const u = i / 16; // 0 = pommel, 1 = guard
+    const z = -0.006 - (1 - u) * gripLen;
+    // Classic Fairbairn-Sykes cigar swell in center tapering near guard & pommel
+    const profile = 0.72 + 0.34 * Math.sin(u * Math.PI);
+    gripRings.push(createOvalRing(z, 0, 0.0096 * profile, 0.0112 * profile, 16, 0.96));
+  }
+  const gripMesh = buildSmoothClosedLoft(`${ctx.prefix}_spindle_grip`, gripRings, ctx.scene);
+  attachPart(gripMesh, ctx.mats.grip, ctx);
+
+  for (let r = 0; r < 5; r++) {
+    const frac = 0.18 + r * 0.16;
+    const z = -0.006 - frac * gripLen;
+    const profile = 0.72 + 0.34 * Math.sin(frac * Math.PI);
+    const band = MeshBuilder.CreateTorus(
+      `${ctx.prefix}_grip_ring_${r}`,
+      { diameter: 0.021 * profile, thickness: 0.0022, tessellation: 16 },
+      ctx.scene
+    );
+    band.rotation.x = Math.PI / 2;
+    band.scaling.set(0.88, 1, 1.04);
+    band.position.set(0, 0, z);
+    attachPart(band, ctx.mats.gripAccent, ctx);
+  }
+
+  // Weighted faceted teardrop pommel
+  const pommel = MeshBuilder.CreateSphere(
+    `${ctx.prefix}_weighted_pommel`,
+    { diameterX: 0.022, diameterY: 0.024, diameterZ: 0.028, segments: 12 },
+    ctx.scene
+  );
+  pommel.position.set(0, 0, -0.006 - gripLen - 0.012);
+  attachPart(pommel, ctx.mats.hardware, ctx);
+
+  const pommelNut = MeshBuilder.CreateSphere(
+    `${ctx.prefix}_pommel_finial`,
+    { diameter: 0.009, segments: 8 },
+    ctx.scene
+  );
+  pommelNut.position.set(0, 0, -0.006 - gripLen - 0.027);
+  attachPart(pommelNut, ctx.mats.hardware, ctx);
+}
+
+// ============================================================================
+// 5. POCKET KNIFE — Slim drop-point blade, thumb stud, pivot bolster, contoured scales
+// ============================================================================
+function buildPocketKnife(ctx: BuildContext, bladeLen: number): void {
+  const bladeW = 0.0185;
+  const baseHalfT = 0.0014;
+
+  const stations: Vector3[][] = [];
+  const steps = 18;
+
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const z = u * bladeLen;
+
+    // Drop-point spine: gentle convex drop over final 42%
+    const dropFrac = smoothstep(0.55, 1.0, u);
+    const spineY = bladeW * (0.46 - 0.44 * Math.pow(dropFrac, 1.45));
+
+    // Gently swept belly edge (-Y) meeting dropped tip
+    const bellyFrac = smoothstep(0.5, 1.0, u);
+    const edgeY = bladeW * (-0.54 + 0.56 * Math.pow(bellyFrac, 1.55));
+
+    const localH = Math.max(0.0004, spineY - edgeY);
+    const bevelY = edgeY + Math.min(0.0038, localH * 0.25);
+    const halfT = Math.max(0.00016, baseHalfT * (1 - 0.8 * Math.pow(u, 1.2)));
+    const bevelHalfT = halfT * 0.34;
+
+    stations.push([
+      new Vector3(halfT, spineY, z),
+      new Vector3(bevelHalfT, bevelY, z),
+      new Vector3(0, edgeY, z),
+      new Vector3(-bevelHalfT, bevelY, z),
+      new Vector3(-halfT, spineY, z),
+    ]);
+  }
+
+  const bodyMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_body`,
+    stations,
+    [
+      [4, 0],
+      [0, 1],
+      [3, 4],
+    ],
+    ctx.scene,
+    { capStartRing: stations[0] }
+  );
+  attachPart(bodyMesh, ctx.mats.spineSteel, ctx);
+
+  const bevelMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_bevel`,
+    stations,
+    [
+      [1, 2],
+      [2, 3],
+    ],
+    ctx.scene
+  );
+  attachPart(bevelMesh, ctx.mats.razorBevel, ctx);
+
+  // Dual machined knurled thumb stud near spine/ricasso
+  const thumbStud = MeshBuilder.CreateCylinder(
+    `${ctx.prefix}_thumb_stud`,
+    { height: 0.011, diameter: 0.0046, tessellation: 12 },
+    ctx.scene
+  );
+  thumbStud.rotation.z = Math.PI / 2;
+  thumbStud.position.set(0, bladeW * 0.24, Math.min(0.018, bladeLen * 0.22));
+  attachPart(thumbStud, ctx.mats.hardware, ctx);
+
+  // Brushed metallic pivot bolster + flush pivot screw at z = -0.012 .. +0.003
+  const bolsterRings: Vector3[][] = [
+    createOvalRing(-0.022, 0, 0.0068, 0.0118, 12, 0.68),
+    createOvalRing(-0.006, 0, 0.0072, 0.0122, 12, 0.68),
+    createOvalRing(0.004, 0, 0.0052, 0.0102, 12, 0.68),
+  ];
+  const bolster = buildSmoothClosedLoft(`${ctx.prefix}_pivot_bolster`, bolsterRings, ctx.scene);
+  attachPart(bolster, ctx.mats.hardware, ctx);
+
+  const pivotScrew = MeshBuilder.CreateCylinder(
+    `${ctx.prefix}_pivot_screw`,
+    { height: 0.0156, diameter: 0.0068, tessellation: 14 },
+    ctx.scene
+  );
+  pivotScrew.rotation.z = Math.PI / 2;
+  pivotScrew.position.set(0, 0, -0.008);
+  attachPart(pivotScrew, ctx.mats.gripAccent, ctx);
+
+  // Contoured folding handle scales (-Z) with ergonomic finger choil
+  const handleLen = 0.088;
+  const scaleRings: Vector3[][] = [];
+  for (let i = 0; i <= 12; i++) {
+    const u = i / 12; // 0 = butt, 1 = bolster
+    const z = -0.021 - (1 - u) * handleLen;
+    const fromBolster = 1 - u;
+    const fingerNotch = -0.0022 * Math.exp(-Math.pow((fromBolster - 0.16) / 0.11, 2));
+    const buttTaper = 1 - 0.18 * Math.pow(fromBolster, 3);
+    const rx = 0.0072 * (0.94 + 0.08 * Math.sin(fromBolster * Math.PI)) * buttTaper;
+    const ry = (0.0118 + fingerNotch) * buttTaper;
+    scaleRings.push(createOvalRing(z, fingerNotch * 0.5, rx, ry, 14, 0.66));
+  }
+  const scales = buildSmoothClosedLoft(`${ctx.prefix}_handle_scales`, scaleRings, ctx.scene);
+  attachPart(scales, ctx.mats.grip, ctx);
+
+  // Dark metallic folding liner & backspacer visible along spine
+  const liner = MeshBuilder.CreateBox(
+    `${ctx.prefix}_liner_backspacer`,
+    { width: 0.0036, height: 0.021, depth: handleLen * 0.94 },
+    ctx.scene
+  );
+  liner.position.set(0, 0.0005, -0.021 - handleLen * 0.48);
+  attachPart(liner, ctx.mats.gripAccent, ctx);
+
+  // Scale screw pins
+  addRivetPins(ctx, [-0.056, -0.094], 0, 0.0072, 0.002, ctx.mats.hardware);
+}
+
+// ============================================================================
+// 6. ICE PICK — Machined tapered cylindrical steel shaft to needle point, ferrule, fluted wood grip
+// ============================================================================
+function buildIcePick(ctx: BuildContext, bladeLen: number): void {
+  const baseRadius = 0.0024;
+  const shaftSegs = 16;
+
+  // Machined tapered steel shaft transitioning smoothly into a long needle point
+  const shaftRings: Vector3[][] = [];
+  const tipRings: Vector3[][] = [];
+  const splitZ = bladeLen * 0.72;
+
+  for (let i = 0; i <= 6; i++) {
+    const u = i / 6;
+    const z = u * splitZ;
+    const r = baseRadius * (1 - 0.24 * u);
+    shaftRings.push(createOvalRing(z, 0, r, r, shaftSegs, 1.0));
+  }
+  const shaftMesh = buildSmoothClosedLoft(`${ctx.prefix}_steel_shaft`, shaftRings, ctx.scene);
+  attachPart(shaftMesh, ctx.mats.spineSteel, ctx);
+
+  // High-gloss finely honed needle point from splitZ -> bladeLen
+  for (let i = 0; i <= 8; i++) {
+    const u = i / 8;
+    const z = splitZ + u * (bladeLen - splitZ);
+    const r = Math.max(0.00012, baseRadius * 0.76 * Math.pow(1 - u, 1.15));
+    tipRings.push(createOvalRing(z, 0, r, r, shaftSegs, 1.0));
+  }
+  const needleMesh = buildSmoothClosedLoft(`${ctx.prefix}_needle_tip`, tipRings, ctx.scene);
+  attachPart(needleMesh, ctx.mats.razorBevel, ctx);
+
+  // Machined brass ferrule collar with decorative turned ring at z = -0.015 .. +0.003
+  const ferrule = MeshBuilder.CreateCylinder(
+    `${ctx.prefix}_ferrule`,
+    { height: 0.018, diameterTop: 0.0092, diameterBottom: 0.0148, tessellation: 18 },
+    ctx.scene
+  );
+  ferrule.rotation.x = Math.PI / 2;
+  ferrule.position.set(0, 0, -0.006);
+  attachPart(ferrule, ctx.mats.hardware, ctx);
+
+  const ferruleRing = MeshBuilder.CreateTorus(
+    `${ctx.prefix}_ferrule_ring`,
+    { diameter: 0.0142, thickness: 0.002, tessellation: 18 },
+    ctx.scene
+  );
+  ferruleRing.rotation.x = Math.PI / 2;
+  ferruleRing.position.set(0, 0, -0.014);
+  attachPart(ferruleRing, ctx.mats.hardware, ctx);
+
+  // Lathe-turned fluted wooden grip (-Z) with 8 crisp longitudinal flutes
+  const gripLen = 0.098;
+  const fluteCount = 8;
+  const radialSteps = fluteCount * 4;
+  const gripRings: Vector3[][] = [];
+
+  for (let i = 0; i <= 16; i++) {
+    const u = i / 16; // 0 = butt, 1 = ferrule
+    const z = -0.015 - (1 - u) * gripLen;
+    const fromFerrule = 1 - u;
+
+    // Classic ergonomic tear-drop swell tapering at neck, broad at palm
+    const baseR =
+      0.0074 +
+      0.0056 * Math.sin(Math.pow(fromFerrule, 0.75) * Math.PI) +
+      0.002 * Math.sin(fromFerrule * Math.PI * 0.5);
+
+    const fluteDepth =
+      0.0012 * smoothstep(0.1, 0.24, fromFerrule) * (1 - smoothstep(0.78, 0.92, fromFerrule));
+
+    const ring: Vector3[] = [];
+    for (let j = 0; j < radialSteps; j++) {
+      const a = (j / radialSteps) * Math.PI * 2;
+      const fluteWave = Math.cos(a * fluteCount);
+      const r = baseR - fluteDepth * Math.max(0, fluteWave);
+      // CW order: sin(a) -> X, cos(a) -> Y
+      ring.push(new Vector3(Math.sin(a) * r, Math.cos(a) * r, z));
+    }
+    gripRings.push(ring);
+  }
+  const flutedGrip = buildSmoothClosedLoft(`${ctx.prefix}_fluted_wood_grip`, gripRings, ctx.scene);
+  attachPart(flutedGrip, ctx.mats.grip, ctx);
+
+  // Domed brass butt cap
+  const buttCap = MeshBuilder.CreateSphere(
+    `${ctx.prefix}_butt_cap`,
+    { diameterX: 0.0185, diameterY: 0.0185, diameterZ: 0.012, segments: 14 },
+    ctx.scene
+  );
+  buttCap.position.set(0, 0, -0.015 - gripLen - 0.001);
+  attachPart(buttCap, ctx.mats.hardware, ctx);
+}
+
+// ============================================================================
+// 7. BOX CUTTER — Angled snap-off segmented razor blade, ribbed utility casing, slide lock
+// ============================================================================
+function buildBoxCutter(ctx: BuildContext, bladeLen: number): void {
+  const bladeH = 0.018;
+  const halfT = 0.00038; // Authentic ultra-thin 0.76 mm snap-off razor blade
+
+  // Angled snap-off leading edge: -Y razor edge extends all the way to z = +bladeLen,
+  // while +Y spine ends earlier at z = bladeLen - slantOffset (authentic ~59 deg utility tip!)
+  const slantOffset = Math.min(bladeLen * 0.34, bladeH * 0.62);
+  const spineEndZ = Math.max(bladeLen * 0.45, bladeLen - slantOffset);
+
+  const spineY = bladeH * 0.5;
+  const edgeY = -bladeH * 0.5;
+  const bevelY = edgeY + 0.0034;
+
+  // Build snap-off trapezoid blade stations with true diagonal leading edge
+  const stations: Vector3[][] = [
+    // Station 0: blade emerging from metallic nose channel (z = 0)
+    [
+      new Vector3(halfT, spineY, 0),
+      new Vector3(halfT * 0.65, bevelY, 0),
+      new Vector3(0, edgeY, 0),
+      new Vector3(-halfT * 0.65, bevelY, 0),
+      new Vector3(-halfT, spineY, 0),
+    ],
+    // Station 1: upper front corner of trapezoid (spine ends here; edge continues to full bladeLen!)
+    [
+      new Vector3(halfT, spineY, spineEndZ),
+      new Vector3(halfT * 0.65, bevelY, bladeLen - slantOffset * 0.18),
+      new Vector3(0, edgeY, bladeLen),
+      new Vector3(-halfT * 0.65, bevelY, bladeLen - slantOffset * 0.18),
+      new Vector3(-halfT, spineY, spineEndZ),
+    ],
+  ];
+
+  const bladeBody = buildSplitFacetLoft(
+    `${ctx.prefix}_razor_body`,
+    stations,
+    [
+      [4, 0],
+      [0, 1],
+      [3, 4],
+    ],
+    ctx.scene,
+    { capStartRing: stations[0], capEndRing: stations[1] }
+  );
+  attachPart(bladeBody, ctx.mats.spineSteel, ctx);
+
+  const bladeBevel = buildSplitFacetLoft(
+    `${ctx.prefix}_razor_bevel`,
+    stations,
+    [
+      [1, 2],
+      [2, 3],
+    ],
+    ctx.scene
+  );
+  attachPart(bladeBevel, ctx.mats.razorBevel, ctx);
+
+  // Diagonal snap-off segment score lines etched across blade faces
+  const segPitch = 0.0095;
+  const segCount = Math.max(2, Math.floor((spineEndZ - 0.005) / segPitch));
+  const slantAngle = Math.atan2(slantOffset, bladeH);
+  const scoreLen = Math.hypot(slantOffset, bladeH * 0.92);
+
+  for (let s = 1; s <= segCount; s++) {
+    const zMid = s * segPitch + slantOffset * 0.35;
+    if (zMid > bladeLen - 0.004) break;
+    const score = MeshBuilder.CreateBox(
+      `${ctx.prefix}_score_${s}`,
+      { width: halfT * 2.25, height: scoreLen, depth: 0.00055 },
+      ctx.scene
+    );
+    score.position.set(0, 0.0004, zMid);
+    score.rotation.x = -slantAngle;
+    attachPart(score, ctx.mats.gripAccent, ctx);
+  }
+
+  // Metallic blade-guide nose shroud at z = -0.008 .. +0.012
+  const noseGuide = MeshBuilder.CreateBox(
+    `${ctx.prefix}_nose_channel`,
+    { width: 0.0068, height: 0.0225, depth: 0.02 },
+    ctx.scene
+  );
+  noseGuide.position.set(0, 0, 0.002);
+  attachPart(noseGuide, ctx.mats.hardware, ctx);
+
+  // Ribbed ergonomic utility casing (-Z)
+  const casingLen = 0.132;
+  const casingRings: Vector3[][] = [];
+  for (let i = 0; i <= 12; i++) {
+    const u = i / 12; // 0 = rear tail, 1 = nose
+    const z = -0.006 - (1 - u) * casingLen;
+    const fromNose = 1 - u;
+    const widthProfile = 0.85 + 0.22 * Math.sin(fromNose * Math.PI);
+    const heightProfile = 0.88 + 0.16 * Math.sin(fromNose * Math.PI * 0.85);
+    const rx = 0.0078 * widthProfile;
+    const ry = 0.0138 * heightProfile;
+    casingRings.push(createOvalRing(z, 0.001, rx, ry, 14, 0.48));
+  }
+  const casing = buildSmoothClosedLoft(`${ctx.prefix}_utility_casing`, casingRings, ctx.scene);
+  attachPart(casing, ctx.mats.grip, ctx);
+
+  // Dark rubberized ribbed side grip inserts on ±X
+  const ribCount = 7;
+  for (let r = 0; r < ribCount; r++) {
+    const z = -0.036 - r * 0.011;
+    const rib = MeshBuilder.CreateBox(
+      `${ctx.prefix}_casing_rib_${r}`,
+      { width: 0.0195, height: 0.016, depth: 0.0046 },
+      ctx.scene
+    );
+    rib.position.set(0, -0.001, z);
+    attachPart(rib, ctx.mats.gripAccent, ctx);
+  }
+
+  // Recessed top slider track slot (+Y) + slide thumb lock with tactile ridges
+  const track = MeshBuilder.CreateBox(
+    `${ctx.prefix}_slider_track`,
+    { width: 0.0072, height: 0.0036, depth: 0.088 },
+    ctx.scene
+  );
+  track.position.set(0, 0.0155, -0.054);
+  attachPart(track, ctx.mats.gripAccent, ctx);
+
+  const thumbSlider = MeshBuilder.CreateBox(
+    `${ctx.prefix}_thumb_lock`,
+    { width: 0.0115, height: 0.0068, depth: 0.024 },
+    ctx.scene
+  );
+  thumbSlider.position.set(0, 0.0182, -0.026);
+  attachPart(thumbSlider, ctx.mats.gripAccent, ctx);
+
+  for (let t = -2; t <= 2; t++) {
+    const ridge = MeshBuilder.CreateBox(
+      `${ctx.prefix}_slider_ridge_${t + 2}`,
+      { width: 0.012, height: 0.0022, depth: 0.002 },
+      ctx.scene
+    );
+    ridge.position.set(0, 0.0218, -0.026 + t * 0.0042);
+    attachPart(ridge, ctx.mats.hardware, ctx);
+  }
+
+  // Rear snap-off cap plug
+  const tailCap = MeshBuilder.CreateBox(
+    `${ctx.prefix}_tail_cap`,
+    { width: 0.013, height: 0.022, depth: 0.014 },
+    ctx.scene
+  );
+  tailCap.position.set(0, 0.001, -0.006 - casingLen - 0.004);
+  attachPart(tailCap, ctx.mats.gripAccent, ctx);
+}
+
+// ============================================================================
+// 8. MACHETE — Wide swept belly blade, bevelled edge, full-tang riveted handle
+// ============================================================================
+function buildMachete(ctx: BuildContext, bladeLen: number): void {
+  const baseW = 0.04;
+  const maxBellyW = 0.062;
+  const baseHalfT = 0.0019;
+
+  const stations: Vector3[][] = [];
+  const steps = 24;
+
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const z = u * bladeLen;
+
+    // Gentle upward bush-machete sweep toward tip
+    const sweepY = 0.022 * Math.pow(u, 1.85);
+    // Flaring wide forward belly peaking around u = 0.74, then sweeping sharply into point
+    const flare = Math.sin(Math.pow(u, 0.8) * Math.PI * 0.82);
+    let localW = baseW + (maxBellyW - baseW) * flare;
+    if (u > 0.86) {
+      const tipU = (u - 0.86) / 0.14;
+      localW = Math.max(0.0008, localW * Math.pow(1 - tipU, 0.85));
+    }
+
+    const spineY = sweepY + baseW * 0.45 * (1 - 0.18 * smoothstep(0.86, 1.0, u));
+    const edgeY = spineY - localW;
+    const bevelY = edgeY + Math.min(0.0115, localW * 0.25);
+
+    const halfT = Math.max(0.00028, baseHalfT * (1 - 0.46 * u));
+    const bevelHalfT = halfT * 0.46;
+
+    stations.push([
+      new Vector3(halfT, spineY, z),
+      new Vector3(bevelHalfT, bevelY, z),
+      new Vector3(0, edgeY, z),
+      new Vector3(-bevelHalfT, bevelY, z),
+      new Vector3(-halfT, spineY, z),
+    ]);
+  }
+
+  const bodyMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_body`,
+    stations,
+    [
+      [4, 0],
+      [0, 1],
+      [3, 4],
+    ],
+    ctx.scene,
+    { capStartRing: stations[0] }
+  );
+  attachPart(bodyMesh, ctx.mats.spineSteel, ctx);
+
+  const bevelMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_blade_bevel`,
+    stations,
+    [
+      [1, 2],
+      [2, 3],
+    ],
+    ctx.scene
+  );
+  attachPart(bevelMesh, ctx.mats.razorBevel, ctx);
+
+  // Integral front finger-guard lip (-Y side)
+  const fingerGuard = MeshBuilder.CreateBox(
+    `${ctx.prefix}_finger_guard`,
+    { width: 0.02, height: 0.022, depth: 0.014 },
+    ctx.scene
+  );
+  fingerGuard.position.set(0, -0.014, -0.006);
+  fingerGuard.rotation.x = 0.25;
+  attachPart(fingerGuard, ctx.mats.grip, ctx);
+
+  // Full-tang ergonomic handle with hooked chopping pommel (-Z)
+  const handleLen = 0.138;
+  const handleRings: Vector3[][] = [];
+  for (let i = 0; i <= 14; i++) {
+    const u = i / 14; // 0 = hooked butt, 1 = guard
+    const z = -(1 - u) * handleLen;
+    const fromGuard = 1 - u;
+    // Hooked downward butt swell prevents hand slipping during heavy swings
+    const hookDrop = -0.014 * Math.pow(Math.max(0, fromGuard - 0.65) / 0.35, 1.8);
+    const rx = 0.0108 + 0.0018 * Math.sin(fromGuard * Math.PI);
+    const ry = 0.0155 + 0.003 * Math.sin(fromGuard * Math.PI) + 0.005 * Math.pow(fromGuard, 3);
+    handleRings.push(createOvalRing(z, hookDrop, rx, ry, 14, 0.72));
+  }
+  const handle = buildSmoothClosedLoft(`${ctx.prefix}_machete_handle`, handleRings, ctx.scene);
+  attachPart(handle, ctx.mats.grip, ctx);
+
+  // Visible exposed full-tang steel core
+  const fullTang = MeshBuilder.CreateBox(
+    `${ctx.prefix}_full_tang`,
+    { width: 0.0038, height: 0.033, depth: handleLen * 0.94 },
+    ctx.scene
+  );
+  fullTang.position.set(0, -0.002, -handleLen * 0.48);
+  attachPart(fullTang, ctx.mats.gripAccent, ctx);
+
+  addRivetPins(ctx, [-0.032, -0.072, -0.112], -0.002, 0.0124, 0.0036, ctx.mats.hardware);
+}
+
+// ============================================================================
+// 9. MEAT CLEAVER — Tall thin rectangular blade, pierced hanging hole, distinct bevel, heavy riveted handle
+// ============================================================================
+function buildPiercedCleaverBody(
+  name: string,
+  bladeLen: number,
+  bevelY: number,
+  spineY: number,
+  halfSpineT: number,
+  halfBevelT: number,
+  holeZ: number,
+  holeY: number,
+  holeR: number,
+  scene: Scene
+): Mesh {
+  // Build a star-convex angular mapping around the circular hanging hole (holeZ, holeY)
+  // to the exact 4 corners and perimeter of [0, bladeLen] x [bevelY, spineY].
+  const cornerAngles = [
+    Math.atan2(spineY - holeY, bladeLen - holeZ),
+    Math.atan2(spineY - holeY, 0 - holeZ),
+    Math.atan2(bevelY - holeY, 0 - holeZ),
+    Math.atan2(bevelY - holeY, bladeLen - holeZ),
+  ];
+
+  const rawAngles: number[] = [...cornerAngles];
+  const baseSegs = 24;
+  for (let i = 0; i < baseSegs; i++) {
+    rawAngles.push(-Math.PI + (i / baseSegs) * Math.PI * 2);
+  }
+  rawAngles.sort((a, b) => a - b);
+
+  // Deduplicate very close angles
+  const angles: number[] = [];
+  for (const a of rawAngles) {
+    if (angles.length === 0 || a - angles[angles.length - 1] > 0.02) {
+      angles.push(a);
+    }
+  }
+
+  const rayToRect = (angle: number): { z: number; y: number } => {
+    const dz = Math.cos(angle);
+    const dy = Math.sin(angle);
+    let tMin = Infinity;
+    if (dz > 1e-7) tMin = Math.min(tMin, (bladeLen - holeZ) / dz);
+    if (dz < -1e-7) tMin = Math.min(tMin, (0 - holeZ) / dz);
+    if (dy > 1e-7) tMin = Math.min(tMin, (spineY - holeY) / dy);
+    if (dy < -1e-7) tMin = Math.min(tMin, (bevelY - holeY) / dy);
+    return {
+      z: clamp(holeZ + dz * tMin, 0, bladeLen),
+      y: clamp(holeY + dy * tMin, bevelY, spineY),
+    };
+  };
+
+  const halfThickAtY = (y: number): number => {
+    const t = clamp((y - bevelY) / Math.max(1e-5, spineY - bevelY), 0, 1);
+    return halfBevelT + (halfSpineT - halfBevelT) * t;
+  };
+
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const uvs: number[] = [];
+
+  const n = angles.length;
+  const innerPts: { z: number; y: number; ht: number }[] = [];
+  const outerPts: { z: number; y: number; ht: number }[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const a = angles[i];
+    const iz = holeZ + Math.cos(a) * holeR;
+    const iy = holeY + Math.sin(a) * holeR;
+    const outer = rayToRect(a);
+    innerPts.push({ z: iz, y: iy, ht: halfThickAtY(iy) });
+    outerPts.push({ z: outer.z, y: outer.y, ht: halfThickAtY(outer.y) });
+  }
+
+  const pushQuad = (a: Vector3, b: Vector3, c: Vector3, d: Vector3): void => {
+    const base = positions.length / 3;
+    positions.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z, d.x, d.y, d.z);
+    uvs.push(0, 0, 1, 0, 1, 1, 0, 1);
+    indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+
+  // Emit right (+X) and left (-X) flat cheeks, inner bore cylinder wall, and outer perimeter walls
+  for (let i = 0; i < n; i++) {
+    const iNext = (i + 1) % n;
+    const in0 = innerPts[i];
+    const in1 = innerPts[iNext];
+    const out0 = outerPts[i];
+    const out1 = outerPts[iNext];
+
+    const rIn0 = new Vector3(in0.ht, in0.y, in0.z);
+    const rIn1 = new Vector3(in1.ht, in1.y, in1.z);
+    const rOut0 = new Vector3(out0.ht, out0.y, out0.z);
+    const rOut1 = new Vector3(out1.ht, out1.y, out1.z);
+
+    const lIn0 = new Vector3(-in0.ht, in0.y, in0.z);
+    const lIn1 = new Vector3(-in1.ht, in1.y, in1.z);
+    const lOut0 = new Vector3(-out0.ht, out0.y, out0.z);
+    const lOut1 = new Vector3(-out1.ht, out1.y, out1.z);
+
+    // Right flat face (+X normal)
+    pushQuad(rIn0, rOut0, rOut1, rIn1);
+    // Left flat face (-X normal)
+    pushQuad(lIn0, lIn1, lOut1, lOut0);
+    // Inner circular hanging-hole bore wall (pointing inward toward hole axis)
+    pushQuad(rIn0, rIn1, lIn1, lIn0);
+    // Outer perimeter wall (spine +Y, nose +Z, heel -Z; skip bottom bevel seam where bevel attaches)
+    const isBottomSeam =
+      Math.abs(out0.y - bevelY) < 1e-5 && Math.abs(out1.y - bevelY) < 1e-5;
+    if (!isBottomSeam) {
+      pushQuad(rOut0, lOut0, lOut1, rOut1);
+    }
+  }
+
+  const normals = new Array<number>(positions.length).fill(0);
+  VertexData.ComputeNormals(positions, indices, normals);
+
+  const mesh = new Mesh(name, scene);
+  const vd = new VertexData();
+  vd.positions = positions;
+  vd.indices = indices;
+  vd.normals = normals;
+  vd.uvs = uvs;
+  vd.applyToMesh(mesh, false);
+  return mesh;
+}
+
+function buildMeatCleaver(ctx: BuildContext, bladeLen: number): void {
+  const bladeH = 0.092;
+  const spineY = 0.018; // Handle aligns near upper spine; tall blade drops deep into -Y
+  const edgeBaseY = spineY - bladeH;
+  const bevelY = edgeBaseY + 0.011;
+  const halfSpineT = 0.0023;
+  const halfBevelT = 0.0011;
+
+  // Genuine see-through circular hanging hole near upper-front corner (+Y, near tip)
+  const holeR = 0.0062;
+  const holeZ = bladeLen - 0.022;
+  const holeY = spineY - 0.018;
+
+  const bodyMesh = buildPiercedCleaverBody(
+    `${ctx.prefix}_cleaver_body`,
+    bladeLen,
+    bevelY,
+    spineY,
+    halfSpineT,
+    halfBevelT,
+    holeZ,
+    holeY,
+    holeR,
+    ctx.scene
+  );
+  attachPart(bodyMesh, ctx.mats.spineSteel, ctx);
+
+  // Distinct high-gloss honed bevel along the gently convex -Y chopping edge
+  const bevelStations: Vector3[][] = [];
+  const steps = 14;
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const z = u * bladeLen;
+    // Slight classic butcher belly convexity along cutting edge
+    const bellyDrop = -0.0032 * Math.sin(u * Math.PI);
+    const edgeY = edgeBaseY + bellyDrop;
+    bevelStations.push([
+      new Vector3(halfBevelT, bevelY, z),
+      new Vector3(0, edgeY, z),
+      new Vector3(-halfBevelT, bevelY, z),
+    ]);
+  }
+  const bevelMesh = buildSplitFacetLoft(
+    `${ctx.prefix}_cleaver_bevel`,
+    bevelStations,
+    [
+      [0, 1],
+      [1, 2],
+    ],
+    ctx.scene,
+    { capStartRing: bevelStations[0], capEndRing: bevelStations[steps] }
+  );
+  attachPart(bevelMesh, ctx.mats.razorBevel, ctx);
+
+  // Heavy forged steel bolster collar at handle junction
+  const bolster = MeshBuilder.CreateBox(
+    `${ctx.prefix}_bolster`,
+    { width: 0.019, height: 0.032, depth: 0.014 },
+    ctx.scene
+  );
+  bolster.position.set(0, 0, -0.005);
+  attachPart(bolster, ctx.mats.hardware, ctx);
+
+  // Heavy contoured full-tang riveted hardwood handle (-Z)
+  const handleLen = 0.132;
+  const handleRings: Vector3[][] = [];
+  for (let i = 0; i <= 12; i++) {
+    const u = i / 12; // 0 = butt, 1 = bolster
+    const z = -0.01 - (1 - u) * handleLen;
+    const fromBolster = 1 - u;
+    const rx = 0.0112 + 0.002 * Math.sin(fromBolster * Math.PI);
+    const ry = 0.0155 + 0.0028 * Math.pow(fromBolster, 1.5);
+    handleRings.push(createOvalRing(z, -0.001, rx, ry, 14, 0.72));
+  }
+  const handle = buildSmoothClosedLoft(`${ctx.prefix}_cleaver_handle`, handleRings, ctx.scene);
+  attachPart(handle, ctx.mats.grip, ctx);
+
+  // Full-tang steel spine visible along handle
+  const tang = MeshBuilder.CreateBox(
+    `${ctx.prefix}_full_tang`,
+    { width: 0.0046, height: 0.034, depth: handleLen * 0.94 },
+    ctx.scene
+  );
+  tang.position.set(0, -0.001, -0.01 - handleLen * 0.48);
+  attachPart(tang, ctx.mats.gripAccent, ctx);
+
+  // 3 heavy brass rivets
+  addRivetPins(ctx, [-0.038, -0.076, -0.114], -0.001, 0.0128, 0.004, ctx.mats.hardware);
+}
+
+// ============================================================================
+// 10. HATCHET — Wedge-tapered forged axe head with sharp curved bit + curved ergonomic haft
+// ============================================================================
+function buildHatchet(ctx: BuildContext, bladeLen: number): void {
+  // For hatchet, (0, 0, 0) is the hand grip origin; the curved hickory haft runs forward
+  // along +Z up into the forged axe head mounted near z = bladeLen (sharp curved bit facing -Y!).
+  const headZLen = clamp(bladeLen * 0.27, 0.075, 0.105);
+  const headZStart = Math.max(0.08, bladeLen - headZLen);
+  const headZCenter = headZStart + headZLen * 0.5;
+
+  // Curved ergonomic hickory haft from fawn's-foot pommel (z = -0.065) through (0, 0, 0) to eye top
+  const haftStartZ = -0.068;
+  const haftEndZ = headZCenter + headZLen * 0.24;
+  const haftSpan = haftEndZ - haftStartZ;
+  const haftRings: Vector3[][] = [];
+
+  for (let i = 0; i <= 18; i++) {
+    const u = i / 18; // 0 = butt swell, 1 = axe eye top
+    const z = haftStartZ + u * haftSpan;
+    // Authentic S-curve ergonomic camp hatchet profile:
+    // palm swell drops gently at butt, rises cleanly through grip (0,0,0), curves into eye (+Y)
+    const curveY =
+      -0.014 * Math.pow(Math.max(0, 0.22 - u) / 0.22, 1.8) +
+      0.012 * Math.sin(u * Math.PI) +
+      0.018 * Math.pow(u, 1.4);
+
+    // Oval hickory shaft cross-section: thicker along Y than X, flaring at butt fawn's foot
+    const buttFlare = 1 + 0.34 * Math.pow(Math.max(0, 0.24 - u) / 0.24, 1.7);
+    const eyeTaper = 1 + 0.14 * smoothstep(0.75, 1.0, u);
+    const rx = 0.0112 * (0.94 + 0.1 * Math.sin(u * Math.PI)) * eyeTaper;
+    const ry = 0.0172 * buttFlare * eyeTaper;
+
+    haftRings.push(createOvalRing(z, curveY, rx, ry, 14, 0.82));
+  }
+  const haftMesh = buildSmoothClosedLoft(`${ctx.prefix}_hickory_haft`, haftRings, ctx.scene);
+  attachPart(haftMesh, ctx.mats.grip, ctx);
+
+  // Dark forged steel eye wedge seated at top of haft inside axe head
+  const eyeWedge = MeshBuilder.CreateBox(
+    `${ctx.prefix}_eye_wedge`,
+    { width: 0.004, height: 0.022, depth: 0.008 },
+    ctx.scene
+  );
+  eyeWedge.position.set(0, 0.022, haftEndZ + 0.001);
+  attachPart(eyeWedge, ctx.mats.hardware, ctx);
+
+  // Wedge-tapered forged axe head:
+  // Poll at +Y, flared cheeks wrapping haft eye, tapering sharply down into curved cutting bit at -Y!
+  const pollTopY = 0.048;
+  const eyeCenterY = 0.018;
+  const bitDeepY = -0.072; // Wide chopping beard sweeping into -Y
+
+  const headStations: Vector3[][] = [];
+  const headSteps = 12;
+
+  // 8-point CW wedge cross-section:
+  // 0: pollR, 1: eyeCheekR, 2: bevelShoulderR, 3: bitEdge (-Y),
+  // 4: bevelShoulderL, 5: eyeCheekL, 6: pollL
+  for (let i = 0; i <= headSteps; i++) {
+    const u = i / headSteps; // 0 = rear heel of bit, 1 = front toe of bit
+    // Flared bearded bit profile: bit is wider in Z than the narrow eye/poll
+    const bitZ = headZStart - 0.012 + u * (headZLen + 0.022);
+    const eyeZ = headZStart + 0.012 + u * (headZLen - 0.024);
+    const pollZ = headZStart + 0.016 + u * (headZLen - 0.032);
+
+    // Sharp curved axe bit arcs deepest at center (u = 0.5)
+    const bitCurve = Math.sin(u * Math.PI);
+    const edgeY = bitDeepY + 0.014 * (1 - bitCurve);
+    const bevelY = edgeY + 0.015;
+
+    // Wedge taper: thick forged eye & poll tapering smoothly down to thin sharp bevel
+    const eyeHalfX = 0.0138 + 0.0028 * bitCurve;
+    const pollHalfX = 0.0115;
+    const bevelHalfX = 0.0024 + 0.0005 * bitCurve;
+
+    headStations.push([
+      new Vector3(pollHalfX, pollTopY, pollZ),
+      new Vector3(eyeHalfX, eyeCenterY, eyeZ),
+      new Vector3(bevelHalfX, bevelY, bitZ * 0.84 + eyeZ * 0.16),
+      new Vector3(0, edgeY, bitZ),
+      new Vector3(-bevelHalfX, bevelY, bitZ * 0.84 + eyeZ * 0.16),
+      new Vector3(-eyeHalfX, eyeCenterY, eyeZ),
+      new Vector3(-pollHalfX, pollTopY, pollZ),
+    ]);
+  }
+
+  // Dark forged iron axe cheeks & hammer poll
+  const headBody = buildSplitFacetLoft(
+    `${ctx.prefix}_axe_head_body`,
+    headStations,
+    [
+      [6, 0], // Flat hammer poll top (+Y)
+      [0, 1], // Upper poll cheek R
+      [1, 2], // Lower forged cheek R
+      [4, 5], // Lower forged cheek L
+      [5, 6], // Upper poll cheek L
+    ],
+    ctx.scene,
+    { capStartRing: headStations[0], capEndRing: headStations[headSteps] }
+  );
+  attachPart(headBody, ctx.mats.spineSteel, ctx);
+
+  // Gleaming high-gloss honed sharp curved bit (-Y)
+  const bitBevel = buildSplitFacetLoft(
+    `${ctx.prefix}_axe_bit_bevel`,
+    headStations,
+    [
+      [2, 3],
+      [3, 4],
+    ],
+    ctx.scene
+  );
+  attachPart(bitBevel, ctx.mats.razorBevel, ctx);
+}
+
+// ============================================================================
+// PUBLIC API
+// ============================================================================
+
+/**
+ * Builds a high-detail procedural 3D weapon mesh assembly in the locked canonical local frame:
+ * - `(0, 0, 0)` = hilt/grip origin
+ * - `+Z` = blade length pointing toward tip
+ * - `-Y` = primary cutting edge
+ * - `±X` = flat sides of blade
+ * - All child meshes have `isPickable = false`.
+ *
+ * @param archetype Weapon archetype identifier.
+ * @param scene Target Babylon.js scene.
+ * @param targetBladeLengthCm Optional target blade length in centimeters (100 cm = 1 scene unit).
+ */
+export function buildHDWeaponMesh(
+  archetype: HDWeaponArchetype,
+  scene: Scene,
+  targetBladeLengthCm?: number
+): TransformNode {
+  const defaultCm = HD_WEAPON_DEFAULT_BLADE_LENGTH_CM[archetype];
+  const resolvedCm =
+    targetBladeLengthCm !== undefined &&
+    Number.isFinite(targetBladeLengthCm) &&
+    targetBladeLengthCm > 0
+      ? clamp(targetBladeLengthCm, 2.0, 150.0)
+      : defaultCm;
+  const bladeLenWorld = resolvedCm * CM_TO_WORLD;
+
+  const prefix = `hd_wpn_${archetype}`;
+  const root = new TransformNode(`${prefix}_root`, scene);
+  root.metadata = { isHDWeaponRoot: true, archetype, bladeLengthCm: resolvedCm };
+
+  const mats = createMaterialSet(archetype, prefix, scene);
+  ownedMaterialsByRoot.set(root, mats.all);
+
+  const ctx: BuildContext = { scene, root, prefix, mats };
+
+  switch (archetype) {
+    case 'katana':
+      buildKatana(ctx, bladeLenWorld);
+      break;
+    case 'chef_knife':
+      buildChefKnife(ctx, bladeLenWorld);
+      break;
+    case 'combat_knife':
+      buildCombatKnife(ctx, bladeLenWorld);
+      break;
+    case 'dagger':
+      buildDagger(ctx, bladeLenWorld);
+      break;
+    case 'pocket_knife':
+      buildPocketKnife(ctx, bladeLenWorld);
+      break;
+    case 'ice_pick':
+      buildIcePick(ctx, bladeLenWorld);
+      break;
+    case 'box_cutter':
+      buildBoxCutter(ctx, bladeLenWorld);
+      break;
+    case 'machete':
+      buildMachete(ctx, bladeLenWorld);
+      break;
+    case 'meat_cleaver':
+      buildMeatCleaver(ctx, bladeLenWorld);
+      break;
+    case 'hatchet':
+      buildHatchet(ctx, bladeLenWorld);
+      break;
+  }
+
+  // Defensive pass guaranteeing every single child mesh is non-pickable
+  const allChildren = root.getChildMeshes(false);
+  for (let i = 0; i < allChildren.length; i++) {
+    allChildren[i].isPickable = false;
+  }
+
+  return root;
+}
+
+/**
+ * Safely disposes a weapon hierarchy created by {@link buildHDWeaponMesh}, including
+ * all child meshes, owned PBR materials, and the root `TransformNode`.
+ */
+export function disposeHDWeaponMesh(root: TransformNode): void {
+  if (!root || root.isDisposed()) return;
+
+  const ownedMaterials = ownedMaterialsByRoot.get(root);
+  const childMeshes = root.getChildMeshes(false);
+  const fallbackMaterials = new Set<Material>();
+
+  for (let i = 0; i < childMeshes.length; i++) {
+    const mesh = childMeshes[i];
+    if (mesh.isDisposed()) continue;
+    if (!ownedMaterials && mesh.material) {
+      fallbackMaterials.add(mesh.material);
+    }
+    mesh.material = null;
+    mesh.dispose(false, false);
+  }
+
+  const matsToDispose = ownedMaterials ?? Array.from(fallbackMaterials);
+  for (let i = 0; i < matsToDispose.length; i++) {
+    matsToDispose[i].dispose(false, true);
+  }
+  ownedMaterialsByRoot.delete(root);
+
+  const childNodes = root.getChildTransformNodes(false);
+  for (let i = 0; i < childNodes.length; i++) {
+    if (!childNodes[i].isDisposed()) {
+      childNodes[i].dispose(false, false);
+    }
+  }
+
+  root.dispose(false, false);
+}
