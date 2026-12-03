@@ -1615,6 +1615,8 @@ export class BallisticsSceneManager {
     this.stabController = null;
     this.slashController?.dispose();
     this.slashController = null;
+    this.bloodSystem?.dispose();
+    this.bloodSystem = null;
     this.character?.dispose();
     this.character = null;
     this.stabImpulseMap.clear();

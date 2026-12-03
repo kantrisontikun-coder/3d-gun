@@ -5,6 +5,7 @@ import {
   Mesh,
   MeshBuilder,
   Observer,
+  PickingInfo,
   Quaternion,
   Scene,
   StandardMaterial,
@@ -27,6 +28,7 @@ import {
   buildBladeBasis,
   CM_TO_WORLD,
   isFiniteVector3,
+  isOuterBodySkinMesh,
   simulateStab,
   type StabSimulationResult,
   type StabTraumaReport,
@@ -38,6 +40,7 @@ export type StabAimDirectionMode = 'camera' | 'normal';
 export interface StabAimTarget {
   readonly entryPoint: Vector3;
   readonly surfaceNormal: Vector3;
+  readonly thrustDir: Vector3;
   readonly cameraDirection: Vector3;
   readonly pickedMesh: AbstractMesh;
 }
@@ -123,6 +126,7 @@ class CommittedStabWound {
     if (opts.parentRig) {
       this.rootNode.parent = opts.parentRig;
     }
+    this.rootNode.computeWorldMatrix(true);
 
     opts.blade.root.parent = this.rootNode;
     if (opts.woundChannel) opts.woundChannel.parent = this.rootNode;
@@ -205,18 +209,20 @@ export class StabController {
   private ghostAssembly: BuiltBladeAssembly | null = null;
   private readonly previewGuideMeshes: Mesh[] = [];
   private readonly previewTrajectoryMeshes: Mesh[] = [];
-  private aimTarget: StabAimTarget | null = null;
+  private currentAimTarget: StabAimTarget | null = null;
 
   // Persistent committed stab wounds (never cleared on mode switch or new stab)
   private readonly committedWounds: CommittedStabWound[] = [];
   private latestCommitted: CommittedStabWound | null = null;
   private latestWithdrawnDisplayWound: CommittedStabWound | null = null;
 
-  // Mobile Tap vs. Drag pointer state
+  // Mobile Tap vs. Drag & Multi-Touch pointer state
   private readonly activePointers = new Map<number, { x: number; y: number }>();
+  private primaryPointerId: number | null = null;
   private pointerDownX = 0;
   private pointerDownY = 0;
   private hadMultiTouch = false;
+  private dragExceeded = false;
 
   private readonly onPointerDownBound: (ev: PointerEvent) => void;
   private readonly onPointerMoveBound: (ev: PointerEvent) => void;
@@ -251,9 +257,9 @@ export class StabController {
     this.onPointerCancelBound = (ev) => this.handlePointerEnd(ev, true);
 
     this.canvas.addEventListener('pointerdown', this.onPointerDownBound);
-    this.canvas.addEventListener('pointermove', this.onPointerMoveBound);
-    this.canvas.addEventListener('pointerup', this.onPointerUpBound);
-    this.canvas.addEventListener('pointercancel', this.onPointerCancelBound);
+    window.addEventListener('pointermove', this.onPointerMoveBound);
+    window.addEventListener('pointerup', this.onPointerUpBound);
+    window.addEventListener('pointercancel', this.onPointerCancelBound);
   }
 
   private clearTrajectoryOnly(): void {
@@ -276,11 +282,17 @@ export class StabController {
     this.clearTrajectoryOnly();
   }
 
+  private resetPointerTracking(): void {
+    this.activePointers.clear();
+    this.primaryPointerId = null;
+    this.hadMultiTouch = false;
+    this.dragExceeded = false;
+  }
+
   setEnabled(enabled: boolean): void {
     if (this.enabled === enabled) return;
     this.enabled = enabled;
-    this.activePointers.clear();
-    this.hadMultiTouch = false;
+    this.resetPointerTracking();
 
     if (!enabled) {
       // Finish any active thrust animation immediately so the committed wound persists cleanly
@@ -288,7 +300,7 @@ export class StabController {
         this.latestCommitted.finalizeImmediately();
       }
       // Clear ONLY transient aim target and ghost blade; committed stab wounds & embedded blades PERSIST
-      this.aimTarget = null;
+      this.currentAimTarget = null;
       this.clearPreviewOnly();
       this.callbacks.onAimChanged?.(false);
     }
@@ -303,7 +315,7 @@ export class StabController {
   }
 
   hasAimTarget(): boolean {
-    return this.aimTarget !== null;
+    return this.currentAimTarget !== null;
   }
 
   getPresetId(): BladePresetId {
@@ -313,7 +325,7 @@ export class StabController {
   setPresetId(presetId: BladePresetId): void {
     if (this.presetId === presetId) return;
     this.presetId = presetId;
-    if (this.enabled && this.aimTarget && !this.isAnimating) {
+    if (this.enabled && this.currentAimTarget && !this.isAnimating) {
       this.rebuildGhostPreview();
     }
   }
@@ -334,7 +346,7 @@ export class StabController {
   setRollAngleDeg(deg: number): void {
     if (!Number.isFinite(deg)) return;
     this.rollAngleDeg = Math.max(-180, Math.min(180, Math.round(deg)));
-    if (this.enabled && this.aimTarget && !this.isAnimating) {
+    if (this.enabled && this.currentAimTarget && !this.isAnimating) {
       this.updateGhostTransform();
     }
   }
@@ -346,8 +358,19 @@ export class StabController {
   setAimDirectionMode(mode: StabAimDirectionMode): void {
     if (this.aimDirectionMode === mode) return;
     this.aimDirectionMode = mode;
-    if (this.enabled && this.aimTarget && !this.isAnimating) {
-      this.updateGhostTransform();
+    if (this.currentAimTarget) {
+      const nextThrust = this.computeThrustDir(
+        this.currentAimTarget.surfaceNormal,
+        this.currentAimTarget.cameraDirection,
+        mode
+      );
+      this.currentAimTarget = {
+        ...this.currentAimTarget,
+        thrustDir: nextThrust,
+      };
+      if (this.enabled && !this.isAnimating) {
+        this.updateGhostTransform();
+      }
     }
   }
 
@@ -387,7 +410,7 @@ export class StabController {
     for (const w of this.committedWounds) {
       w.setXRayVisible(enabled);
     }
-    if (this.enabled && this.aimTarget && !this.isAnimating) {
+    if (this.enabled && this.currentAimTarget && !this.isAnimating) {
       this.updateGhostTransform();
     }
   }
@@ -400,7 +423,8 @@ export class StabController {
   resetSession(): void {
     this.isAnimating = false;
     this.callbacks.onAnimationStateChanged?.(false);
-    this.aimTarget = null;
+    this.resetPointerTracking();
+    this.currentAimTarget = null;
     this.clearPreviewOnly();
     for (const w of this.committedWounds) {
       w.dispose();
@@ -414,13 +438,18 @@ export class StabController {
 
   private handlePointerDown(ev: PointerEvent): void {
     if (!this.enabled) return;
+    // Ignore non-primary mouse buttons (e.g. right-click pan or middle-click)
+    if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+
     if (this.activePointers.size === 0) {
+      this.primaryPointerId = ev.pointerId;
       this.pointerDownX = ev.clientX;
       this.pointerDownY = ev.clientY;
       this.hadMultiTouch = false;
+      this.dragExceeded = false;
     }
     this.activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
-    if (this.activePointers.size >= 2) {
+    if (this.activePointers.size > 1) {
       this.hadMultiTouch = true;
     }
   }
@@ -428,48 +457,80 @@ export class StabController {
   private handlePointerMove(ev: PointerEvent): void {
     if (!this.enabled || !this.activePointers.has(ev.pointerId)) return;
     this.activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (this.activePointers.size > 1) {
+      this.hadMultiTouch = true;
+    }
+    if (ev.pointerId === this.primaryPointerId) {
+      const movedPx = Math.hypot(ev.clientX - this.pointerDownX, ev.clientY - this.pointerDownY);
+      if (movedPx > TAP_DRAG_THRESHOLD_PX) {
+        this.dragExceeded = true;
+      }
+    }
   }
 
   private handlePointerEnd(ev: PointerEvent, isCancel: boolean): void {
     if (!this.enabled) return;
     const wasActive = this.activePointers.delete(ev.pointerId);
+    if (!wasActive) return;
+
+    if (ev.pointerId === this.primaryPointerId) {
+      const movedPx = Math.hypot(ev.clientX - this.pointerDownX, ev.clientY - this.pointerDownY);
+      if (movedPx > TAP_DRAG_THRESHOLD_PX) {
+        this.dragExceeded = true;
+      }
+    }
+
+    // Still holding another finger (pinch/zoom): NEVER update aim target
     if (this.activePointers.size > 0) {
+      this.hadMultiTouch = true;
       return;
     }
 
-    const allowTap = !isCancel && wasActive && !this.hadMultiTouch;
+    const allowTap =
+      !isCancel &&
+      !this.hadMultiTouch &&
+      !this.dragExceeded &&
+      ev.pointerId === this.primaryPointerId &&
+      !this.isAnimating;
+
+    this.primaryPointerId = null;
     this.hadMultiTouch = false;
-    if (!allowTap || this.isAnimating) return;
+    this.dragExceeded = false;
 
-    // Mobile Tap vs. Drag guard: ignore aim placement if drag distance exceeds 8px
-    const movedPx = Math.hypot(ev.clientX - this.pointerDownX, ev.clientY - this.pointerDownY);
-    if (movedPx > TAP_DRAG_THRESHOLD_PX) {
-      return;
-    }
+    if (!allowTap) return;
 
     this.placeAimAtScreenPoint(ev.clientX, ev.clientY);
   }
 
-  private resolveAimDirection(target: StabAimTarget): Vector3 {
-    if (this.aimDirectionMode === 'normal') {
-      return target.surfaceNormal.scale(-1).normalize();
+  private computeThrustDir(
+    surfaceNormal: Vector3,
+    cameraDirection: Vector3,
+    mode: StabAimDirectionMode
+  ): Vector3 {
+    if (mode === 'normal') {
+      return surfaceNormal.scale(-1).normalize();
     }
-    return target.cameraDirection.clone().normalize();
+    return cameraDirection.clone().normalize();
   }
 
   private resolveCurrentBasis(): BladeBasis | null {
-    if (!this.aimTarget) return null;
-    const dir = this.resolveAimDirection(this.aimTarget);
+    if (!this.currentAimTarget) return null;
     const rollRad = (this.rollAngleDeg * Math.PI) / 180;
-    return buildBladeBasis(dir, rollRad);
+    return buildBladeBasis(this.currentAimTarget.thrustDir, rollRad);
   }
 
-  /** Picks character skin at screen coords (strictly ignoring non-pickable stab/slash visuals) */
+  /**
+   * Strict nearest-skin picking at screen coordinates via sorted `multiPickWithRay`.
+   * ONLY moves the transient preview bullseye & ghost blade — NEVER spawns wound decals or blood.
+   */
   placeAimAtScreenPoint(clientX: number, clientY: number): boolean {
     if (!this.enabled || this.isAnimating) return false;
     const rect = this.canvas.getBoundingClientRect();
     const x = clientX - rect.left;
     const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x > rect.width || y > rect.height) {
+      return false;
+    }
 
     const camera = this.scene.activeCamera;
     if (!camera) return false;
@@ -479,33 +540,44 @@ export class StabController {
       return false;
     }
 
-    const bodyPredicate = (mesh: AbstractMesh): boolean => {
-      if (!mesh.isVisible || !mesh.isPickable || mesh.getTotalVertices() <= 0) return false;
-      const meta = mesh.metadata as {
-        isCharacterBody?: boolean;
-        isStabVisual?: boolean;
-        isSlashVisual?: boolean;
-      } | null;
-      if (!meta || meta.isStabVisual || meta.isSlashVisual) return false;
-      return Boolean(meta.isCharacterBody);
-    };
+    const rawHits = this.scene.multiPickWithRay(pickRay, isOuterBodySkinMesh) ?? [];
+    const sortedSkinHits = rawHits
+      .filter(
+        (h): h is PickingInfo =>
+          Boolean(
+            h &&
+              h.hit &&
+              h.pickedMesh &&
+              isFiniteVector3(h.pickedPoint) &&
+              Number.isFinite(h.distance) &&
+              h.distance > 0
+          )
+      )
+      .sort((a, b) => a.distance - b.distance);
 
-    const pickInfo = this.scene.pickWithRay(pickRay, bodyPredicate, false);
-    if (!pickInfo || !pickInfo.hit || !pickInfo.pickedMesh || !isFiniteVector3(pickInfo.pickedPoint)) {
+    const pickInfo = sortedSkinHits[0];
+    if (!pickInfo || !pickInfo.pickedMesh || !isFiniteVector3(pickInfo.pickedPoint)) {
       return false;
     }
 
+    const cameraDirection = pickRay.direction.clone().normalize();
     const worldNormRaw = pickInfo.getNormal(true);
     const surfaceNormal =
       isFiniteVector3(worldNormRaw) && worldNormRaw.lengthSquared() > 1e-6
         ? worldNormRaw.normalize()
-        : pickRay.direction.scale(-1).normalize();
+        : cameraDirection.scale(-1).normalize();
 
-    const cameraDirection = pickRay.direction.clone().normalize();
+    // Ensure outward skin normal always faces toward the picking camera/ray origin
+    if (Vector3.Dot(surfaceNormal, cameraDirection) > 0) {
+      surfaceNormal.scaleInPlace(-1);
+    }
 
-    this.aimTarget = {
+    const thrustDir = this.computeThrustDir(surfaceNormal, cameraDirection, this.aimDirectionMode);
+
+    this.currentAimTarget = {
       entryPoint: pickInfo.pickedPoint.clone(),
       surfaceNormal,
+      thrustDir,
       cameraDirection,
       pickedMesh: pickInfo.pickedMesh,
     };
@@ -516,7 +588,7 @@ export class StabController {
   }
 
   private rebuildGhostPreview(): void {
-    if (!this.aimTarget) return;
+    if (!this.currentAimTarget) return;
     this.clearPreviewOnly();
 
     const preset = getBladePreset(this.presetId);
@@ -525,8 +597,8 @@ export class StabController {
     this.ghostAssembly = ghost;
 
     // Build crisp red/white target bullseye ring aligned flush to the skin surface normal
-    const norm = this.aimTarget.surfaceNormal.clone().normalize();
-    const ringPos = this.aimTarget.entryPoint.add(norm.scale(0.0032));
+    const norm = this.currentAimTarget.surfaceNormal.clone().normalize();
+    const ringPos = this.currentAimTarget.entryPoint.add(norm.scale(0.0032));
     const refUp = Math.abs(Vector3.Dot(norm, Vector3.Up())) > 0.96 ? Vector3.Right() : Vector3.Up();
     const tanX = Vector3.Cross(refUp, norm).normalize();
     const tanZ = Vector3.Cross(norm, tanX).normalize();
@@ -590,10 +662,10 @@ export class StabController {
 
   private rebuildDottedTrajectory(basis: BladeBasis, bladeLengthWorld: number): void {
     this.clearTrajectoryOnly();
-    if (!this.aimTarget) return;
+    if (!this.currentAimTarget) return;
 
     // Subtle dotted trajectory line: shows short entry axis outside & full entry-to-reach path inside in X-Ray
-    const entry = this.aimTarget.entryPoint;
+    const entry = this.currentAimTarget.entryPoint;
     const maxLen = this.xrayEnabled ? Math.min(bladeLengthWorld, 0.36) : Math.min(bladeLengthWorld, 0.22);
     const stepWorld = 0.022;
     const count = Math.max(4, Math.min(16, Math.floor(maxLen / stepWorld)));
@@ -623,7 +695,7 @@ export class StabController {
   }
 
   private updateGhostTransform(): void {
-    if (!this.aimTarget || !this.ghostAssembly) return;
+    if (!this.currentAimTarget || !this.ghostAssembly) return;
     const basis = this.resolveCurrentBasis();
     if (!basis) return;
 
@@ -631,7 +703,7 @@ export class StabController {
     const bladeLenWorld = preset.bladeLengthCm * CM_TO_WORLD;
     // Tip hovers cleanly GHOST_HOVER_OFFSET_WORLD outside skin -> hilt sits at entryPoint - forward * (bladeLen + hover)
     const hoverHiltPos = computeHiltPosForEmbedDepth(
-      this.aimTarget.entryPoint,
+      this.currentAimTarget.entryPoint,
       basis.forward,
       bladeLenWorld,
       -GHOST_HOVER_OFFSET_WORLD
@@ -640,48 +712,82 @@ export class StabController {
     this.rebuildDottedTrajectory(basis, bladeLenWorld);
   }
 
+  private isValidatedExitWound(result: StabSimulationResult): boolean {
+    if (
+      !result.isPerforating ||
+      result.bodyThicknessCm === null ||
+      result.actualDepthCm < result.bodyThicknessCm ||
+      !result.exitPoint ||
+      !result.exitNormal ||
+      !result.exitMesh
+    ) {
+      return false;
+    }
+    const forwardDist = Vector3.Dot(
+      result.exitPoint.subtract(result.entryPoint),
+      result.basis.forward
+    );
+    return Number.isFinite(forwardDist) && forwardDist > 0.02;
+  }
+
   /**
    * Executes a full forensic stab simulation and commits it as an independent persistent wound
    * without disposing any previous stab, slash, or gunshot wounds.
+   * Uses the exact validated `currentAimTarget` and immediately clears it so stale coordinates can never fire.
    */
   executeStab(): StabTraumaReport | null {
-    if (!this.enabled || this.isAnimating || !this.aimTarget) {
+    if (!this.enabled || this.isAnimating || !this.currentAimTarget) {
       return null;
     }
 
-    const direction = this.resolveAimDirection(this.aimTarget);
+    const aim = this.currentAimTarget;
+    if (
+      aim.pickedMesh.isDisposed() ||
+      !isFiniteVector3(aim.entryPoint) ||
+      !isFiniteVector3(aim.surfaceNormal) ||
+      !isFiniteVector3(aim.thrustDir)
+    ) {
+      this.currentAimTarget = null;
+      this.clearPreviewOnly();
+      this.callbacks.onAimChanged?.(false);
+      return null;
+    }
+
     const rollRad = (this.rollAngleDeg * Math.PI) / 180;
     const preset = getBladePreset(this.presetId);
 
-    // Clear ONLY transient ghost preview (NEVER dispose previously committed stab wounds!)
+    const previewStabNum = this.stabCounter + 1;
+    const result = simulateStab({
+      scene: this.scene,
+      organsRig: this.organsRig,
+      entryPoint: aim.entryPoint.clone(),
+      entryNormal: aim.surfaceNormal.clone(),
+      entryMesh: aim.pickedMesh,
+      direction: aim.thrustDir.clone(),
+      rollAngleRad: rollRad,
+      thrustForceN: this.thrustForceN,
+      preset,
+      stabNumber: previewStabNum,
+    });
+
+    // Strict entry coordinate assertion: NEVER spawn an entry wound at an unrelated or drifted coordinate (> 0.5 cm)
+    if (!result || Vector3.Distance(result.entryPoint, aim.entryPoint) > 0.005) {
+      return null;
+    }
+
+    // Consume currentAimTarget immediately so Execute disables until user taps a fresh validated skin point
+    this.currentAimTarget = null;
     this.clearPreviewOnly();
+    this.callbacks.onAimChanged?.(false);
 
     const slot = this.traumaRegistry?.allocateSlot('stab') ?? {
-      sequenceNumber: this.stabCounter + 1,
-      modeWoundNumber: this.stabCounter + 1,
+      sequenceNumber: previewStabNum,
+      modeWoundNumber: previewStabNum,
       zOffset: -2.0 - (this.stabCounter % 30) * 0.18,
       normalLiftSlot: this.stabCounter % 30,
     };
     this.stabCounter = slot.modeWoundNumber;
     const woundId = `stab_${slot.sequenceNumber}`;
-
-    const result = simulateStab({
-      scene: this.scene,
-      organsRig: this.organsRig,
-      entryPoint: this.aimTarget.entryPoint,
-      entryNormal: this.aimTarget.surfaceNormal,
-      entryMesh: this.aimTarget.pickedMesh,
-      direction,
-      rollAngleRad: rollRad,
-      thrustForceN: this.thrustForceN,
-      preset,
-      stabNumber: this.stabCounter,
-    });
-
-    if (!result) {
-      this.rebuildGhostPreview();
-      return null;
-    }
 
     this.isAnimating = true;
     this.callbacks.onAnimationStateChanged?.(true);
@@ -703,7 +809,7 @@ export class StabController {
       channel.scaling.z = 0.01;
     }
 
-    // Pre-create entry & exit decals with incremental zOffset (zero Z-fighting on overlapping stabs)
+    // Pre-create entry & validated exit decals with incremental zOffset (zero Z-fighting on overlapping stabs)
     const entryDecal = createWoundDecalMesh({
       scene: this.scene,
       sourceMesh: result.entryMesh,
@@ -722,7 +828,7 @@ export class StabController {
     }
 
     let exitDecal: Mesh | null = null;
-    if (result.isPerforating && result.exitPoint && result.exitNormal && result.exitMesh) {
+    if (this.isValidatedExitWound(result) && result.exitPoint && result.exitNormal && result.exitMesh) {
       exitDecal = createWoundDecalMesh({
         scene: this.scene,
         sourceMesh: result.exitMesh,
@@ -914,7 +1020,7 @@ export class StabController {
     };
 
     const emitExitPunctureOnce = () => {
-      if (exitPunctureEmitted || !result.isPerforating) return;
+      if (exitPunctureEmitted || !this.isValidatedExitWound(result)) return;
       exitPunctureEmitted = true;
       if (exitDecal && !exitDecal.isDisposed()) exitDecal.isVisible = true;
       this.callbacks.onStabExitPuncture?.({
@@ -1115,9 +1221,9 @@ export class StabController {
 
   dispose(): void {
     this.canvas.removeEventListener('pointerdown', this.onPointerDownBound);
-    this.canvas.removeEventListener('pointermove', this.onPointerMoveBound);
-    this.canvas.removeEventListener('pointerup', this.onPointerUpBound);
-    this.canvas.removeEventListener('pointercancel', this.onPointerCancelBound);
+    window.removeEventListener('pointermove', this.onPointerMoveBound);
+    window.removeEventListener('pointerup', this.onPointerUpBound);
+    window.removeEventListener('pointercancel', this.onPointerCancelBound);
     this.resetSession();
     if (!this.previewRoot.isDisposed()) {
       this.previewRoot.dispose(false, false);

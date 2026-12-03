@@ -150,8 +150,14 @@ interface MeshMetaLike {
   organId?: OrganId;
   isOrgan?: boolean;
   isSkeleton?: boolean;
+  isCharacterMesh?: boolean;
   isCharacterBody?: boolean;
   isStabVisual?: boolean;
+  isSlashVisual?: boolean;
+  isHDWeaponVisual?: boolean;
+  isHDWeaponBloodOverlay?: boolean;
+  isBloodVisual?: boolean;
+  isWoundDecal?: boolean;
 }
 
 function readMeshMeta(mesh: AbstractMesh): MeshMetaLike {
@@ -159,6 +165,32 @@ function readMeshMeta(mesh: AbstractMesh): MeshMetaLike {
     return mesh.metadata as MeshMetaLike;
   }
   return {};
+}
+
+/**
+ * Strict outer skin/body mesh predicate shared across Stab aiming, Stab exit picking, and Blood tracing.
+ * Accepts ONLY visible, enabled, pickable character body meshes and explicitly rejects internal organs,
+ * skeleton/bones, vessels (regardless of X-Ray state), weapons, preview guides, decals, and blood meshes.
+ */
+export function isOuterBodySkinMesh(mesh: AbstractMesh): boolean {
+  if (!mesh.isEnabled() || !mesh.isVisible || !mesh.isPickable || mesh.getTotalVertices() <= 0) {
+    return false;
+  }
+  const meta = readMeshMeta(mesh);
+  if (
+    meta.isOrgan ||
+    meta.isSkeleton ||
+    Boolean(meta.organId) ||
+    meta.isStabVisual ||
+    meta.isSlashVisual ||
+    meta.isHDWeaponVisual ||
+    meta.isHDWeaponBloodOverlay ||
+    meta.isBloodVisual ||
+    meta.isWoundDecal
+  ) {
+    return false;
+  }
+  return meta.isCharacterBody === true;
 }
 
 export function isFiniteVector3(v: Vector3 | null | undefined): v is Vector3 {
@@ -655,15 +687,16 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
   const organPredicate = (mesh: AbstractMesh): boolean => {
     if (mesh.getTotalVertices() <= 0) return false;
     const meta = readMeshMeta(mesh);
-    if (meta.isStabVisual) return false;
+    if (
+      meta.isStabVisual ||
+      meta.isSlashVisual ||
+      meta.isHDWeaponVisual ||
+      meta.isBloodVisual ||
+      meta.isWoundDecal
+    ) {
+      return false;
+    }
     return Boolean(meta.isOrgan) || organMeshSet.has(mesh);
-  };
-
-  const bodyPredicate = (mesh: AbstractMesh): boolean => {
-    if (mesh.getTotalVertices() <= 0 || !mesh.isVisible) return false;
-    const meta = readMeshMeta(mesh);
-    if (meta.isStabVisual) return false;
-    return Boolean(meta.isCharacterBody);
   };
 
   // Maximum physical reach including up to 15% soft tissue compression
@@ -754,34 +787,51 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
       }
     }
 
-    // Center ray measures total body thickness & potential exit point via reverse body pick
+    // Center ray measures exact opposite skin exit point strictly along +thrustDir via reverse body pick
     if (isCenterRay) {
-      const revBodyRay = new Ray(revOrigin, revDir, reverseSpanWorld);
-      const revBodyHits = (scene.multiPickWithRay(revBodyRay, bodyPredicate) ?? [])
-        .filter(
-          (h): h is PickingInfo =>
-            Boolean(h && h.hit && h.pickedMesh && isFiniteVector3(h.pickedPoint))
-        )
-        .sort((a, b) => a.distance - b.distance);
+      const exitRayOrigin = entryPoint.add(basis.forward.scale(MAX_BODY_SPAN_WORLD));
+      const revBodyRay = new Ray(exitRayOrigin, revDir, MAX_BODY_SPAN_WORLD);
+      const revBodyCandidates: { hit: PickingInfo; forwardDistCm: number }[] = [];
 
-      // Furthest body surface along forward direction = closest hit on reverse ray
-      for (const bh of revBodyHits) {
-        const exitCm = (reverseSpanWorld - bh.distance) * WORLD_TO_CM - SURFACE_EPSILON_CM;
-        if (exitCm > 1.5 && exitCm < MAX_BODY_SPAN_CM - 1) {
-          bodyThicknessCm = exitCm;
-          bodyExitPoint = bh.pickedPoint!.clone();
-          const bNorm = bh.getNormal(true);
-          const resolvedNorm =
-            isFiniteVector3(bNorm) && bNorm.lengthSquared() > 1e-6
-              ? bNorm.normalize()
-              : basis.forward.clone();
-          if (Vector3.Dot(resolvedNorm, basis.forward) < 0) {
-            resolvedNorm.scaleInPlace(-1);
+      for (const bh of scene.multiPickWithRay(revBodyRay, isOuterBodySkinMesh) ?? []) {
+        if (!bh || !bh.hit || !bh.pickedMesh || !isFiniteVector3(bh.pickedPoint)) continue;
+        const delta = bh.pickedPoint.subtract(entryPoint);
+        const forwardDistWorld = Vector3.Dot(delta, basis.forward);
+        const forwardDistCm = forwardDistWorld * WORLD_TO_CM;
+        if (forwardDistCm <= 2.0 || forwardDistCm >= MAX_BODY_SPAN_CM - 1) continue;
+
+        // Verify hit lies strictly on the same thrust line (<= 0.6 cm lateral deviation)
+        const projectedOnLine = entryPoint.add(basis.forward.scale(forwardDistWorld));
+        if (Vector3.Distance(bh.pickedPoint, projectedOnLine) > 0.006) continue;
+
+        revBodyCandidates.push({ hit: bh, forwardDistCm });
+      }
+
+      // Sort ascending from entryPoint: pick the exact opposite exit wall of the penetrated segment,
+      // advancing only across contiguous fitted outer layers (<= 1.8 cm), NEVER across an air gap to another limb.
+      revBodyCandidates.sort((a, b) => a.forwardDistCm - b.forwardDistCm);
+      if (revBodyCandidates.length > 0) {
+        let chosen = revBodyCandidates[0];
+        for (let ci = 1; ci < revBodyCandidates.length; ci++) {
+          if (revBodyCandidates[ci].forwardDistCm - chosen.forwardDistCm <= 1.8) {
+            chosen = revBodyCandidates[ci];
+          } else {
+            break;
           }
-          bodyExitNormal = resolvedNorm;
-          bodyExitMesh = bh.pickedMesh;
-          break;
         }
+
+        bodyThicknessCm = chosen.forwardDistCm;
+        bodyExitPoint = chosen.hit.pickedPoint!.clone();
+        const bNorm = chosen.hit.getNormal(true);
+        const resolvedNorm =
+          isFiniteVector3(bNorm) && bNorm.lengthSquared() > 1e-6
+            ? bNorm.normalize()
+            : basis.forward.clone();
+        if (Vector3.Dot(resolvedNorm, basis.forward) < 0) {
+          resolvedNorm.scaleInPlace(-1);
+        }
+        bodyExitNormal = resolvedNorm;
+        bodyExitMesh = chosen.hit.pickedMesh;
       }
     }
   }
@@ -942,13 +992,20 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
   actualDepthCm = round2(Math.max(0.3, actualDepthCm));
   tissueCompressionCm = round2(tissueCompressionCm);
 
-  // Exit wound generated ONLY if actualDepthCm strictly exceeds total body thickness along the ray
+  // Exit wound generated ONLY if penetrationDepth >= trackLength AND exitPoint lies strictly > 2.0 cm forward along +thrustDir
+  const exitForwardDistWorld =
+    bodyExitPoint !== null
+      ? Vector3.Dot(bodyExitPoint.subtract(entryPoint), basis.forward)
+      : 0;
   const isPerforating =
     !boneStop &&
     bodyThicknessCm !== null &&
     bodyExitPoint !== null &&
-    bodyThicknessCm > 1.5 &&
-    actualDepthCm > bodyThicknessCm + 0.35;
+    bodyExitNormal !== null &&
+    bodyExitMesh !== null &&
+    bodyThicknessCm > 2.0 &&
+    exitForwardDistWorld > 0.02 &&
+    actualDepthCm >= bodyThicknessCm + 0.35;
 
   const channelLengthCm = round2(
     isPerforating && bodyThicknessCm !== null ? bodyThicknessCm : actualDepthCm
