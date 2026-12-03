@@ -151,14 +151,14 @@ export class BallisticsSceneManager {
     this.scene.imageProcessingConfiguration.exposure = 1.12;
     this.scene.imageProcessingConfiguration.contrast = 1.18;
 
-    // Frame full upper-to-full body nicely on both mobile portrait and desktop
+    // Frame full character head-to-toe comfortably on both mobile portrait and desktop
     const isPortrait = window.innerHeight > window.innerWidth;
     this.camera = new ArcRotateCamera(
       'ballistics_camera',
       Math.PI / 2, // Straight front view for intuitive aiming
-      Math.PI * 0.47,
-      isPortrait ? 2.25 : 1.85,
-      new Vector3(0, 0.96, 0),
+      Math.PI * 0.48,
+      isPortrait ? 2.52 : 1.98,
+      new Vector3(0, 0.85, 0),
       this.scene
     );
     this.camera.attachControl(canvas, true);
@@ -350,6 +350,7 @@ export class BallisticsSceneManager {
 
       this.ballistics?.update(dt, this.elapsedTotalSec);
       this.scene.render();
+      this.landmarksRig?.updateScreenLabels(this.camera, this.canvas);
     });
   }
 
@@ -466,10 +467,10 @@ export class BallisticsSceneManager {
   // --- Camera Presets ---
   setCameraPreset(preset: CameraPreset, instant = false): void {
     const isPortrait = window.innerHeight > window.innerWidth;
-    const bodyTarget = new Vector3(0, 0.98, 0);
+    const bodyTarget = new Vector3(0, 0.85, 0);
     let alpha = Math.PI / 2;
     let beta = Math.PI * 0.48;
-    let radius = isPortrait ? 2.15 : 1.72;
+    let radius = isPortrait ? 2.52 : 1.98;
 
     switch (preset) {
       case 'front':
@@ -479,7 +480,7 @@ export class BallisticsSceneManager {
       case 'right':
         alpha = 0;
         beta = Math.PI * 0.48;
-        radius = isPortrait ? 2.0 : 1.6;
+        radius = isPortrait ? 2.35 : 1.85;
         break;
       case 'back':
         alpha = -Math.PI / 2;
@@ -488,7 +489,7 @@ export class BallisticsSceneManager {
       case 'iso':
         alpha = Math.PI * 0.34;
         beta = Math.PI * 0.45;
-        radius = isPortrait ? 2.3 : 1.85;
+        radius = isPortrait ? 2.62 : 2.08;
         break;
     }
 
@@ -562,6 +563,9 @@ export class BallisticsSceneManager {
 
   setLandmarksVisible(visible: boolean): void {
     this.landmarksRig?.setVisible(visible);
+    if (visible) {
+      this.landmarksRig?.updateScreenLabels(this.camera, this.canvas);
+    }
     this.callbacks.onLandmarksChanged?.(visible);
   }
 

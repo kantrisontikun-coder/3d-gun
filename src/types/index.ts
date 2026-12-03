@@ -120,6 +120,20 @@ export interface DistanceBallistics {
   effectiveSpreadDeg: number;
 }
 
+export interface SensationSymptomsSpec {
+  /** 0–30 seconds immediate sensation */
+  immediateTh: string;
+  /** Subsequent minutes acute symptoms */
+  subsequentTh: string;
+  /** Physiological mechanism explaining why it feels that way */
+  physiologicalWhyTh: string;
+}
+
+export interface ShotSensationEntry {
+  targetLabelTh: string;
+  sensation: SensationSymptomsSpec;
+}
+
 export interface OrganMedicalSpec {
   id: OrganId;
   nameTh: string;
@@ -131,6 +145,7 @@ export interface OrganMedicalSpec {
   shockwaveTriage: TriageLevel;
   directPathophysiologyTh: string[];
   shockwavePathophysiologyTh: string[];
+  sensation: SensationSymptomsSpec;
   survivalWindowDirectTh: string;
   survivalWindowShockwaveTh: string;
   firstAidAtlsTh: string[];
@@ -145,6 +160,7 @@ export interface ZoneMedicalSpec {
   boneRiskTh: string;
   triage: TriageLevel;
   pathophysiologyTh: string[];
+  sensation: SensationSymptomsSpec;
   survivalWindowTh: string;
   firstAidAtlsTh: string[];
 }
@@ -192,6 +208,7 @@ export interface ShotReport {
   directOrgans: OrganId[];
   shockwaveOrgans: OrganId[];
   zonesHit: AnatomicalZoneId[];
+  sensationEntries: ShotSensationEntry[];
   pathophysiologyTh: string[];
   triageLevel: TriageLevel;
   triageLabelTh: string;
