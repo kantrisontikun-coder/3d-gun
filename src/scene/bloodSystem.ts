@@ -23,6 +23,7 @@ import type {
   SurfaceType,
   VitalsSnapshot,
 } from '../types';
+import type { ArterialSpurtPoint, SeverableZoneId } from '../dismembermentEngine';
 import { isFiniteVector3, isOuterBodySkinMesh } from './stabEngine';
 
 const ARTERIAL_ORGANS = new Set<OrganId>(['heart', 'aorta']);
@@ -74,6 +75,15 @@ export interface SlashBloodInput {
   readonly arcNormals: readonly Vector3[];
   readonly isArterial: boolean;
   readonly maxDepthCm: number;
+  readonly zOffsetSlot: number;
+}
+
+export interface DismembermentStumpBloodInput {
+  readonly woundId: string;
+  readonly zone: SeverableZoneId;
+  readonly stumpWorldPosition: Vector3;
+  readonly stumpOutwardNormal: Vector3;
+  readonly arterialSpurtPoints: readonly ArterialSpurtPoint[];
   readonly zOffsetSlot: number;
 }
 
@@ -446,6 +456,7 @@ export class BloodSimulationSystem {
   private readonly woundSites: WoundBloodSite[] = [];
   private readonly droplets: AnimatedBloodDroplet[] = [];
   private readonly activeParticleSystems: ManagedParticleEntry[] = [];
+  private readonly severImpactPools: Mesh[] = [];
 
   private timeLapseMinutes = 0;
   private graphicsMode: GraphicsQualityMode = 'high';
@@ -1141,6 +1152,171 @@ export class BloodSimulationSystem {
 
     this.pruneExcessWoundSites();
     this.applyTimeLapseToWoundSites();
+  }
+
+  /**
+   * Dismemberment Stump Blood Integration:
+   * - High-pressure pulsing arterial spurts attached directly to severed stump vessels
+   * - Immediate heavy spatter burst outward along stump normal
+   * - Long gravity skin-hugging blood trails running down the standing body below the stump rim
+   */
+  recordDismembermentStumpBlood(input: DismembermentStumpBloodInput): void {
+    const stumpPos = input.stumpWorldPosition;
+    const stumpNorm = input.stumpOutwardNormal.clone().normalize();
+    this.biasPoolCenter(stumpPos.x, stumpPos.z);
+
+    // 1. High-energy initial arterial spray burst outward from severed stump
+    this.spawnSpatterBurst(
+      stumpPos.add(stumpNorm.scale(0.01)),
+      stumpNorm.add(new Vector3(0, 0.22, 0)).normalize(),
+      this.graphicsMode === 'smooth' ? 12 : 24,
+      0.62,
+      input.zone === 'torso_waist' || input.zone === 'neck_head' ? 2.15 : 1.75,
+      true,
+      0.0058
+    );
+
+    // 2. Pulsing arterial ParticleSystems attached to primary severed stump vessels
+    const maxJets = this.graphicsMode === 'smooth' ? 1 : 2;
+    const spurtList =
+      input.arterialSpurtPoints.length > 0
+        ? input.arterialSpurtPoints.slice(0, maxJets)
+        : [
+            {
+              vesselName: 'Major Stump Artery',
+              vesselNameTh: 'หลอดเลือดแดงใหญ่บริเวณตอแผล',
+              worldPosition: stumpPos.clone(),
+              outwardNormal: stumpNorm.clone(),
+              pressureFactor: 0.92,
+              pulseBpmScale: 1.0,
+            },
+          ];
+
+    const jetCap = this.graphicsMode === 'smooth' ? 75 : 120;
+    for (let i = 0; i < spurtList.length; i++) {
+      const sp = spurtList[i];
+      const jetDir = sp.outwardNormal.clone().normalize();
+      const ps = new ParticleSystem(`dismember_arterial_${input.woundId}_${i}`, jetCap, this.scene);
+      ps.particleTexture = this.dropletTex;
+      ps.emitter = sp.worldPosition.add(jetDir.scale(0.004));
+      ps.minEmitBox = new Vector3(-0.004, -0.004, -0.004);
+      ps.maxEmitBox = new Vector3(0.004, 0.004, 0.004);
+      ps.minSize = 0.006;
+      ps.maxSize = 0.016;
+      ps.minLifeTime = 0.36;
+      ps.maxLifeTime = 0.88;
+      const baseRate = Math.round((this.graphicsMode === 'smooth' ? 95 : 145) * sp.pressureFactor);
+      ps.emitRate = baseRate;
+      ps.direction1 = jetDir.scale(0.95).add(new Vector3(-0.18, 0.14, -0.18));
+      ps.direction2 = jetDir.scale(1.48).add(new Vector3(0.18, 0.44, 0.18));
+      ps.minEmitPower = 0.95 * sp.pressureFactor;
+      ps.maxEmitPower = 2.05 * sp.pressureFactor;
+      ps.gravity = new Vector3(0, -4.1, 0);
+      ps.color1 = PARTICLE_CRIMSON_1.clone();
+      ps.color2 = PARTICLE_CRIMSON_2.clone();
+      ps.colorDead = PARTICLE_CRIMSON_DEAD.clone();
+      ps.blendMode = ParticleSystem.BLENDMODE_STANDARD;
+      ps.start();
+
+      this.registerBleedingParticleSystem(ps, jetCap, input.woundId, 'stab_arterial', {
+        isEmbedded: false,
+        baseEmitRate: baseRate,
+        isArterial: true,
+      });
+      const latestPs = this.activeParticleSystems[this.activeParticleSystems.length - 1];
+      if (latestPs && latestPs.ps === ps) {
+        // Initial residual-pressure surge keeps gushing dramatically for 3.2s even if instant arrest occurs
+        latestPs.withdrawalSurgeRemainingSec = 3.2;
+      }
+    }
+
+    // 3. Long gravity skin-hugging blood trails cascading down from the lower rim of the standing stump
+    const ref = Math.abs(Vector3.Dot(stumpNorm, Vector3.Forward())) < 0.9 ? Vector3.Forward() : Vector3.Right();
+    const uAxis = Vector3.Cross(ref, stumpNorm).normalize();
+    const vAxis = Vector3.Cross(stumpNorm, uAxis).normalize();
+    const rimRadius = input.zone === 'torso_waist' ? 0.10 : input.zone === 'neck_head' ? 0.045 : 0.04;
+    const trailAngles = input.zone === 'torso_waist' ? [0, Math.PI * 0.5, Math.PI, Math.PI * 1.5] : [0, Math.PI];
+
+    for (let t = 0; t < trailAngles.length; t++) {
+      const ang = trailAngles[t];
+      const radial = uAxis.scale(Math.cos(ang)).add(vAxis.scale(Math.sin(ang)));
+      const trailOrigin = stumpPos
+        .add(radial.scale(rimRadius))
+        .subtract(stumpNorm.scale(0.014));
+      this.createWoundSite({
+        woundId: input.woundId,
+        sourceMode: 'slash',
+        shotNumber: 0,
+        appearAtU: 0,
+        worldPos: trailOrigin,
+        normal: radial.normalize(),
+        isArterial: true,
+        isExit: false,
+        surfaceType: 'skin',
+        momentumFactor: 2.35,
+        heavyBruising: false,
+        pendingSpatter: null,
+        isEmbedded: false,
+        startEnabled: true,
+        liftSlot: input.zOffsetSlot + t,
+      });
+    }
+
+    this.pruneExcessWoundSites();
+    this.applyTimeLapseToWoundSites();
+  }
+
+  /**
+   * Spawns a radial wet blood splash & persistent glossy floor splatter pool
+   * at the exact world contact position where a severed limb or torso strikes the floor.
+   */
+  spawnSeveredFloorImpactBlood(worldPos: Vector3, zone: SeverableZoneId): void {
+    const floorOrigin = new Vector3(worldPos.x, Math.max(0.012, worldPos.y + 0.012), worldPos.z);
+
+    // 1. Radial low-angle floor splash droplets
+    this.spawnSpatterBurst(
+      floorOrigin,
+      new Vector3(0, 0.32, 0).normalize(),
+      this.graphicsMode === 'smooth' ? 8 : 16,
+      1.28,
+      zone === 'torso_waist' ? 1.55 : 1.15,
+      true,
+      0.0052
+    );
+
+    // 2. Persistent glossy crimson floor splatter puddle under the fallen severed part
+    const maxPools = this.graphicsMode === 'smooth' ? 5 : 8;
+    while (this.severImpactPools.length >= maxPools) {
+      const oldest = this.severImpactPools.shift();
+      if (oldest && !oldest.isDisposed()) {
+        oldest.material = null;
+        oldest.dispose(false, false);
+      }
+    }
+
+    const poolRadius =
+      zone === 'torso_waist'
+        ? 0.42
+        : zone === 'left_leg' || zone === 'right_leg'
+          ? 0.30
+          : 0.24;
+    const pool = MeshBuilder.CreateDisc(
+      `sever_floor_pool_${Date.now()}_${this.severImpactPools.length}`,
+      { radius: poolRadius, tessellation: 24 },
+      this.scene
+    );
+    pool.rotation.x = Math.PI / 2;
+    pool.rotation.z = Math.random() * Math.PI * 2;
+    pool.position.set(
+      worldPos.x,
+      0.0028 + this.severImpactPools.length * 0.00025,
+      worldPos.z
+    );
+    pool.material = this.matBloodPool;
+    pool.isPickable = false;
+    pool.metadata = { isBloodVisual: true, isSeverFloorPool: true };
+    pool.parent = this.worldBloodRoot;
+    this.severImpactPools.push(pool);
   }
 
   /** Disposes blood sites & particle systems belonging to a single FIFO-evicted wound */
@@ -1923,10 +2099,17 @@ export class BloodSimulationSystem {
         } else {
           // Pulsatile arterial spurt synced to live HR + Tamponade/Surge modulation
           const bpScale = Math.max(0.28, Math.min(1.3, currentVitals.bpSys / 115));
-          psEntry.ps.emitRate =
-            currentVitals.hrBpm > 10
-              ? Math.round(psEntry.baseEmitRate * systolicPulse * bpScale * tamponadeMult * surgeMult)
-              : 0;
+          if (currentVitals.hrBpm > 10) {
+            psEntry.ps.emitRate = Math.round(
+              psEntry.baseEmitRate * systolicPulse * bpScale * tamponadeMult * surgeMult
+            );
+          } else if (psEntry.withdrawalSurgeRemainingSec > 0) {
+            // Residual vascular pressure continues spurting briefly right after catastrophic transection
+            const decay01 = Math.min(1, psEntry.withdrawalSurgeRemainingSec / 3.2);
+            psEntry.ps.emitRate = Math.round(psEntry.baseEmitRate * decay01 * (0.45 + 0.55 * systolicPulse));
+          } else {
+            psEntry.ps.emitRate = 0;
+          }
         }
       }
     }
@@ -1981,7 +2164,9 @@ export class BloodSimulationSystem {
     }
 
     const hasVisibleWound =
-      this.woundSites.some((s) => s.root.isEnabled()) || this.activeParticleSystems.length > 0;
+      this.woundSites.some((s) => s.root.isEnabled()) ||
+      this.activeParticleSystems.length > 0 ||
+      this.severImpactPools.length > 0;
 
     // 3. Rhythmic Arterial Spurting droplets synced to live HR (ONLY from visible/impacted wounds)
     if (hasVisibleWound && currentVitals.hrBpm > 10) {
@@ -2048,6 +2233,14 @@ export class BloodSimulationSystem {
       this.disposeParticleSystemSafely(entry.ps);
     }
     this.activeParticleSystems.length = 0;
+
+    for (const pool of this.severImpactPools) {
+      if (!pool.isDisposed()) {
+        pool.material = null;
+        pool.dispose(false, false);
+      }
+    }
+    this.severImpactPools.length = 0;
 
     for (const site of this.woundSites) {
       for (const m of site.meshes) {

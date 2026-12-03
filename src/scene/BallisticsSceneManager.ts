@@ -22,6 +22,7 @@ import {
 } from '../cumulativeTraumaAnalyzer';
 import { getDefaultAmmoForWeapon, resolveWeaponSpec } from '../data/ammoTypes';
 import { WEAPONS } from '../data/weapons';
+import { DismembermentController } from '../dismembermentEngine';
 import { CumulativeVitalsSimulator } from '../medical/vitalsSimulator';
 import { type MeleeAudioEngine, meleeAudioEngine } from '../meleeAudioEngine';
 import { OrganPhysicsController } from '../organPhysics';
@@ -168,6 +169,7 @@ export class BallisticsSceneManager {
   private weaponRig: WeaponRigController | null = null;
   private stabController: StabController | null = null;
   private slashController: SlashController | null = null;
+  private dismembermentController: DismembermentController | null = null;
 
   private floorMat: PBRMaterial;
   private ringMat: PBRMaterial;
@@ -672,6 +674,20 @@ export class BallisticsSceneManager {
       this.bloodSystem
     );
 
+    this.dismembermentController = new DismembermentController(this.scene, {
+      subjectRig: this.subjectRig,
+      floorY: 0,
+      worldScale: 1.0,
+      onSeveredPartHitFloor: (worldPos, zone) => {
+        this.bloodSystem?.spawnSeveredFloorImpactBlood(worldPos, zone);
+      },
+    });
+    this.dismembermentController.bindCharacter(
+      this.character.meshes,
+      this.character.worldBounds,
+      this.organsRig
+    );
+
     this.slashController = new SlashController(
       this.scene,
       this.canvas,
@@ -681,23 +697,71 @@ export class BallisticsSceneManager {
       () => this.character?.worldBounds ?? null,
       {
         onStateChanged: (state) => this.callbacks.onSlashStateChanged?.(state),
-        onSlashCommitted: (ev) => {
-          this.vitals.recordSlash(ev.result.report);
-          this.bloodSystem?.recordSlashBlood({
+        onSeverExecuted: (ev) => {
+          const { severResult, slashResult } = ev;
+          this.vitals.recordDismemberment(severResult.zone);
+          this.bloodSystem?.recordDismembermentStumpBlood({
             woundId: ev.woundId,
-            arcPoints: ev.result.arcPoints,
-            arcNormals: ev.result.arcNormals,
-            isArterial: ev.result.hasMajorVesselOrHeartHit,
-            maxDepthCm: ev.result.maxDepthCm,
+            zone: severResult.zone,
+            stumpWorldPosition: severResult.stumpWorldPosition,
+            stumpOutwardNormal: severResult.stumpOutwardNormal,
+            arterialSpurtPoints: severResult.arterialSpurtPoints,
             zOffsetSlot: ev.zOffsetSlot,
           });
+
+          // Intense organ shockwave & immediate cardiac arrest recoil on torso/neck transection
+          const isCatastrophicCore =
+            severResult.zone === 'torso_waist' || severResult.zone === 'neck_head';
+          this.organPhysics?.applyImpactImpulse(
+            severResult.stumpWorldPosition,
+            slashResult.cutDir,
+            isCatastrophicCore ? 1500 : 920,
+            isCatastrophicCore ? 28 : 20
+          );
+
+          // Strong physical knockback recoil on subjectRig from the severing cleave
+          const horiz = new Vector3(slashResult.cutDir.x, 0, slashResult.cutDir.z);
+          if (horiz.lengthSquared() > 1e-4) {
+            horiz.normalize();
+            this.recoilVel.addInPlace(horiz.scale(isCatastrophicCore ? 0.36 : 0.22));
+          }
+
+          if (isCatastrophicCore) {
+            this.heartFatalTrauma = true;
+            this.heartTamponadeLevel = 1.0;
+            this.livingAnatomy?.recordExternalOrganTrauma({
+              rightLungInjured: severResult.zone === 'torso_waist',
+              leftLungInjured: severResult.zone === 'torso_waist',
+              heartTamponadeBoost: 1.0,
+              hemoperitoneumBoost: severResult.zone === 'torso_waist' ? 1.0 : 0.45,
+            });
+          }
+
+          this.debugState.totalShots = this.vitals.getTotalWounds();
+          this.debugState.lastHitSummary = `ตัดขาด: ${slashResult.preset.shortNameTh} (${severResult.zone})`;
+          this.callbacks.onDebugUpdated?.({ ...this.debugState });
+          this.emitTimeLapseState();
+          this.emitCumulativeTraumaReport(true);
+        },
+        onSlashCommitted: (ev) => {
+          this.vitals.recordSlash(ev.result.report);
+          if (!ev.severResult) {
+            this.bloodSystem?.recordSlashBlood({
+              woundId: ev.woundId,
+              arcPoints: ev.result.arcPoints,
+              arcNormals: ev.result.arcNormals,
+              isArterial: ev.result.hasMajorVesselOrHeartHit,
+              maxDepthCm: ev.result.maxDepthCm,
+              zOffsetSlot: ev.zOffsetSlot,
+            });
+          }
 
           // Organ soft-body impulse + physiological trauma flags on slash cut
           const midPt =
             ev.result.arcPoints.length > 0
               ? ev.result.arcPoints[Math.floor(ev.result.arcPoints.length * 0.5)]
               : null;
-          if (midPt) {
+          if (midPt && !ev.severResult) {
             const slashEnergy = Math.max(
               60,
               ev.result.report.swingForceN * 0.75 + ev.result.maxDepthCm * 14
@@ -750,7 +814,9 @@ export class BallisticsSceneManager {
           }
 
           this.debugState.totalShots = this.vitals.getTotalWounds();
-          this.debugState.lastHitSummary = `ฟัน: ${ev.result.preset.shortNameTh} ${ev.result.incisionLengthCm.toFixed(1)}×${ev.result.maxDepthCm.toFixed(1)} ซม.`;
+          this.debugState.lastHitSummary = ev.severResult
+            ? `ตัดขาด: ${ev.result.preset.shortNameTh} (${ev.severResult.zone})`
+            : `ฟัน: ${ev.result.preset.shortNameTh} ${ev.result.incisionLengthCm.toFixed(1)}×${ev.result.maxDepthCm.toFixed(1)} ซม.`;
           this.callbacks.onDebugUpdated?.({ ...this.debugState });
           this.emitTimeLapseState();
           this.emitCumulativeTraumaReport(true);
@@ -771,7 +837,8 @@ export class BallisticsSceneManager {
         },
       },
       this.traumaRegistry,
-      this.bloodSystem
+      this.bloodSystem,
+      this.dismembermentController
     );
 
     this.applyCalibration(this.calibration, false);
@@ -818,6 +885,11 @@ export class BallisticsSceneManager {
     this.character.rootNode.parent = this.subjectRig;
     this.character.setXRayTheme(this.backgroundPreset);
     this.character.setXRayMode(prevXRay.enabled, prevXRay.opacity);
+    this.dismembermentController?.bindCharacter(
+      this.character.meshes,
+      this.character.worldBounds,
+      this.organsRig
+    );
 
     this.applyCalibration(this.calibration, false);
     this.callbacks.onXRayChanged?.(prevXRay.enabled, prevXRay.opacity);
@@ -996,6 +1068,7 @@ export class BallisticsSceneManager {
       this.weaponRig?.update(this.camera, dt, this.camera.target);
       this.ballistics?.update(dt, this.elapsedTotalSec);
       this.bloodSystem?.update(dt, liveVitals);
+      this.dismembermentController?.update(physDt);
 
       if (this.organPhysics) {
         this.subjectRig.position.subtractToRef(this.prevRigPos, this.scratchRigPosDelta);
@@ -1091,6 +1164,10 @@ export class BallisticsSceneManager {
 
   getSlashController(): SlashController | null {
     return this.slashController;
+  }
+
+  getDismembermentController(): DismembermentController | null {
+    return this.dismembermentController;
   }
 
   // --- Weapon, Ammo & Distance ---
@@ -1412,6 +1489,7 @@ export class BallisticsSceneManager {
     this.ballistics?.clearAllShots();
     this.stabController?.resetSession();
     this.slashController?.resetSession();
+    this.dismembermentController?.reset();
     this.bloodSystem?.clearAll();
     this.livingAnatomy?.reset();
     this.organPhysics?.reset();
@@ -1480,6 +1558,7 @@ export class BallisticsSceneManager {
   // --- View & Layer Controls ---
   setXRayMode(enabled: boolean, opacity?: number): void {
     this.character?.setXRayMode(enabled, opacity);
+    this.dismembermentController?.syncStandingMaterialsFromOriginals();
     const st = this.getXRayState();
     this.stabController?.setXRayState(st.enabled, st.opacity);
     this.slashController?.setXRayMode(st.enabled);
@@ -1618,6 +1697,8 @@ export class BallisticsSceneManager {
     this.stabController = null;
     this.slashController?.dispose();
     this.slashController = null;
+    this.dismembermentController?.dispose();
+    this.dismembermentController = null;
     this.bloodSystem?.dispose();
     this.bloodSystem = null;
     this.character?.dispose();

@@ -97,6 +97,8 @@ export class BallisticsHudController {
   private slashForceValEl!: HTMLElement;
   private slashPitchSlider!: HTMLInputElement;
   private slashPitchValEl!: HTMLElement;
+  private slashDismemberBtn!: HTMLButtonElement;
+  private slashSeverHintEl!: HTMLElement;
   private slashExecuteBtn!: HTMLButtonElement;
 
   // Minimal Top Bar
@@ -517,7 +519,7 @@ export class BallisticsHudController {
                 <label for="slider-slash-force">แรงเหวี่ยงฟัน</label>
                 <span id="val-slash-force" class="slider-num">320 นิวตัน</span>
               </div>
-              <input id="slider-slash-force" type="range" min="80" max="700" step="10" value="320" />
+              <input id="slider-slash-force" type="range" min="80" max="1200" step="10" value="320" />
             </div>
             <div class="stab-slider-cell">
               <div class="stab-slider-hdr">
@@ -528,9 +530,12 @@ export class BallisticsHudController {
             </div>
           </div>
 
+          <div id="slash-sever-hint" class="slash-sever-hint hidden" role="status" aria-live="polite">⚡ แรงฟันถึงเกณฑ์ตัดขาดได้</div>
+
           <div class="stab-actions-row">
             <button type="button" id="btn-slash-draw" class="btn btn-xs slash-draw-btn" title="ลากนิ้วข้ามร่างกายเพื่อวาดแนวฟัน">✏️ วาดเส้นฟัน</button>
             <button type="button" id="btn-slash-clear" class="btn btn-xs" title="ล้างเฉพาะเส้นร่างแนวฟันที่ยังไม่ฟัน (แผลที่ฟันแล้วจะไม่หาย)">ล้างเส้นร่าง</button>
+            <button type="button" id="btn-slash-dismember" class="btn btn-xs slash-dismember-btn active" title="เปิด/ปิดระบบตัดขาดแขน ขา ลำคอ หรือลำตัวตามหลักชีวกลศาสตร์">ตัดขาด: เปิด</button>
             <div class="segmented-group slash-quick-group" role="group" aria-label="แนวฟันด่วน">
               <button type="button" class="btn btn-xs slash-quick-btn active" data-quick-arc="horizontal" title="วางแนวฟันแนวนอนเมื่อแตะร่างกาย">แนวนอน</button>
               <button type="button" class="btn btn-xs slash-quick-btn" data-quick-arc="diag_down" title="วางแนวฟันเฉียงลงเมื่อแตะร่างกาย">เฉียงลง</button>
@@ -601,6 +606,8 @@ export class BallisticsHudController {
     this.slashForceValEl = this.root.querySelector('#val-slash-force')!;
     this.slashPitchSlider = this.root.querySelector('#slider-slash-pitch')!;
     this.slashPitchValEl = this.root.querySelector('#val-slash-pitch')!;
+    this.slashDismemberBtn = this.root.querySelector('#btn-slash-dismember')!;
+    this.slashSeverHintEl = this.root.querySelector('#slash-sever-hint')!;
     this.slashExecuteBtn = this.root.querySelector('#btn-slash-execute')!;
 
     this.resetBtn = this.root.querySelector('#btn-reset-shots')!;
@@ -742,6 +749,18 @@ export class BallisticsHudController {
       const val = Number(this.slashPitchSlider.value);
       this.slashPitchValEl.textContent = `${val}°`;
       this.sceneManager.getSlashController()?.setBladePitchDeg(val);
+    });
+
+    this.slashDismemberBtn.addEventListener('click', () => {
+      const ctrl = this.sceneManager.getSlashController();
+      if (!ctrl) return;
+      const next = !ctrl.isDismembermentEnabled();
+      ctrl.setDismembermentEnabled(next);
+      this.showToast(
+        next
+          ? 'เปิดระบบตัดขาดอวัยวะ — อาวุธหนักและแรงฟันสูงจะตัดแขน-ขา ลำคอ หรือลำตัวขาดได้'
+          : 'ปิดระบบตัดขาดอวัยวะ — สร้างเฉพาะบาดแผลฟันลึกโดยไม่ตัดชิ้นส่วนขาด'
+      );
     });
 
     this.slashExecuteBtn.addEventListener('click', () => {
@@ -1445,14 +1464,7 @@ export class BallisticsHudController {
       }
       const ctrl = this.sceneManager.getSlashController();
       if (ctrl) {
-        this.syncSlashStateUi({
-          drawMode: ctrl.isDrawMode(),
-          hasArc: ctrl.hasValidArc(),
-          arcLengthCm: 0,
-          isAnimating: ctrl.getIsAnimating(),
-          activeQuickArc: ctrl.getActiveQuickArc(),
-          presetId: ctrl.getPresetId(),
-        });
+        this.syncSlashStateUi(ctrl.getUiState());
       }
     } else {
       this.syncModeUi(this.sceneManager.getInteractionMode());
@@ -1485,6 +1497,13 @@ export class BallisticsHudController {
     this.topbarSlashActionBtn.textContent = state.drawMode ? '✏️ กำลังวาด...' : '✏️ วาดเส้นฟัน';
     if (this.sceneManager.getSimulatorMode() === 'slash') {
       this.modeOrbitBtn.classList.toggle('active', !state.drawMode);
+    }
+    this.slashDismemberBtn.classList.toggle('active', state.dismembermentEnabled);
+    this.slashDismemberBtn.textContent = state.dismembermentEnabled ? 'ตัดขาด: เปิด' : 'ตัดขาด: ปิด';
+    const showHint = Boolean(state.canSeverWithCurrentSettings && state.severHintTh);
+    this.slashSeverHintEl.classList.toggle('hidden', !showHint);
+    if (state.severHintTh) {
+      this.slashSeverHintEl.textContent = `⚡ ${state.severHintTh}`;
     }
     this.slashExecuteBtn.disabled = !state.hasArc || state.isAnimating;
     this.root.querySelectorAll<HTMLButtonElement>('.slash-quick-btn').forEach((btn) => {
@@ -2415,11 +2434,17 @@ export class BallisticsHudController {
       ? `<div class="forensic-note" style="margin-top:6px;"><strong>ข้อสังเกตเชิงกายวิภาคตามบริเวณ:</strong> ${report.regionalNote}</div>`
       : '';
 
+    const severedBannerHtml = report.severedLabelTh
+      ? `<div class="forensic-note" style="margin-top:8px;border-color:rgba(248,113,113,0.65);background:rgba(220,38,38,0.18);color:#fee2e2;"><strong>⚠️ การตัดขาดอวัยวะสมบูรณ์ (Dismemberment):</strong> ${report.severedLabelTh}</div>`
+      : '';
+
     this.reportBodyEl.innerHTML = `
       <div class="triage-banner triage-banner-${report.triageLevel}">
         <div class="triage-banner-title">${report.triageLabelTh}</div>
         <div class="triage-banner-window">⏱ หน้าต่างเวลาวิกฤต (Survival Window): ${report.survivalWindowTh}</div>
       </div>
+
+      ${severedBannerHtml}
 
       <div class="report-section">
         <h3>📟 มอนิเตอร์สัญญาณชีพและเลือดเสียสะสม (Cumulative Trauma Monitor)</h3>
@@ -2469,9 +2494,15 @@ export class BallisticsHudController {
     this.bindTraumaMonitorButtons();
 
     if (!silent) {
-      this.showToast(
-        `${report.woundTypeTh}: ยาว ${report.incisionLengthCm.toFixed(1)} × ลึก ${report.maxDepthCm.toFixed(1)} ซม. — แตะปุ่ม "รายงาน (${totalWounds} แผล)" ด้านล่าง`
-      );
+      if (report.severedLabelTh) {
+        this.showToast(
+          `⚔ ${report.severedLabelTh} — แตะปุ่ม "รายงาน (${totalWounds} แผล)" เพื่อดูรายงานนิติเวช`
+        );
+      } else {
+        this.showToast(
+          `${report.woundTypeTh}: ยาว ${report.incisionLengthCm.toFixed(1)} × ลึก ${report.maxDepthCm.toFixed(1)} ซม. — แตะปุ่ม "รายงาน (${totalWounds} แผล)" ด้านล่าง`
+        );
+      }
     }
   }
 
