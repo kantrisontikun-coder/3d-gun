@@ -1056,7 +1056,9 @@ export class BallisticsHudController {
       this.sceneManager.setLandmarksVisible(this.landmarksCheckbox.checked);
     });
     this.soundCheckbox.addEventListener('change', () => {
-      this.sceneManager.audio.setMuted(!this.soundCheckbox.checked);
+      const muted = !this.soundCheckbox.checked;
+      this.sceneManager.audio.setMuted(muted);
+      this.sceneManager.meleeAudio.setMuted(muted);
     });
 
     // Replay last shot inside Menu
