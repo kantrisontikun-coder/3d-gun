@@ -1879,7 +1879,8 @@ export class BloodSimulationSystem {
     let hematomaIntensity = opts.heavyBruising ? 0.85 : 0.42;
 
     if (opts.surfaceType === 'cloth') {
-      // Cloth Wicking Stain: expanding crimson fabric soak disc
+      // Cloth Wicking Stain: realistic anatomical fabric soak disc (strictly clamped <= 7.2 cm diameter
+      // so high-energy rifle hits on shorts/pants/hips NEVER balloon into a giant 25–30 cm dark-red disc!)
       const stain = MeshBuilder.CreatePlane(`${siteId}_cloth_stain`, { size: 1 }, this.scene);
       stain.material = this.matClothStain;
       stain.isPickable = false;
@@ -1887,9 +1888,12 @@ export class BloodSimulationSystem {
       stain.parent = root;
       stain.position.copyFrom(posLocal.add(nLocal.scale(0.0012)));
       stain.rotationQuaternion = makeAlignedQuat();
-      clothBaseScale = (opts.isExit ? 0.044 : 0.028) * (0.85 + opts.momentumFactor * 0.2);
-      clothMaxScale = (opts.isExit ? 0.175 : 0.125) * (0.85 + opts.momentumFactor * 0.25);
+      const rawBase = (opts.isExit ? 0.024 : 0.018) * (0.85 + Math.min(1.5, opts.momentumFactor) * 0.14);
+      const rawMax = (opts.isExit ? 0.056 : 0.044) * (0.85 + Math.min(1.5, opts.momentumFactor) * 0.18);
+      clothBaseScale = Math.min(0.028, rawBase);
+      clothMaxScale = Math.min(0.072, rawMax);
       stain.scaling.set(clothBaseScale, clothBaseScale, 1);
+      stain.visibility = 0.78;
       clothStainMesh = stain;
       meshes.push(stain);
     }
@@ -2088,8 +2092,9 @@ export class BloodSimulationSystem {
       const bruWorld = opts.worldPos.add(nWorld.scale(0.0016 + liftExtra));
       bru.position.copyFrom(Vector3.TransformCoordinates(bruWorld, invBodyWorldMat));
       bru.rotationQuaternion = makeAlignedQuat();
-      hematomaMaxScale =
+      const rawHemScale =
         (opts.isExit ? 0.115 : 0.078) * Math.min(1.65, 0.8 + opts.momentumFactor * 0.45);
+      hematomaMaxScale = opts.sourceMode === 'firearm' ? Math.min(0.068, rawHemScale) : rawHemScale;
       hematomaIntensity = Math.min(
         1,
         (opts.heavyBruising ? 0.92 : 0.5) * (0.8 + opts.momentumFactor * 0.22)

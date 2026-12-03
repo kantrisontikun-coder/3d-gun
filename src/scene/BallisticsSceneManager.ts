@@ -1651,6 +1651,7 @@ export class BallisticsSceneManager {
     this.character?.setXRayMode(enabled, opacity);
     this.dismembermentController?.syncStandingMaterialsFromOriginals();
     const st = this.getXRayState();
+    this.ballistics?.setXRayMode(st.enabled);
     this.stabController?.setXRayState(st.enabled, st.opacity);
     this.slashController?.setXRayMode(st.enabled);
     this.traumaRegistry.setXRayVisible(st.enabled);
