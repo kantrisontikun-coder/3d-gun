@@ -617,9 +617,12 @@ body.mode-aim-cursor #render-canvas {
 .bottom-compact-bar {
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 8px;
+  gap: 6px;
+  padding: 6px 7px;
   border-radius: 14px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .compact-weapon-btn {
@@ -628,16 +631,26 @@ body.mode-aim-cursor #render-canvas {
   border: 1px solid rgba(244, 63, 94, 0.42);
   color: #ffe4e6;
   font-family: var(--font-sans);
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   font-weight: 600;
-  padding: 6px 10px;
+  padding: 6px 8px;
   border-radius: 9px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   white-space: nowrap;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+}
+
+#weapon-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
 }
 
 .compact-weapon-btn.active {
@@ -646,31 +659,36 @@ body.mode-aim-cursor #render-canvas {
 }
 
 .pill-caret {
-  font-size: 0.68rem;
+  font-size: 0.66rem;
   opacity: 0.8;
+  flex-shrink: 0;
 }
 
 .compact-xray-wrap {
-  flex: 1;
+  flex: 1 1 84px;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   background: rgba(9, 15, 21, 0.6);
   border: 1px solid var(--border-subtle);
   border-radius: 9px;
-  padding: 3px 8px 3px 4px;
+  padding: 3px 7px 3px 4px;
+  overflow: hidden;
 }
 
 .btn-xray-pill {
-  padding: 4px 8px;
-  font-size: 0.7rem;
+  padding: 4px 6px;
+  font-size: 0.68rem;
   border-radius: 6px;
+  flex-shrink: 0;
 }
 
 .mini-xray-slider {
+  flex: 1 1 0%;
+  width: 100%;
+  min-width: 24px;
   height: 4px;
-  min-width: 44px;
 }
 
 .report-trigger-btn {
@@ -679,9 +697,9 @@ body.mode-aim-cursor #render-canvas {
   background: rgba(45, 212, 191, 0.2);
   color: #f0fdfa;
   font-family: var(--font-sans);
-  font-size: 0.73rem;
+  font-size: 0.7rem;
   font-weight: 700;
-  padding: 6px 10px;
+  padding: 6px 8px;
   border-radius: 9px;
   cursor: pointer;
   white-space: nowrap;

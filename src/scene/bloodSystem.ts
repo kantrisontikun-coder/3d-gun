@@ -38,7 +38,20 @@ interface AnimatedBloodDroplet {
   baseScale: number;
 }
 
+interface PendingSpatterBurst {
+  origin: Vector3;
+  dir: Vector3;
+  count: number;
+  spreadRad: number;
+  speedBase: number;
+  isArterial: boolean;
+  radiusBase: number;
+  fired: boolean;
+}
+
 interface WoundBloodSite {
+  shotNumber: number;
+  appearAtU: number; // 0.35 for entry impact, 0.85 for exit rupture
   root: TransformNode;
   meshes: Mesh[];
   worldOriginLocal: Vector3; // local to subjectRig
@@ -54,6 +67,7 @@ interface WoundBloodSite {
   hematomaMesh: Mesh | null;
   hematomaMaxScale: number;
   hematomaIntensity: number;
+  pendingSpatter: PendingSpatterBurst | null;
   spurtTimer: number;
 }
 
@@ -272,6 +286,7 @@ export class BloodSimulationSystem {
   private timeLapseMinutes = 0;
   private graphicsMode: GraphicsQualityMode = 'high';
   private heartPulseAccum = 0;
+  private latestShotNumber = 0;
 
   constructor(
     scene: Scene,
@@ -369,6 +384,51 @@ export class BloodSimulationSystem {
     return this.timeLapseMinutes;
   }
 
+  /**
+   * Synchronizes the latest shot's blood decals, bruises, back-spatter (u >= 0.35),
+   * and exit wounds / forward-spatter (u >= 0.85) strictly to the Slow-Mo / Scrubber progress!
+   * Works identically during live slow-motion playback AND manual forward/backward scrubbing.
+   */
+  syncLatestShotProgress(u01: number): void {
+    const u = Math.max(0, Math.min(1, u01));
+    let anyEnabled = false;
+
+    for (const site of this.woundSites) {
+      if (site.shotNumber < this.latestShotNumber) {
+        site.root.setEnabled(true);
+        anyEnabled = true;
+        continue;
+      }
+
+      const shouldShow = u >= site.appearAtU;
+      site.root.setEnabled(shouldShow);
+      if (shouldShow) {
+        anyEnabled = true;
+        if (site.pendingSpatter && !site.pendingSpatter.fired) {
+          site.pendingSpatter.fired = true;
+          const sp = site.pendingSpatter;
+          this.spawnSpatterBurst(
+            sp.origin,
+            sp.dir,
+            sp.count,
+            sp.spreadRad,
+            sp.speedBase,
+            sp.isArterial,
+            sp.radiusBase
+          );
+        }
+      } else if (site.pendingSpatter) {
+        // Re-arm spatter burst when scrubbing backward before impact/exit so replay fires crisply again
+        site.pendingSpatter.fired = false;
+      }
+    }
+
+    if (!anyEnabled) {
+      this.poolCurrentScale = 0;
+      this.groundPoolMesh.setEnabled(false);
+    }
+  }
+
   recordShotBlood(report: ShotReport): void {
     const isArterial =
       report.directOrgans.some((id) => ARTERIAL_ORGANS.has(id)) ||
@@ -377,6 +437,13 @@ export class BloodSimulationSystem {
 
     const hitProjectiles = report.projectiles.filter((p) => p.hitCharacter && p.entryPoint);
     if (hitProjectiles.length === 0) return;
+
+    // Ensure all previous shots remain visible before registering the new shot starting at u = 0
+    for (const prevSite of this.woundSites) {
+      prevSite.root.setEnabled(true);
+      if (prevSite.pendingSpatter) prevSite.pendingSpatter.fired = true;
+    }
+    this.latestShotNumber = report.shotNumber;
 
     // Bias ground pool slightly toward wound X/Z while staying underneath body
     const primaryEntry = hitProjectiles[0].entryPoint!;
@@ -412,18 +479,8 @@ export class BloodSimulationSystem {
       const hitMeshName = proj.hitMeshNames[0] || report.hitMeshNames[0] || '';
       const surfaceType = this.getSurfaceType(hitMeshName);
 
-      // 1. Entry wound blood site (skin drip OR cloth wicking + subcutaneous hematoma)
-      this.createWoundSite(
-        entryPos,
-        entryNorm,
-        isArterial,
-        false,
-        surfaceType,
-        momentumFactor,
-        report.weapon.isSlug || proj.hitBone || report.weapon.expandsOnImpact
-      );
-
-      // 2. Entry Back-spatter (small fine mist spraying back toward shooter along entryNormal)
+      // Deferred Back-spatter burst: fires ONLY when bullet reaches entry skin (u >= 0.35)!
+      let entrySpatter: PendingSpatterBurst | null = null;
       if (i < 2) {
         const backCount =
           this.graphicsMode === 'smooth'
@@ -431,18 +488,33 @@ export class BloodSimulationSystem {
             : report.forensic.isContactRange || report.weapon.category === 'shotgun'
               ? 8
               : 5;
-        this.spawnSpatterBurst(
-          entryPos.add(entryNorm.scale(0.01)),
-          entryNorm,
-          backCount,
-          0.55,
-          0.9 + momentumFactor * 0.4,
+        entrySpatter = {
+          origin: entryPos.add(entryNorm.scale(0.01)),
+          dir: entryNorm.clone(),
+          count: backCount,
+          spreadRad: 0.55,
+          speedBase: 0.9 + momentumFactor * 0.4,
           isArterial,
-          0.0042
-        );
+          radiusBase: 0.0042,
+          fired: false,
+        };
       }
 
-      // 3. Exit wound blood site + Large Forward-spatter cone (if Through-and-Through)
+      // 1. Entry wound blood site (hidden until u >= 0.35!)
+      this.createWoundSite(
+        report.shotNumber,
+        0.35,
+        entryPos,
+        entryNorm,
+        isArterial,
+        false,
+        surfaceType,
+        momentumFactor,
+        report.weapon.isSlug || proj.hitBone || report.weapon.expandsOnImpact,
+        entrySpatter
+      );
+
+      // 2. Exit wound blood site + Deferred Forward-spatter cone (hidden until u >= 0.85!)
       if (proj.isThroughAndThrough && proj.exitPoint) {
         const exitPos = new Vector3(proj.exitPoint.x, proj.exitPoint.y, proj.exitPoint.z);
         const exitNorm = proj.exitNormal
@@ -451,31 +523,36 @@ export class BloodSimulationSystem {
         const exitMeshName = proj.hitMeshNames[proj.hitMeshNames.length - 1] || hitMeshName;
         const exitSurface = this.getSurfaceType(exitMeshName);
 
+        let exitSpatter: PendingSpatterBurst | null = null;
+        if (i < 2) {
+          const fwdCount =
+            this.graphicsMode === 'smooth'
+              ? 6
+              : Math.min(18, Math.round(9 + proj.exitToEntryRatio * 2.4));
+          exitSpatter = {
+            origin: exitPos.add(exitNorm.scale(0.014)),
+            dir: exitNorm.clone(),
+            count: fwdCount,
+            spreadRad: 0.38,
+            speedBase: 1.45 + Math.min(1.6, proj.residualVelocityMs / 360),
+            isArterial,
+            radiusBase: 0.0058,
+            fired: false,
+          };
+        }
+
         this.createWoundSite(
+          report.shotNumber,
+          0.85,
           exitPos,
           exitNorm,
           isArterial,
           true,
           exitSurface,
           Math.min(2.4, momentumFactor * (0.85 + proj.exitToEntryRatio * 0.3)),
-          true
+          true,
+          exitSpatter
         );
-
-        if (i < 2) {
-          const fwdCount =
-            this.graphicsMode === 'smooth'
-              ? 6
-              : Math.min(18, Math.round(9 + proj.exitToEntryRatio * 2.4));
-          this.spawnSpatterBurst(
-            exitPos.add(exitNorm.scale(0.014)),
-            exitNorm,
-            fwdCount,
-            0.38,
-            1.45 + Math.min(1.6, proj.residualVelocityMs / 360),
-            isArterial,
-            0.0058
-          );
-        }
       }
     }
 
@@ -490,16 +567,20 @@ export class BloodSimulationSystem {
     }
 
     this.applyTimeLapseToWoundSites();
+    this.syncLatestShotProgress(0);
   }
 
   private createWoundSite(
+    shotNumber: number,
+    appearAtU: number,
     worldPos: Vector3,
     normal: Vector3,
     isArterial: boolean,
     isExit: boolean,
     surfaceType: SurfaceType,
     momentumFactor: number,
-    heavyBruising: boolean
+    heavyBruising: boolean,
+    pendingSpatter: PendingSpatterBurst | null
   ): void {
     const siteId = `blood_site_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     const root = new TransformNode(siteId, this.scene);
@@ -521,8 +602,6 @@ export class BloodSimulationSystem {
     const rightTangent = Vector3.Cross(upTangent, n).normalize();
 
     const makeAlignedQuat = (): Quaternion => {
-      // Plane default normal is +Z (or -Z), up is +Y, right is +X.
-      // Build orthonormal basis (rightTangent, upTangent, n)
       const q = Quaternion.FromLookDirectionRH(n, upTangent);
       return q;
     };
@@ -584,10 +663,14 @@ export class BloodSimulationSystem {
       meshes.push(bru);
     }
 
-    // Also store rightTangent unused warning avoidance by using it for subtle random roll
     void rightTangent;
 
+    // Start hidden until bullet timeline reaches appearAtU (0.35 entry / 0.85 exit)
+    root.setEnabled(false);
+
     this.woundSites.push({
+      shotNumber,
+      appearAtU,
       root,
       meshes,
       worldOriginLocal: pos.clone(),
@@ -603,6 +686,7 @@ export class BloodSimulationSystem {
       hematomaMesh,
       hematomaMaxScale,
       hematomaIntensity,
+      pendingSpatter,
       spurtTimer: 0,
     });
   }
@@ -710,22 +794,22 @@ export class BloodSimulationSystem {
       d.mesh.scaling.set(fade * 0.75, fade * 1.45, fade * 0.75);
     }
 
-    // 2. Rhythmic Arterial Spurting synced to live HR (stops when HR === 0 in cardiac arrest!)
-    if (this.woundSites.length > 0 && currentVitals.hrBpm > 10) {
+    const hasVisibleWound = this.woundSites.some((s) => s.root.isEnabled());
+
+    // 2. Rhythmic Arterial Spurting synced to live HR (ONLY from visible/impacted wounds!)
+    if (hasVisibleWound && currentVitals.hrBpm > 10) {
       const beatsPerSec = currentVitals.hrBpm / 60;
       this.heartPulseAccum += dt * beatsPerSec;
       const shouldPulse = this.heartPulseAccum >= 1.0;
       if (shouldPulse) {
         this.heartPulseAccum %= 1.0;
-        // Systolic pressure modulates jet strength (weakens in severe shock!)
         const bpFactor = Math.max(0.25, Math.min(1.2, currentVitals.bpSys / 115));
         const maxArterialEmitters = this.graphicsMode === 'smooth' ? 1 : 2;
         let emitted = 0;
 
         for (let i = this.woundSites.length - 1; i >= 0 && emitted < maxArterialEmitters; i--) {
           const site = this.woundSites[i];
-          if (!site.isArterial) continue;
-          // Transform wound origin to current world position (respecting subjectRig!)
+          if (!site.isArterial || !site.root.isEnabled()) continue;
           const worldMat = this.bodyBloodRoot.getWorldMatrix();
           const worldOrigin = Vector3.TransformCoordinates(site.worldOriginLocal, worldMat);
           const worldNorm = Vector3.TransformNormal(site.normalLocal, worldMat).normalize();
@@ -745,8 +829,8 @@ export class BloodSimulationSystem {
       }
     }
 
-    // 3. Smooth Ground Blood Pool growth linked directly to ATLS bloodLossMl (outside subjectRig!)
-    const lossMl = currentVitals.bloodLossMl;
+    // 3. Smooth Ground Blood Pool growth linked directly to ATLS bloodLossMl (ONLY after impact!)
+    const lossMl = hasVisibleWound ? currentVitals.bloodLossMl : 0;
     const targetScale =
       lossMl <= 15
         ? 0
@@ -778,6 +862,7 @@ export class BloodSimulationSystem {
     }
     this.woundSites.length = 0;
 
+    this.latestShotNumber = 0;
     this.timeLapseMinutes = 0;
     this.poolCurrentScale = 0;
     this.heartPulseAccum = 0;

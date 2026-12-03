@@ -116,6 +116,7 @@ export class LivingAnatomyController {
   private breathPhase = 0;
   private heartPhase = 0;
   private timeLapseMinutes = 0;
+  private latestShotNumber = 0;
 
   constructor(scene: Scene, organsRig: BuiltOrgansRig, subjectRig: TransformNode) {
     this.scene = scene;
@@ -227,7 +228,20 @@ export class LivingAnatomyController {
     this.timeLapseMinutes = Math.max(0, Math.min(30, minutes));
   }
 
+  syncLatestShotProgress(u01: number): void {
+    const showLatest = u01 >= 0.35;
+    for (const m of this.dynamicMeshes) {
+      const sn = (m.metadata?.shotNumber as number) ?? 0;
+      m.setEnabled(sn < this.latestShotNumber ? true : showLatest);
+    }
+  }
+
   recordShotPathology(report: ShotReport): void {
+    for (const m of this.dynamicMeshes) {
+      m.setEnabled(true);
+    }
+    this.latestShotNumber = report.shotNumber;
+
     // Analyze every hit organ across projectiles to trigger exact anatomical pathology
     for (const proj of report.projectiles) {
       if (!proj.hitCharacter) continue;
@@ -265,7 +279,8 @@ export class LivingAnatomyController {
           // Nudge slightly inward along Z so bile leak stays strictly behind anterior abdominal wall
           leak.position.set(pt.x * 0.85, pt.y, pt.z * 0.65);
           leak.isPickable = false;
-          leak.metadata = { isGiLeak: true, basePos: leak.position.clone() };
+          leak.setEnabled(false);
+          leak.metadata = { isGiLeak: true, basePos: leak.position.clone(), shotNumber: report.shotNumber };
           this.dynamicMeshes.push(leak);
         }
 
@@ -280,6 +295,8 @@ export class LivingAnatomyController {
           mark.parent = this.bodyFXRoot;
           mark.position.copyFrom(pt);
           mark.isPickable = false;
+          mark.setEnabled(false);
+          mark.metadata = { shotNumber: report.shotNumber };
           this.dynamicMeshes.push(mark);
         }
       }
@@ -432,6 +449,7 @@ export class LivingAnatomyController {
     this.hemoperitoneumSeverity = 0;
     this.cardiacTamponadeSeverity = 0;
     this.timeLapseMinutes = 0;
+    this.latestShotNumber = 0;
 
     // Restore lungs, heart, ribcage to crisp baseline transforms
     if (this.rightLungMesh) {

@@ -160,6 +160,7 @@ export class BallisticsSceneManager {
   private recoilRotVelZ = 0;
   private shudderTimer = 0;
   private shudderAmp = 0;
+  private pendingImpactRecoil: { report: ShotReport; dir: Vector3; fired: boolean } | null = null;
 
   private camLerpTarget: { alpha: number; beta: number; radius: number; target: Vector3 } | null = null;
   private elapsedTotalSec = 0;
@@ -431,6 +432,7 @@ export class BallisticsSceneManager {
           }
         },
         onScrubberStateChanged: (state) => {
+          this.syncImpactProgress(state.progress);
           this.callbacks.onScrubberChanged?.(state);
         },
       },
@@ -716,11 +718,13 @@ export class BallisticsSceneManager {
       return null;
     }
 
-    // Record cumulative trauma, 3D Blood Simulation, Living Anatomy pathology & Kinetic Subject Recoil
+    // Record cumulative trauma, 3D Blood Simulation & Living Anatomy pathology
+    // (Blood sites, back/forward spatter, GI/fracture marks & subject recoil wait until bullet actually hits u >= 0.35 / exits u >= 0.85!)
     this.vitals.recordShot(report);
     this.bloodSystem?.recordShotBlood(report);
     this.livingAnatomy?.recordShotPathology(report);
-    this.triggerSubjectRecoil(report, ray.direction);
+    this.pendingImpactRecoil = { report, dir: ray.direction.clone(), fired: false };
+    this.syncImpactProgress(0);
     this.emitTimeLapseState();
 
     // Play procedural Web Audio gunshot & 3D weapon recoil/muzzle flash/shell ejection
@@ -751,6 +755,19 @@ export class BallisticsSceneManager {
 
     this.callbacks.onShotFired(report);
     return report;
+  }
+
+  private syncImpactProgress(u01: number): void {
+    this.bloodSystem?.syncLatestShotProgress(u01);
+    this.livingAnatomy?.syncLatestShotProgress(u01);
+    if (this.pendingImpactRecoil) {
+      if (u01 >= 0.35 && !this.pendingImpactRecoil.fired) {
+        this.pendingImpactRecoil.fired = true;
+        this.triggerSubjectRecoil(this.pendingImpactRecoil.report, this.pendingImpactRecoil.dir);
+      } else if (u01 < 0.35) {
+        this.pendingImpactRecoil.fired = false;
+      }
+    }
   }
 
   getVitalsSnapshot(minutes: VitalsTimeframeMin): VitalsSnapshot {
@@ -820,6 +837,7 @@ export class BallisticsSceneManager {
 
   setPlaybackProgress(u01: number): void {
     this.ballistics?.setPlaybackProgress(u01);
+    this.syncImpactProgress(u01);
     this.ballistics?.updateScreenPins(this.camera, this.canvas);
   }
 
@@ -871,6 +889,7 @@ export class BallisticsSceneManager {
   }
 
   resetAllShots(): void {
+    this.pendingImpactRecoil = null;
     this.ballistics?.clearAllShots();
     this.bloodSystem?.clearAll();
     this.livingAnatomy?.reset();
