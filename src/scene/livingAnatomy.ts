@@ -120,6 +120,7 @@ export class LivingAnatomyController {
   private timeLapseMinutes = 0;
   private latestShotNumber = 0;
   private upperThoraxSevered = false;
+  private xrayVisible = false;
 
   constructor(scene: Scene, organsRig: BuiltOrgansRig, subjectRig: TransformNode) {
     this.scene = scene;
@@ -227,6 +228,23 @@ export class LivingAnatomyController {
     this.tamponadeSacMesh.position.set(-0.016, 0.238, 0.018);
     this.tamponadeSacMesh.isPickable = false;
     this.tamponadeSacMesh.setEnabled(false);
+
+    this.setXRayVisible(false);
+  }
+
+  setXRayVisible(visible: boolean): void {
+    this.xrayVisible = visible;
+    const mask = visible ? 0x0fffffff : 0;
+    this.pleuralFluidRight.layerMask = mask;
+    this.pleuralFluidLeft.layerMask = mask;
+    this.hemoperitoneumMesh.layerMask = mask;
+    this.tamponadeSacMesh.layerMask = mask;
+    for (let i = 0; i < this.dynamicMeshes.length; i++) {
+      const m = this.dynamicMeshes[i];
+      if (!m.isDisposed()) {
+        m.layerMask = mask;
+      }
+    }
   }
 
   setTimeLapseMinutes(minutes: number): void {
@@ -284,6 +302,7 @@ export class LivingAnatomyController {
           // Nudge slightly inward along Z so bile leak stays strictly behind anterior abdominal wall
           leak.position.set(pt.x * 0.85, pt.y, pt.z * 0.65);
           leak.isPickable = false;
+          leak.layerMask = this.xrayVisible ? 0x0fffffff : 0;
           leak.setEnabled(false);
           leak.metadata = { isGiLeak: true, basePos: leak.position.clone(), shotNumber: report.shotNumber };
           this.dynamicMeshes.push(leak);
@@ -300,6 +319,7 @@ export class LivingAnatomyController {
           mark.parent = this.bodyFXRoot;
           mark.position.copyFrom(pt);
           mark.isPickable = false;
+          mark.layerMask = this.xrayVisible ? 0x0fffffff : 0;
           mark.setEnabled(false);
           mark.metadata = { shotNumber: report.shotNumber };
           this.dynamicMeshes.push(mark);

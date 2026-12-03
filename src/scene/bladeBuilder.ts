@@ -1,7 +1,6 @@
 import {
   AbstractMesh,
   Color3,
-  DynamicTexture,
   Matrix,
   Mesh,
   MeshBuilder,
@@ -20,53 +19,20 @@ import {
 } from '../hdWeaponMeshes';
 import type { BladeEdgeType, BladePreset } from './bladePresets';
 import { type BladeBasis, CM_TO_WORLD, isFiniteVector3 } from './stabEngine';
+import {
+  classifyWoundDepthTier,
+  disposeWoundMeshSafely,
+  getCachedStabWoundMaterial,
+} from './woundMaterials';
 
 export const STAB_CHANNEL_RENDERING_GROUP = 1;
 
-interface CachedTextureKeySpec {
-  edgeType: BladeEdgeType;
-  hiltBruise: boolean;
-  isExit: boolean;
-}
-
-const sceneDecalTextureCache = new WeakMap<Scene, Map<string, DynamicTexture>>();
-
-function getTextureCacheForScene(scene: Scene): Map<string, DynamicTexture> {
-  let cache = sceneDecalTextureCache.get(scene);
-  if (!cache) {
-    cache = new Map<string, DynamicTexture>();
-    sceneDecalTextureCache.set(scene, cache);
-    scene.onDisposeObservable.addOnce(() => {
-      for (const tex of cache!.values()) {
-        tex.dispose();
-      }
-      cache!.clear();
-      sceneDecalTextureCache.delete(scene);
-    });
-  }
-  return cache;
-}
-
 /**
  * Safely disposes a stab mesh and its non-cached material without destroying
- * shared cached DynamicTexture instances.
+ * shared cached PBR materials or DynamicTexture instances.
  */
 export function disposeStabMeshSafely(mesh: AbstractMesh | null | undefined): void {
-  if (!mesh || mesh.isDisposed()) return;
-  const mat = mesh.material;
-  const usesCached = Boolean(
-    mat?.metadata && (mat.metadata as { usesCachedTexture?: boolean }).usesCachedTexture
-  );
-  if (usesCached) {
-    if (mat instanceof StandardMaterial) {
-      mat.diffuseTexture = null;
-      mat.emissiveTexture = null;
-    } else if (mat instanceof PBRMaterial) {
-      mat.albedoTexture = null;
-      mat.emissiveTexture = null;
-    }
-  }
-  mesh.dispose(false, true);
+  disposeWoundMeshSafely(mesh);
 }
 
 const _scratchNegWidth = new Vector3();
@@ -108,190 +74,6 @@ function tagNonPickable(mesh: AbstractMesh, isWoundDecal = false): void {
 }
 
 /**
- * Returns a cached procedural forensic wound DynamicTexture keyed by edgeType (+ hiltBruise + isExit).
- * Textures are generated at most once per scene/variant and reused across all stabs.
- */
-export function getCachedWoundDecalTexture(
-  scene: Scene,
-  spec: CachedTextureKeySpec
-): DynamicTexture {
-  const cache = getTextureCacheForScene(scene);
-  const key = `${spec.edgeType}_${spec.hiltBruise ? 'hilt' : 'clean'}_${spec.isExit ? 'exit' : 'entry'}`;
-  const existing = cache.get(key);
-  if (existing) return existing;
-
-  const size = 256;
-  const tex = new DynamicTexture(`tex_stab_wound_${key}`, { width: size, height: size }, scene, true);
-  tex.hasAlpha = true;
-
-  const ctx = tex.getContext();
-  ctx.clearRect(0, 0, size, size);
-
-  const cx = size * 0.5;
-  const cy = size * 0.5;
-
-  // Optional subtle oval/ring guard contusion bruise when full blade embeds with guard impact
-  if (spec.hiltBruise && !spec.isExit) {
-    const bruiseGrad = ctx.createRadialGradient(cx, cy, size * 0.16, cx, cy, size * 0.46);
-    bruiseGrad.addColorStop(0, 'rgba(112, 24, 54, 0.0)');
-    bruiseGrad.addColorStop(0.55, 'rgba(124, 28, 60, 0.34)');
-    bruiseGrad.addColorStop(0.78, 'rgba(86, 20, 48, 0.42)');
-    bruiseGrad.addColorStop(1, 'rgba(72, 16, 40, 0.0)');
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.scale(1.0, 0.72);
-    ctx.fillStyle = bruiseGrad;
-    ctx.beginPath();
-    ctx.arc(0, 0, size * 0.46, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  // Rich wet crimson hemorrhagic halo (#960C14–#B80F1A, never dark oil)
-  const haloRadius = spec.isExit ? size * 0.44 : size * 0.39;
-  const haloGrad = ctx.createRadialGradient(cx, cy, 4, cx, cy, haloRadius);
-  haloGrad.addColorStop(0, 'rgba(184, 15, 26, 0.96)');
-  haloGrad.addColorStop(0.42, 'rgba(164, 13, 23, 0.72)');
-  haloGrad.addColorStop(0.75, 'rgba(132, 10, 18, 0.34)');
-  haloGrad.addColorStop(1, 'rgba(122, 9, 16, 0.0)');
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.scale(1, spec.edgeType === 'round' ? 0.9 : spec.isExit ? 0.68 : 0.56);
-  ctx.fillStyle = haloGrad;
-  ctx.beginPath();
-  ctx.arc(0, 0, haloRadius, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-
-  // Exit wound radiating crimson blood smear droplets around everted margin
-  if (spec.isExit) {
-    ctx.fillStyle = 'rgba(162, 12, 22, 0.84)';
-    for (let i = 0; i < 8; i++) {
-      const ang = (i / 8) * Math.PI * 2 + 0.35;
-      const dist = size * (0.24 + (i % 3) * 0.055);
-      const sx = cx + Math.cos(ang) * dist;
-      const sy = cy + Math.sin(ang) * dist * 0.72;
-      ctx.beginPath();
-      ctx.arc(sx, sy, 4.5 + (i % 3) * 2.2, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-
-  if (spec.edgeType === 'round') {
-    // Pinpoint circular puncture with rich glossy crimson rim & deep wet crimson core
-    ctx.fillStyle = 'rgba(180, 16, 26, 0.96)';
-    ctx.beginPath();
-    ctx.arc(cx, cy, size * (spec.isExit ? 0.17 : 0.145), 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = 'rgba(84, 6, 12, 0.98)';
-    ctx.beginPath();
-    ctx.arc(cx, cy, size * (spec.isExit ? 0.10 : 0.085), 0, Math.PI * 2);
-    ctx.fill();
-
-    // Radiating micro-splits on skin entry/exit
-    ctx.strokeStyle = 'rgba(122, 9, 16, 0.92)';
-    ctx.lineWidth = 2.4;
-    for (let i = 0; i < 4; i++) {
-      const a = (i * Math.PI) / 2 + 0.4;
-      ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(a) * size * 0.06, cy + Math.sin(a) * size * 0.06);
-      ctx.lineTo(cx + Math.cos(a) * size * 0.15, cy + Math.sin(a) * size * 0.15);
-      ctx.stroke();
-    }
-  } else if (spec.edgeType === 'double') {
-    // Symmetrical double-edge stiletto slit: sharp acute corners on BOTH ends (±X)
-    const halfLen = size * 0.39;
-    const halfGap = size * (spec.isExit ? 0.088 : 0.07);
-
-    ctx.fillStyle = 'rgba(186, 16, 27, 0.96)';
-    ctx.beginPath();
-    ctx.moveTo(cx - halfLen - 6, cy);
-    ctx.quadraticCurveTo(cx, cy - halfGap * 1.65, cx + halfLen + 6, cy);
-    ctx.quadraticCurveTo(cx, cy + halfGap * 1.65, cx - halfLen - 6, cy);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = 'rgba(82, 6, 12, 0.98)';
-    ctx.beginPath();
-    ctx.moveTo(cx - halfLen, cy);
-    ctx.quadraticCurveTo(cx, cy - halfGap, cx + halfLen, cy);
-    ctx.quadraticCurveTo(cx, cy + halfGap, cx - halfLen, cy);
-    ctx.closePath();
-    ctx.fill();
-
-    // Crisp glossy wet specular highlight along upper slit lip
-    ctx.strokeStyle = 'rgba(255, 185, 192, 0.48)';
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    ctx.moveTo(cx - halfLen * 0.65, cy - halfGap * 0.72);
-    ctx.quadraticCurveTo(cx, cy - halfGap * 1.25, cx + halfLen * 0.65, cy - halfGap * 0.72);
-    ctx.stroke();
-  } else {
-    // Single-edge or serrated spine: sharp acute apex on +X (cutting edge), blunt/fishtail or abraded corner on -X (spine)
-    const halfLen = size * 0.38;
-    const halfGap = size * (spec.isExit ? 0.095 : 0.076);
-    const bluntHalf = size * (spec.isExit ? 0.048 : 0.038);
-
-    // Outer wet vital crimson dermal margin
-    ctx.fillStyle = 'rgba(186, 16, 27, 0.96)';
-    ctx.beginPath();
-    ctx.moveTo(cx + halfLen + 7, cy);
-    ctx.quadraticCurveTo(cx + halfLen * 0.12, cy - halfGap * 1.65, cx - halfLen, cy - bluntHalf * 1.8);
-    ctx.quadraticCurveTo(cx - halfLen - 10, cy, cx - halfLen, cy + bluntHalf * 1.8);
-    ctx.quadraticCurveTo(cx + halfLen * 0.12, cy + halfGap * 1.65, cx + halfLen + 7, cy);
-    ctx.closePath();
-    ctx.fill();
-
-    // Inner deep wet crimson wound cavity (never pitch black)
-    ctx.fillStyle = 'rgba(82, 6, 12, 0.98)';
-    ctx.beginPath();
-    ctx.moveTo(cx + halfLen, cy);
-    ctx.quadraticCurveTo(cx + halfLen * 0.1, cy - halfGap, cx - halfLen + 4, cy - bluntHalf);
-    // Subtle fishtail split at spine corner
-    ctx.lineTo(cx - halfLen - 5, cy - bluntHalf * 1.4);
-    ctx.lineTo(cx - halfLen + 1, cy);
-    ctx.lineTo(cx - halfLen - 5, cy + bluntHalf * 1.4);
-    ctx.lineTo(cx - halfLen + 4, cy + bluntHalf);
-    ctx.quadraticCurveTo(cx + halfLen * 0.1, cy + halfGap, cx + halfLen, cy);
-    ctx.closePath();
-    ctx.fill();
-
-    // Wet specular tissue rim highlight
-    ctx.strokeStyle = 'rgba(255, 188, 194, 0.46)';
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    ctx.moveTo(cx + halfLen * 0.72, cy - halfGap * 0.45);
-    ctx.quadraticCurveTo(cx, cy - halfGap * 1.25, cx - halfLen * 0.65, cy - bluntHalf * 1.15);
-    ctx.stroke();
-
-    // Serrated spine: draw abraded/scalloped drag marks near the blunt (-X) corner
-    if (spec.edgeType === 'serrated') {
-      ctx.fillStyle = 'rgba(164, 18, 28, 0.94)';
-      for (let i = 0; i < 6; i++) {
-        const sx = cx - halfLen - 3 - (i % 2) * 5;
-        const sy = cy - bluntHalf * 2.2 + i * (bluntHalf * 0.88);
-        ctx.beginPath();
-        ctx.arc(sx, sy, 3.4, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      ctx.strokeStyle = 'rgba(122, 10, 18, 0.92)';
-      ctx.lineWidth = 2.1;
-      for (let i = -2; i <= 2; i++) {
-        ctx.beginPath();
-        ctx.moveTo(cx - halfLen + 2, cy + i * 5);
-        ctx.lineTo(cx - halfLen - 12, cy + i * 6.5);
-        ctx.stroke();
-      }
-    }
-  }
-
-  tex.update();
-  cache.set(key, tex);
-  return tex;
-}
-
-/**
  * Computes the exact Babylon.js `MeshBuilder.CreateDecal` roll angle around `surfaceNormal`
  * so the projected decal's local +X (+U texture axis, long axis of the wound slit) aligns
  * with `cuttingEdgeTangent` (`dot === +1.0` for all normals and roll angles).
@@ -317,6 +99,9 @@ export interface WoundDecalOptions {
   /** Actual world matrix of the blade at impact (preferred source of world-space +Y blade-width axis) */
   readonly bladeWorldMatrix?: Matrix;
   readonly slitWidthCm: number;
+  readonly depthCm?: number;
+  readonly hasBoneHit?: boolean;
+  readonly hasOrganHit?: boolean;
   readonly edgeType: BladeEdgeType;
   readonly hiltBruise: boolean;
   readonly isExit: boolean;
@@ -327,7 +112,8 @@ export interface WoundDecalOptions {
 /**
  * Projects a skin-conforming wound decal oriented directly from the blade's ACTUAL world-space +Y
  * (blade-width) vector projected onto the skin tangent plane.
- * Re-centers projected vertices around `position` so slow-mo scaling (`0.15 -> 1.0`) scales in place.
+ * IMPORTANT: Because Babylon.js CreateDecal vertices sit in source-mesh/world-origin space (NOT centered
+ * at `position`), NEVER animate `decal.scaling` during Slow-Mo — reveal strictly via `isVisible` + `visibility`.
  */
 export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
   const {
@@ -338,11 +124,13 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
     basis,
     bladeWorldMatrix,
     slitWidthCm,
+    depthCm = 3.0,
+    hasBoneHit = false,
+    hasOrganHit = false,
     edgeType,
     hiltBruise,
     isExit,
     name,
-    zOffset = -2,
   } = opts;
 
   if (!isFiniteVector3(position) || !isFiniteVector3(worldNormal) || worldNormal.lengthSquared() < 1e-6) {
@@ -378,17 +166,21 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
   _scratchCuttingAxis.set(-_scratchSlitAxis.x, -_scratchSlitAxis.y, -_scratchSlitAxis.z);
   const angle = computeDecalAngleForSlit(norm, _scratchCuttingAxis);
 
-  // Size decal slightly larger than slit width to include wet crimson margin / hilt bruise halo
+  const { tier, cue } = classifyWoundDepthTier(depthCm, hasBoneHit, hasOrganHit);
+  const tierExtentBoost = tier === 'superficial' ? 0.86 : tier === 'moderate' ? 1.04 : 1.18;
+
+  // Size decal slightly wider than blade guard/tsuba when hiltBruise is true so purple bruise stays visible around guard
   const baseExtentWorld = Math.max(
-    isExit ? 0.022 : 0.018,
-    slitWidthCm * CM_TO_WORLD * (hiltBruise && !isExit ? 2.25 : isExit ? 1.85 : 1.7)
+    hiltBruise && !isExit ? 0.048 : isExit ? 0.024 : 0.019,
+    slitWidthCm * CM_TO_WORLD * (hiltBruise && !isExit ? 2.65 : isExit ? 1.9 : 1.75) * tierExtentBoost
   );
-  // Tight 2.4 cm projection depth prevents decals from bleeding onto opposite or adjacent limbs
-  const decalSize = new Vector3(baseExtentWorld, baseExtentWorld, 0.024);
+  // Thin 1.8 cm projection depth prevents back-bleed on slim waists while wrapping cleanly around curves
+  const decalSize = new Vector3(baseExtentWorld, baseExtentWorld, 0.018);
 
   let decal: Mesh | null = null;
   const tryProjectFrontOnly = (): Mesh | null => {
     try {
+      sourceMesh.computeWorldMatrix(true);
       const m = MeshBuilder.CreateDecal(name, sourceMesh, {
         position: position.clone(),
         normal: norm,
@@ -403,12 +195,10 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
       m.computeWorldMatrix(true);
       m.refreshBoundingInfo(true, true);
       const centerDist = Vector3.Distance(m.getBoundingInfo().boundingBox.centerWorld, position);
-      if (!Number.isFinite(centerDist) || centerDist > Math.max(0.02, baseExtentWorld * 0.75)) {
+      if (!Number.isFinite(centerDist) || centerDist > Math.max(0.026, baseExtentWorld * 0.8)) {
         m.dispose(false, true);
         return null;
       }
-      // Non-skinned CreateDecal already centers vertices around local (0,0,0) with m.position === position,
-      // so replay scaling (0.15 -> 1.0) scales cleanly in place around the exact skin hit point.
       return m;
     } catch {
       return null;
@@ -420,7 +210,7 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
   // Tangent-aligned surface plane fallback built directly from (cuttingEdgeAxis, surfaceNormal)
   if (!decal) {
     const plane = MeshBuilder.CreatePlane(name, { size: baseExtentWorld }, scene);
-    plane.position.copyFrom(position.add(norm.scale(0.0024)));
+    plane.position.copyFrom(position.add(norm.scale(0.0022)));
     Vector3.CrossToRef(norm, _scratchCuttingAxis, _scratchPlaneY);
     _scratchPlaneY.normalize();
     Matrix.FromXYZAxesToRef(_scratchCuttingAxis, _scratchPlaneY, norm, _scratchRotMat);
@@ -428,22 +218,15 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
     decal = plane;
   }
 
-  const cachedTex = getCachedWoundDecalTexture(scene, { edgeType, hiltBruise, isExit });
-  const mat = new StandardMaterial(`mat_${name}`, scene);
-  mat.diffuseTexture = cachedTex;
-  mat.diffuseTexture.hasAlpha = true;
-  mat.useAlphaFromDiffuseTexture = true;
-  mat.diffuseColor = new Color3(1.0, 1.0, 1.0);
-  mat.emissiveColor = new Color3(0.16, 0.01, 0.015);
-  mat.specularColor = new Color3(0.68, 0.28, 0.30);
-  mat.specularPower = 64;
-  mat.backFaceCulling = false;
-  mat.disableLighting = false;
-  mat.zOffset = zOffset;
-  mat.metadata = { usesCachedTexture: true };
-
-  decal.material = mat;
+  decal.material = getCachedStabWoundMaterial(scene, {
+    edgeType,
+    tier,
+    cue,
+    hiltBruise,
+    isExit,
+  });
   decal.renderingGroupId = 0;
+  decal.scaling.set(1, 1, 1);
   tagNonPickable(decal, true);
   return decal;
 }

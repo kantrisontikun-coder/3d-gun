@@ -36,8 +36,10 @@ export interface CumulativeWoundInput {
   readonly lengthCm?: number;
   /** True for through-and-through perforating wounds (entry + exit). */
   readonly isPerforating?: boolean;
-  /** True when a blade remains lodged inside the wound track (active tamponade effect). */
+  /** True when a blade remains lodged inside the wound track (active tamponade effect 1.0x). */
   readonly isEmbedded?: boolean;
+  /** True when a stab weapon has been withdrawn (loss of tamponade -> strictly 2.0x hemorrhage). */
+  readonly withdrawn?: boolean;
   /** Optional explicit per-wound blood loss estimate in mL. */
   readonly estimatedBloodLossMl?: number;
   /** Optional explicit bleeding rate in mL/min. */
@@ -106,6 +108,7 @@ export interface ForensicPatternSummary {
   readonly countByModality: Readonly<Record<TraumaModality, number>>;
   readonly perforatingCount: number;
   readonly embeddedBladeCount: number;
+  readonly withdrawnBladeCount: number;
   readonly deepestTrackCm: number;
   readonly longestSurfaceCutCm: number;
   readonly damagedOrgansTh: readonly string[];
@@ -394,7 +397,9 @@ function estimateSingleWoundBloodLossMl(
 
   if (wound.bleedRateMlPerMin !== undefined && Number.isFinite(wound.bleedRateMlPerMin)) {
     const rate = Math.max(0, wound.bleedRateMlPerMin);
-    const tamponadeMult = wound.isEmbedded ? 0.62 : 1.0;
+    const isWithdrawnStab =
+      wound.modality === 'stab' && (wound.withdrawn === true || wound.isEmbedded === false);
+    const tamponadeMult = isWithdrawnStab ? 2.0 : 1.0;
     return rate * elapsedMin * tamponadeMult * postmortemScale;
   }
 
@@ -448,9 +453,9 @@ function estimateSingleWoundBloodLossMl(
   const timeScale = clamp(0.6 + 0.4 * (elapsedMin / DEFAULT_ELAPSED_MINUTES), 0.45, 2.2);
   lossMl *= timeScale;
 
-  // Embedded blade provides temporary partial tamponade (~38% reduction until extracted)
-  if (wound.isEmbedded) {
-    lossMl *= 0.62;
+  // Embedded stab blade = 1.0x (partial tamponade); Withdrawn stab blade = strictly 2.0x (loss of tamponade, idempotent)
+  if (wound.modality === 'stab' && (wound.withdrawn === true || wound.isEmbedded === false)) {
+    lossMl *= 2.0;
   }
 
   return Math.round(lossMl * postmortemScale);
@@ -514,6 +519,7 @@ function buildBaselineReport(totalBloodVolumeMl: number): CumulativeTraumaReport
         countByModality: { firearm: 0, stab: 0, slash: 0 },
         perforatingCount: 0,
         embeddedBladeCount: 0,
+        withdrawnBladeCount: 0,
         deepestTrackCm: 0,
         longestSurfaceCutCm: 0,
         damagedOrgansTh: [],
@@ -581,6 +587,7 @@ export function analyzeCumulativeTrauma(
 
   let perforatingCount = 0;
   let embeddedBladeCount = 0;
+  let withdrawnBladeCount = 0;
   let deepestTrackCm = 0;
   let longestSurfaceCutCm = 0;
   let unspecifiedLungHits = 0;
@@ -610,6 +617,9 @@ export function analyzeCumulativeTrauma(
     countByModality[w.modality]++;
     if (w.isPerforating) perforatingCount++;
     if (w.isEmbedded) embeddedBladeCount++;
+    if (w.modality === 'stab' && (w.withdrawn === true || w.isEmbedded === false)) {
+      withdrawnBladeCount++;
+    }
     if (w.hasCavitationOrFragments) hasCavitation = true;
 
     const depth = Number.isFinite(w.depthCm) ? Math.max(0, w.depthCm ?? 0) : 0;
@@ -963,9 +973,23 @@ export function analyzeCumulativeTrauma(
       id: 'embedded_blade_tamponade',
       severity: 'critical',
       systemTh: 'กลไกอุดแผลฉุกเฉิน (Impaled Foreign Body)',
-      titleTh: `ใบมีดคาอยู่ในบาดแผล ${embeddedBladeCount} ตำแหน่ง — เกิดภาวะ Tamponade Effect`,
+      titleTh: `ใบมีดคาอยู่ในบาดแผล ${embeddedBladeCount} ตำแหน่ง — เกิดภาวะ Tamponade Effect (เลือดออก 1×)`,
       mechanismTh:
-        'ใบมีดที่คาอยู่ในร่างกายกำลังกดทับและอุดปากแผลรวมถึงผนังหลอดเลือดที่ฉีกขาดไว้ชั่วคราว (Tamponade Effect) ห้ามชักใบมีดออกนอกห้องผ่าตัดโดยเด็ดขาด หากชักออกเลือดจะพุ่งทะลักเฉียบพลันและนำไปสู่ภาวะช็อกถึงแก่ชีวิตทันที',
+        'ใบมีดที่คาอยู่ในร่างกายกำลังกดทับและอุดปากแผลรวมถึงผนังหลอดเลือดที่ฉีกขาดไว้ชั่วคราว (Tamponade Effect) ห้ามชักใบมีดออกนอกห้องผ่าตัดโดยเด็ดขาด หากชักออกเลือดจะพุ่งทะลักเฉียบพลันเพิ่มเป็น ×2',
+    });
+  }
+
+  if (withdrawnBladeCount > 0) {
+    cascade.push({
+      id: 'withdrawn_blade_tamponade_loss',
+      severity: 'critical',
+      systemTh: 'การสูญเสียแรงกดห้ามเลือด (Loss of Tamponade)',
+      titleTh:
+        withdrawnBladeCount > 1
+          ? `ดึงอาวุธออก (${withdrawnBladeCount} แผล): สูญเสียแรงกดห้ามเลือด ×2`
+          : 'ดึงอาวุธออก: สูญเสียแรงกดห้ามเลือด ×2',
+      mechanismTh:
+        'การชักอาวุธออกจากช่องแผลทำให้สูญเสียแรงกดอุดหลอดเลือด (Tamponade) ทันที อัตราการเสียเลือดพุ่งเพิ่มเป็น 2.0× ส่งผลให้ปริมาณเลือดสูญเสียสะสมและระดับภาวะช็อก (ATLS) ทรุดลงอย่างรวดเร็ว',
     });
   }
 
@@ -1373,6 +1397,7 @@ export function analyzeCumulativeTrauma(
         countByModality,
         perforatingCount,
         embeddedBladeCount,
+        withdrawnBladeCount,
         deepestTrackCm: Number(deepestTrackCm.toFixed(1)),
         longestSurfaceCutCm: Number(longestSurfaceCutCm.toFixed(1)),
         damagedOrgansTh,
@@ -1480,7 +1505,8 @@ export function renderCumulativeTraumaHTML(report: CumulativeTraumaReport): stri
     `แทง ${p.countByModality.stab}`,
     `ฟัน ${p.countByModality.slash}`,
     `ทะลุ ${p.perforatingCount}`,
-    ...(p.embeddedBladeCount > 0 ? [`มีดคาแผล ${p.embeddedBladeCount}`] : []),
+    ...(p.embeddedBladeCount > 0 ? [`ปักคา ${p.embeddedBladeCount} (1×)`] : []),
+    ...(p.withdrawnBladeCount > 0 ? [`ดึงอาวุธออก: สูญเสียแรงกดห้ามเลือด ×2`] : []),
   ]
     .map(
       (label) =>
