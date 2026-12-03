@@ -4,6 +4,8 @@ import {
 } from '@babylonjs/core';
 import {
   type DismembermentController,
+  getWeaponSeverThresholds,
+  MAX_SWING_FORCE_N,
   type SeverableZoneId,
   type SeverExecutionResult,
   type SeverSubRegion,
@@ -73,15 +75,6 @@ interface PendingSeverPlan {
   readonly weaponId: SlashWeaponId;
   readonly cutArcPoints: readonly Vector3[];
 }
-
-const WEAPON_MIN_SEVER_FORCE_N: Readonly<Record<SlashWeaponId, { readonly limbN: number | null; readonly torsoN: number | null; readonly maxPitchDeg: number }>> = {
-  box_cutter: { limbN: null, torsoN: null, maxPitchDeg: 0 },
-  chef_knife: { limbN: null, torsoN: null, maxPitchDeg: 0 },
-  machete: { limbN: 780, torsoN: 1150, maxPitchDeg: 32 },
-  meat_cleaver: { limbN: 720, torsoN: 1150, maxPitchDeg: 38 },
-  hatchet: { limbN: 720, torsoN: 1150, maxPitchDeg: 38 },
-  katana: { limbN: 680, torsoN: 950, maxPitchDeg: 38 },
-};
 
 const SEVER_ZONE_LABEL_TH: Readonly<Record<SeverableZoneId, string>> = {
   left_arm: 'แขนซ้ายถูกตัดขาดสมบูรณ์ (Left Arm Amputation)',
@@ -462,7 +455,7 @@ export class SlashController {
   private slashCounter = 0;
 
   private presetId: SlashWeaponId = 'katana';
-  private swingForceN = 320;
+  private swingForceN = 900;
   private bladePitchDeg = 0;
   private activeQuickArc: QuickArcOrientation = 'horizontal';
 
@@ -575,18 +568,18 @@ export class SlashController {
           if (check.eligible) {
             const targetHint =
               check.zone === 'torso_waist'
-                ? 'แรงฟันถึงเกณฑ์ตัดขาดลำตัวได้'
+                ? `แรงฟันถึงเกณฑ์ตัดขาดลำตัวได้ (${this.swingForceN} / ${MAX_SWING_FORCE_N} นิวตัน)`
                 : check.zone === 'neck_head'
-                  ? 'แรงฟันถึงเกณฑ์ตัดขาดลำคอได้'
-                  : 'แรงฟันถึงเกณฑ์ตัดขาดแขน-ขาได้';
+                  ? `แรงฟันถึงเกณฑ์ตัดขาดลำคอได้ (${this.swingForceN} / ${MAX_SWING_FORCE_N} นิวตัน)`
+                  : `แรงฟันถึงเกณฑ์ตัดขาดแขน-ขาได้ (${this.swingForceN} / ${MAX_SWING_FORCE_N} นิวตัน)`;
             return { canSever: true, hintTh: targetHint };
           }
         }
       }
     }
 
-    // General weapon + force + blade pitch readiness hint
-    const thresh = WEAPON_MIN_SEVER_FORCE_N[this.presetId];
+    // General weapon + force + blade pitch readiness hint (single source of truth from dismembermentEngine)
+    const thresh = getWeaponSeverThresholds(this.presetId);
     if (thresh.limbN === null) {
       return { canSever: false, hintTh: null };
     }
@@ -594,10 +587,16 @@ export class SlashController {
       return { canSever: false, hintTh: null };
     }
     if (thresh.torsoN !== null && this.swingForceN >= thresh.torsoN) {
-      return { canSever: true, hintTh: 'แรงฟันถึงเกณฑ์ตัดขาดได้ (แขน-ขา / ลำตัว)' };
+      return {
+        canSever: true,
+        hintTh: `แรงฟันถึงเกณฑ์ตัดขาดได้ (แขน-ขา / ลำตัว · ${this.swingForceN} / ${MAX_SWING_FORCE_N} นิวตัน)`,
+      };
     }
     if (this.swingForceN >= thresh.limbN) {
-      return { canSever: true, hintTh: 'แรงฟันถึงเกณฑ์ตัดขาดได้' };
+      return {
+        canSever: true,
+        hintTh: `แรงฟันถึงเกณฑ์ตัดขาดได้ (แขน-ขา · ${this.swingForceN} / ${MAX_SWING_FORCE_N} นิวตัน)`,
+      };
     }
     return { canSever: false, hintTh: null };
   }
@@ -678,7 +677,7 @@ export class SlashController {
 
   setSwingForceN(forceN: number): void {
     if (!Number.isFinite(forceN)) return;
-    this.swingForceN = Math.max(80, Math.min(1200, Math.round(forceN)));
+    this.swingForceN = Math.max(80, Math.min(MAX_SWING_FORCE_N, Math.round(forceN)));
     this.emitState();
   }
 

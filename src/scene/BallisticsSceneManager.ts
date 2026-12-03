@@ -709,6 +709,14 @@ export class BallisticsSceneManager {
             zOffsetSlot: ev.zOffsetSlot,
           });
 
+          // Pause upward breathing drift & spring updates on hidden/severed upper organs immediately
+          if (severResult.hiddenOrganMeshes.length > 0 || severResult.zone === 'torso_waist') {
+            this.organPhysics?.suspendOrgans(
+              severResult.hiddenOrganMeshes,
+              severResult.zone === 'torso_waist'
+            );
+          }
+
           // Intense organ shockwave & immediate cardiac arrest recoil on torso/neck transection
           const isCatastrophicCore =
             severResult.zone === 'torso_waist' || severResult.zone === 'neck_head';
@@ -726,14 +734,24 @@ export class BallisticsSceneManager {
             this.recoilVel.addInPlace(horiz.scale(isCatastrophicCore ? 0.36 : 0.22));
           }
 
-          if (isCatastrophicCore) {
+          if (severResult.zone === 'torso_waist') {
+            this.heartFatalTrauma = true;
+            this.heartTamponadeLevel = 1.0;
+            // Suppress floating thoracic fluid/tamponade meshes above the waist cut; keep lower abdominal hemoperitoneum
+            this.livingAnatomy?.setUpperThoraxSevered(
+              true,
+              severResult.cutPlanePoint,
+              severResult.cutPlaneNormal
+            );
+            this.livingAnatomy?.recordExternalOrganTrauma({
+              hemoperitoneumBoost: 1.0,
+            });
+          } else if (severResult.zone === 'neck_head') {
             this.heartFatalTrauma = true;
             this.heartTamponadeLevel = 1.0;
             this.livingAnatomy?.recordExternalOrganTrauma({
-              rightLungInjured: severResult.zone === 'torso_waist',
-              leftLungInjured: severResult.zone === 'torso_waist',
-              heartTamponadeBoost: 1.0,
-              hemoperitoneumBoost: severResult.zone === 'torso_waist' ? 1.0 : 0.45,
+              heartTamponadeBoost: 0.65,
+              hemoperitoneumBoost: 0.35,
             });
           }
 

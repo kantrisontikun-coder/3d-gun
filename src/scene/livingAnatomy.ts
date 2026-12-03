@@ -119,6 +119,7 @@ export class LivingAnatomyController {
   private heartPhase = 0;
   private timeLapseMinutes = 0;
   private latestShotNumber = 0;
+  private upperThoraxSevered = false;
 
   constructor(scene: Scene, organsRig: BuiltOrgansRig, subjectRig: TransformNode) {
     this.scene = scene;
@@ -334,8 +335,8 @@ export class LivingAnatomyController {
     const immediateFloor = 0.24;
     const progress = immediateFloor + (1 - immediateFloor) * t01;
 
-    // 1. Live Breathing synced to RR (breaths/min -> cycles/sec)
-    const rr = vitals.rrPerMin;
+    // 1. Live Breathing synced to RR (breaths/min -> cycles/sec); halted once upper thorax is severed
+    const rr = this.upperThoraxSevered ? 0 : vitals.rrPerMin;
     if (rr > 0) {
       this.breathPhase += dt * (rr / 60) * Math.PI * 2;
     }
@@ -365,8 +366,8 @@ export class LivingAnatomyController {
       hilumX: number,
       pleuralMesh: Mesh
     ) => {
-      if (!injured) {
-        if (!externalOrganKinematics && mesh) {
+      if (this.upperThoraxSevered || !injured) {
+        if (!externalOrganKinematics && mesh && !this.upperThoraxSevered) {
           const s = lungBreathScale;
           mesh.scaling.set(s, s, s);
           mesh.position.set(
@@ -414,7 +415,7 @@ export class LivingAnatomyController {
     );
 
     // 2. Live Heartbeat synced to HR (skipped when OrganPhysicsController owns cardiac kinematics) + Cardiac Tamponade sac FX
-    if (!externalOrganKinematics) {
+    if (!externalOrganKinematics && !this.upperThoraxSevered) {
       const hr = vitals.hrBpm;
       if (hr > 0) {
         this.heartPhase += dt * (hr / 60) * Math.PI * 2;
@@ -438,7 +439,7 @@ export class LivingAnatomyController {
       );
     }
 
-    if (this.cardiacTamponadeSeverity > 0.05) {
+    if (!this.upperThoraxSevered && this.cardiacTamponadeSeverity > 0.05) {
       this.tamponadeSacMesh.setEnabled(true);
       const sacScale = 0.88 + 0.34 * this.cardiacTamponadeSeverity * progress;
       this.tamponadeSacMesh.scaling.set(sacScale, sacScale, sacScale);
@@ -475,6 +476,27 @@ export class LivingAnatomyController {
     return { recommendedSkinPallor };
   }
 
+  /** Hides upper thoracic pathology meshes & dynamic decals above the waist cut plane on torso bisection */
+  setUpperThoraxSevered(severed: boolean, cutPlanePoint?: Vector3, cutPlaneNormal?: Vector3): void {
+    this.upperThoraxSevered = severed;
+    if (!severed) return;
+    this.pleuralFluidRight.setEnabled(false);
+    this.pleuralFluidLeft.setEnabled(false);
+    this.tamponadeSacMesh.setEnabled(false);
+
+    if (cutPlanePoint && cutPlaneNormal) {
+      for (const m of this.dynamicMeshes) {
+        if (m.isDisposed()) continue;
+        m.computeWorldMatrix(true);
+        const worldPos = m.getAbsolutePosition();
+        const signedD = Vector3.Dot(worldPos.subtract(cutPlanePoint), cutPlaneNormal);
+        if (signedD > -0.005) {
+          m.setEnabled(false);
+        }
+      }
+    }
+  }
+
   /** Re-capture base organ offsets & scales after calibration changes */
   syncBasePositionsFromCalibration(): void {
     this.heartBasePos.copyFrom(this.organsRig.organGroups.heart.position);
@@ -484,6 +506,7 @@ export class LivingAnatomyController {
   }
 
   reset(): void {
+    this.upperThoraxSevered = false;
     this.rightLungInjured = false;
     this.leftLungInjured = false;
     this.hemoperitoneumSeverity = 0;
