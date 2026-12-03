@@ -166,12 +166,7 @@ class CommittedStabWound {
     if (this.disposed) return;
     this.disposed = true;
     this.clearActiveAnimation();
-    for (const m of this.blade.meshes) {
-      disposeStabMeshSafely(m);
-    }
-    if (!this.blade.root.isDisposed()) {
-      this.blade.root.dispose(false, false);
-    }
+    this.blade.dispose();
     disposeStabMeshSafely(this.woundChannel);
     disposeStabMeshSafely(this.entryDecal);
     disposeStabMeshSafely(this.exitDecal);
@@ -271,12 +266,7 @@ export class StabController {
   /** Clears ONLY the transient bullseye, trajectory line, and ghost blade; NEVER touches committed wounds */
   clearPreviewOnly(): void {
     if (this.ghostAssembly) {
-      for (const m of this.ghostAssembly.meshes) {
-        disposeStabMeshSafely(m);
-      }
-      if (!this.ghostAssembly.root.isDisposed()) {
-        this.ghostAssembly.root.dispose(false, false);
-      }
+      this.ghostAssembly.dispose();
       this.ghostAssembly = null;
     }
     for (const m of this.previewGuideMeshes) {
@@ -377,9 +367,7 @@ export class StabController {
     } else if (!withdraw && !wound.isEmbedded) {
       // Restore blade smoothly back into embedded state using strict physical guard stop (re-applies Tamponade 25%)
       wound.isEmbedded = true;
-      for (const m of wound.blade.meshes) {
-        if (!m.isDisposed()) m.isVisible = true;
-      }
+      wound.blade.setVisible(true);
       const bladeLenW = wound.result.preset.bladeLengthCm * CM_TO_WORLD;
       const embedDepthW = wound.result.visualEmbedDepthCm * CM_TO_WORLD;
       const hiltPos = computeHiltPosForEmbedDepth(
@@ -770,6 +758,11 @@ export class StabController {
 
     // Register into unified TraumaRegistry (up to 30-wound FIFO cap)
     const damagedOrgans: CommittedOrganDamage[] = [];
+    const organKeySet = new Set<string>();
+    const vesselSet = new Set<string>();
+    const boneSet = new Set<string>();
+    const boneMarks: ('score' | 'kerf' | 'fracture' | 'perforation')[] = [];
+
     for (const s of result.report.penetratedStructures) {
       if (s.organId) {
         damagedOrgans.push({
@@ -777,6 +770,31 @@ export class StabController {
           hitType: s.isBoneStopImpact ? 'shockwave' : 'direct',
         });
       }
+      const lowerMesh = s.meshName.toLowerCase();
+      if (s.organId === 'lungs' || s.tissueClass === 'lung') {
+        if (lowerMesh.includes('left')) organKeySet.add('lung_left');
+        else if (lowerMesh.includes('right')) organKeySet.add('lung_right');
+        else organKeySet.add(result.entryPoint.x >= 0 ? 'lung_right' : 'lung_left');
+      } else if (s.organId === 'aorta' || s.tissueClass === 'vessel') {
+        vesselSet.add(s.organId ?? 'aorta');
+      } else if (s.organId === 'ribcage' || s.organId === 'spine' || s.tissueClass === 'bone') {
+        const boneKey =
+          s.organId ??
+          (lowerMesh.includes('spine')
+            ? 'spine'
+            : lowerMesh.includes('sternum')
+              ? 'sternum'
+              : lowerMesh.includes('skull')
+                ? 'skull'
+                : 'ribcage');
+        boneSet.add(boneKey);
+      } else if (s.organId) {
+        organKeySet.add(s.organId);
+      }
+    }
+    if (result.boneStop) {
+      boneMarks.push('score');
+      if (boneSet.size === 0) boneSet.add('ribcage');
     }
 
     this.traumaRegistry?.registerWound({
@@ -792,6 +810,14 @@ export class StabController {
       damagedOrgans,
       isArterial: result.report.isArterialHit,
       summaryTh: `${preset.shortNameTh} ลึก ${result.actualDepthCm.toFixed(1)} ซม.`,
+      depthCm: result.actualDepthCm,
+      lengthCm: result.report.entrySlitWidthCm,
+      isPerforating: result.isPerforating,
+      isEmbedded: true,
+      damagedOrganKeys: Array.from(organKeySet),
+      damagedVessels: Array.from(vesselSet),
+      damagedBones: Array.from(boneSet),
+      boneTraumaMarks: boneMarks,
       disposeVisuals: () => {
         const idx = this.committedWounds.indexOf(committed);
         if (idx >= 0) this.committedWounds.splice(idx, 1);
@@ -819,14 +845,10 @@ export class StabController {
       this.latestWithdrawnDisplayWound !== wound &&
       !this.latestWithdrawnDisplayWound.isEmbedded
     ) {
-      for (const m of this.latestWithdrawnDisplayWound.blade.meshes) {
-        if (!m.isDisposed()) m.isVisible = false;
-      }
+      this.latestWithdrawnDisplayWound.blade.setVisible(false);
     }
     this.latestWithdrawnDisplayWound = wound;
-    for (const m of wound.blade.meshes) {
-      if (!m.isDisposed()) m.isVisible = true;
-    }
+    wound.blade.setVisible(true);
     const bladeLenWorld = wound.result.preset.bladeLengthCm * CM_TO_WORLD;
     const retractedHilt = computeHiltPosForEmbedDepth(
       wound.result.entryPoint,

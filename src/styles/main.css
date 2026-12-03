@@ -2167,4 +2167,79 @@ body.mode-aim-cursor #render-canvas {
   padding: 4px 8px;
 }
 
+/* Trauma Report Drawer 2-Tab Toggle (Latest vs Cumulative Physio & Forensic) */
+.report-tab-bar {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+  gap: 5px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(9, 15, 22, 0.78);
+  border: 1px solid var(--border-subtle);
+}
 
+.report-tab-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.71rem;
+  font-weight: 600;
+  min-height: 32px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.report-tab-btn:hover {
+  color: var(--text-primary);
+  background: rgba(148, 179, 198, 0.12);
+}
+
+.report-tab-btn.active {
+  background: rgba(45, 212, 191, 0.22);
+  border-color: rgba(45, 212, 191, 0.56);
+  color: #f0fdfa;
+  box-shadow: 0 0 10px rgba(45, 212, 191, 0.16);
+}
+
+.report-body.hidden {
+  display: none;
+}
+
+#report-cumulative-body {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+#report-cumulative-body .cta-report-card {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+@media (max-width: 480px) {
+  .report-trigger-btn {
+    max-width: 46%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 0.66rem;
+    padding: 6px 6px;
+  }
+
+  .report-tab-btn {
+    font-size: 0.67rem;
+    padding: 4px 6px;
+    min-height: 30px;
+  }
+
+  .report-body {
+    max-height: 50dvh;
+  }
+}

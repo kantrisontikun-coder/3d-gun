@@ -12,6 +12,12 @@ import {
   TransformNode,
   Vector3,
 } from '@babylonjs/core';
+import {
+  buildHDWeaponMesh,
+  disposeHDWeaponMesh,
+  type HDWeaponArchetype,
+  setWeaponBloodStain,
+} from '../hdWeaponMeshes';
 import type { BladeEdgeType, BladePreset } from './bladePresets';
 import { type BladeBasis, CM_TO_WORLD, isFiniteVector3 } from './stabEngine';
 
@@ -400,66 +406,18 @@ export interface BuiltBladeAssembly {
   readonly root: TransformNode;
   readonly meshes: Mesh[];
   readonly applyBloodStain: (intensity01: number, depthRatio01?: number) => void;
-}
-
-function getCachedStabBladeStainTexture(scene: Scene): DynamicTexture {
-  const cache = getTextureCacheForScene(scene);
-  const key = 'stab_blade_blood_stain';
-  const existing = cache.get(key);
-  if (existing) return existing;
-
-  const tex = new DynamicTexture('tex_stab_blade_blood', { width: 128, height: 128 }, scene, true);
-  tex.hasAlpha = true;
-  const ctx = tex.getContext();
-  ctx.clearRect(0, 0, 128, 128);
-
-  // Rich wet crimson blood coat thickest at the blade tip (v = 0) with organic jagged drip edge
-  const grad = ctx.createLinearGradient(0, 0, 0, 128);
-  grad.addColorStop(0.0, 'rgba(92, 4, 10, 0.98)');
-  grad.addColorStop(0.32, 'rgba(136, 8, 16, 0.95)');
-  grad.addColorStop(0.68, 'rgba(118, 6, 14, 0.78)');
-  grad.addColorStop(0.9, 'rgba(84, 4, 10, 0.25)');
-  grad.addColorStop(1.0, 'rgba(60, 2, 8, 0.0)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 128, 128);
-
-  // Organic tip-to-edge blood streaks and thick coagulated streaks
-  ctx.fillStyle = 'rgba(162, 10, 18, 0.72)';
-  for (let i = 0; i < 16; i++) {
-    const x = 6 + ((i * 19) % 116);
-    const len = 46 + ((i * 23) % 72);
-    const rx = 3.5 + (i % 4);
-    const ry = len * 0.5;
-    ctx.save();
-    ctx.translate(x, ry);
-    ctx.scale(rx, ry);
-    ctx.beginPath();
-    ctx.arc(0, 0, 1, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  // Dark pooling along cutting edge (left/right UV seam)
-  const edgeGrad = ctx.createLinearGradient(0, 0, 128, 0);
-  edgeGrad.addColorStop(0.0, 'rgba(68, 2, 8, 0.45)');
-  edgeGrad.addColorStop(0.18, 'rgba(68, 2, 8, 0.0)');
-  edgeGrad.addColorStop(0.82, 'rgba(68, 2, 8, 0.0)');
-  edgeGrad.addColorStop(1.0, 'rgba(68, 2, 8, 0.45)');
-  ctx.fillStyle = edgeGrad;
-  ctx.fillRect(0, 0, 128, 128);
-
-  tex.update();
-  cache.set(key, tex);
-  return tex;
+  readonly setVisible: (visible: boolean) => void;
+  readonly dispose: () => void;
 }
 
 /**
- * Procedurally generates distinct 3D blade + guard + hilt geometry for each preset.
- * STRICT LOCAL ORIGIN:
- * - z = 0 is the guard / ricasso (base of the blade)
+ * Generates high-detail 3D blade + guard + hilt geometry via `hdWeaponMeshes.ts`.
+ * STRICT LOCAL ORIGIN (calibrated to organBuilder.ts 1 unit = 1 m = 100 cm):
+ * - z = 0 is the guard / ricasso (base of the blade — handles never clip inside body)
  * - Blade spans strictly [0, +bladeLength] (tip at z = +bladeLength)
  * - Handle / hilt spans strictly [-handleLength, 0]
- * - Width along ±X (+X = primary cutting edge), thickness along ±Y
+ * - Rotated +90 deg around Z so HD weapon's -Y primary cutting edge maps to +X
+ *   and ±X blade flats map to ±Y (matching `stabEngine.ts` BladeBasis).
  * All created meshes are strictly non-pickable (`isPickable = false`).
  */
 export function buildBladeAssembly(
@@ -469,426 +427,188 @@ export function buildBladeAssembly(
   namePrefix: string
 ): BuiltBladeAssembly {
   const root = new TransformNode(`${namePrefix}_root`, scene);
-  const meshes: Mesh[] = [];
-  const steelMats: PBRMaterial[] = [];
+  const hdRoot = buildHDWeaponMesh(
+    preset.id as HDWeaponArchetype,
+    scene,
+    preset.bladeLengthCm,
+    CM_TO_WORLD
+  );
+  // Map HD canonical frame (-Y cutting edge, ±X flats, +Z tip) -> Stab frame (+X cutting edge, ±Y flats, +Z tip)
+  hdRoot.rotation.z = Math.PI / 2;
+  hdRoot.parent = root;
 
   const bladeLen = preset.bladeLengthCm * CM_TO_WORLD;
-  const hiltLen = preset.handleLengthCm * CM_TO_WORLD;
   const maxW = preset.maxWidthCm * CM_TO_WORLD;
-  const thick = preset.thicknessCm * CM_TO_WORLD;
 
-  const baseSteelAlbedo =
-    preset.id === 'combat_knife'
-      ? new Color3(0.46, 0.49, 0.54)
-      : preset.id === 'katana'
-        ? new Color3(0.90, 0.93, 0.97)
-        : new Color3(0.84, 0.88, 0.92);
-  const baseSteelMetallic =
-    preset.id === 'combat_knife' ? 0.72 : preset.id === 'katana' ? 0.84 : 0.80;
-  const baseSteelRoughness =
-    preset.id === 'combat_knife' ? 0.28 : preset.id === 'katana' ? 0.18 : 0.22;
+  const meshes: Mesh[] = [];
+  const accentMeshes: Mesh[] = [];
+  let accentMat: StandardMaterial | null = null;
+  const seenPbrMats = new Set<PBRMaterial>();
 
-  const configurePreviewAlpha = (pm: PBRMaterial, alpha: number): void => {
-    if (!ghost) return;
-    pm.alpha = alpha;
-    pm.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    pm.needDepthPrePass = true;
-  };
+  const childMeshes = hdRoot.getChildMeshes(false);
+  for (const child of childMeshes) {
+    if (!(child instanceof Mesh)) continue;
+    child.isPickable = false;
+    child.renderingGroupId = 0;
+    const prevMeta =
+      typeof child.metadata === 'object' && child.metadata !== null
+        ? (child.metadata as Record<string, unknown>)
+        : {};
+    child.metadata = { ...prevMeta, isStabVisual: true };
 
-  // Materials (non-cached, owned by meshes and disposed via mesh.dispose(false, true))
-  // Preview mode uses crisp semi-transparent shaded PBR materials (NEVER blinding flat neon cyan)
-  const makeBladeMat = (): PBRMaterial => {
-    const pm = new PBRMaterial(`${namePrefix}_mat_steel`, scene);
-    pm.albedoColor = baseSteelAlbedo.clone();
-    pm.metallic = baseSteelMetallic;
-    pm.roughness = baseSteelRoughness;
-    pm.environmentIntensity = ghost ? 1.45 : 1.35;
-    pm.directIntensity = 1.25;
-    pm.specularIntensity = 1.25;
-    pm.backFaceCulling = false;
-    pm.twoSidedLighting = true;
-    configurePreviewAlpha(pm, 0.82);
-    steelMats.push(pm);
-    return pm;
-  };
-
-  const makeGripMat = (): PBRMaterial => {
-    const pm = new PBRMaterial(`${namePrefix}_mat_grip`, scene);
-    if (preset.id === 'ice_pick' || preset.id === 'pocket_knife') {
-      pm.albedoColor = new Color3(0.42, 0.24, 0.13);
-      pm.metallic = 0.04;
-      pm.roughness = 0.58;
-    } else if (preset.id === 'katana') {
-      pm.albedoColor = new Color3(0.14, 0.15, 0.20);
-      pm.metallic = 0.06;
-      pm.roughness = 0.68;
-    } else {
-      pm.albedoColor = new Color3(0.17, 0.18, 0.21);
-      pm.metallic = 0.08;
-      pm.roughness = 0.64;
+    const isBloodOverlay = child.name.endsWith('_blood_coat');
+    if (!isBloodOverlay) {
+      meshes.push(child);
     }
-    configurePreviewAlpha(pm, 0.85);
-    return pm;
-  };
 
-  const makeGuardMat = (): PBRMaterial => {
-    const pm = new PBRMaterial(`${namePrefix}_mat_guard`, scene);
-    if (preset.id === 'katana' || preset.id === 'dagger') {
-      pm.albedoColor = new Color3(0.84, 0.68, 0.30);
-      pm.metallic = 0.80;
-      pm.roughness = 0.24;
-    } else {
-      pm.albedoColor = new Color3(0.46, 0.50, 0.55);
-      pm.metallic = 0.76;
-      pm.roughness = 0.28;
+    if (ghost && !isBloodOverlay && child.material instanceof PBRMaterial) {
+      if (!seenPbrMats.has(child.material)) {
+        seenPbrMats.add(child.material);
+        const isMetallic = (child.material.metallic ?? 0) >= 0.35;
+        child.material.alpha = isMetallic ? 0.80 : 0.85;
+        child.material.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+        child.material.needDepthPrePass = true;
+        child.material.environmentIntensity = Math.max(child.material.environmentIntensity, 1.35);
+      }
     }
-    pm.environmentIntensity = 1.25;
-    pm.twoSidedLighting = true;
-    configurePreviewAlpha(pm, 0.85);
-    return pm;
-  };
+  }
 
-  const makePreviewEdgeAccentMat = (): StandardMaterial => {
-    const em = new StandardMaterial(`${namePrefix}_mat_edge_accent`, scene);
-    em.diffuseColor = new Color3(0.95, 0.14, 0.22);
-    em.emissiveColor = new Color3(0.88, 0.10, 0.18);
-    em.specularColor = new Color3(0.2, 0.05, 0.05);
-    em.alpha = 0.94;
-    em.disableLighting = true;
-    return em;
-  };
+  // Crisp semi-transparent preview: thin crimson-red cutting-edge highlight + tip dot (never solid glowing cyan)
+  if (ghost) {
+    accentMat = new StandardMaterial(`${namePrefix}_mat_edge_accent`, scene);
+    accentMat.diffuseColor = new Color3(0.95, 0.14, 0.22);
+    accentMat.emissiveColor = new Color3(0.90, 0.10, 0.18);
+    accentMat.specularColor = new Color3(0.2, 0.05, 0.05);
+    accentMat.alpha = 0.94;
+    accentMat.disableLighting = true;
 
-  const registerPart = (mesh: Mesh, mat: StandardMaterial | PBRMaterial): Mesh => {
-    mesh.material = mat;
-    mesh.parent = root;
-    mesh.renderingGroupId = 0;
-    tagNonPickable(mesh);
-    meshes.push(mesh);
-    return mesh;
-  };
+    const registerAccent = (m: Mesh): void => {
+      m.material = accentMat;
+      m.parent = root;
+      m.renderingGroupId = 0;
+      tagNonPickable(m);
+      accentMeshes.push(m);
+      meshes.push(m);
+    };
 
-  let stainOverlayMesh: Mesh | null = null;
-  let stainOverlayMat: PBRMaterial | null = null;
-  let stainRibbonSteps = 0;
-  let stainIndicesPerStep = 0;
-  let stainIsRoundShaft = false;
-
-  // --- 1. BLADE GEOMETRY: strictly [0, +bladeLen] (guard at z=0, tip at z=+bladeLen) ---
-  if (preset.edgeType === 'round') {
-    // Ice Pick: cylindrical steel shaft [0, shaftLen] + conical needle tip [shaftLen, bladeLen]
-    const tipLen = Math.min(0.028, bladeLen * 0.22);
-    const shaftLen = Math.max(0.02, bladeLen - tipLen);
-    const radius = Math.max(0.0018, maxW * 0.5);
-
-    const shaftMesh = MeshBuilder.CreateCylinder(
-      `${namePrefix}_shaft`,
-      { height: shaftLen, diameter: radius * 2, tessellation: 14 },
-      scene
-    );
-    shaftMesh.rotation.x = Math.PI / 2;
-    shaftMesh.position.z = shaftLen * 0.5;
-    registerPart(shaftMesh, makeBladeMat());
-
-    const tipMesh = MeshBuilder.CreateCylinder(
-      `${namePrefix}_tip`,
-      { height: tipLen, diameterTop: 0.0004, diameterBottom: radius * 2, tessellation: 14 },
-      scene
-    );
-    tipMesh.rotation.x = Math.PI / 2;
-    tipMesh.position.z = shaftLen + tipLen * 0.5;
-    registerPart(tipMesh, makeBladeMat());
-
-    if (ghost) {
-      // Crisp crimson tip highlight on Ice Pick preview
+    if (preset.edgeType === 'round') {
+      const tipLen = Math.min(0.028, bladeLen * 0.22);
+      const shaftLen = Math.max(0.02, bladeLen - tipLen);
+      const radius = Math.max(0.0018, maxW * 0.5);
       const tipAccent = MeshBuilder.CreateCylinder(
         `${namePrefix}_tip_accent`,
-        { height: tipLen * 0.95, diameterTop: 0.0006, diameterBottom: radius * 2.25, tessellation: 12 },
+        { height: tipLen * 0.95, diameterTop: 0.0006, diameterBottom: radius * 2.2, tessellation: 12 },
         scene
       );
       tipAccent.rotation.x = Math.PI / 2;
       tipAccent.position.z = shaftLen + tipLen * 0.52;
-      registerPart(tipAccent, makePreviewEdgeAccentMat());
+      registerAccent(tipAccent);
     } else {
-      stainIsRoundShaft = true;
-      stainOverlayMesh = MeshBuilder.CreateCylinder(
-        `${namePrefix}_blood_overlay`,
-        { height: bladeLen, diameterTop: radius * 1.15, diameterBottom: radius * 2.32, tessellation: 12 },
-        scene
-      );
-      // Bake vertices [0 -> -bladeLen] and anchor position at tip z = +bladeLen so scaling.z coats from tip inward
-      stainOverlayMesh.bakeTransformIntoVertices(
-        Matrix.RotationX(Math.PI / 2).multiply(Matrix.Translation(0, 0, -bladeLen * 0.5))
-      );
-      stainOverlayMesh.position.z = bladeLen;
-    }
-  } else {
-    // Tapered beveled blade ribbon from tip (u=0, z=+bladeLen) down to guard/ricasso (u=1, z=0)
-    const steps = preset.id === 'katana' ? 24 : 16;
-    const rings: Vector3[][] = [];
-    const stainRings: Vector3[][] = [];
-    const primaryEdgePath: Vector3[] = [];
-    const secondaryEdgePath: Vector3[] = [];
-    const taperSpan = Math.max(0.15, preset.taperRatio);
-
-    for (let i = 0; i <= steps; i++) {
-      const u = i / steps; // 0 = tip (+bladeLen), 1 = guard/ricasso (0)
-      const z = (1 - u) * bladeLen;
-
-      const taperU = Math.min(1, u / taperSpan);
-      let widthScale = u === 0 ? 0.02 : 0.06 + 0.94 * Math.pow(taperU, 0.68);
-      if (preset.id === 'chef_knife') {
-        widthScale = u === 0 ? 0.02 : 0.08 + 0.92 * Math.pow(u, 0.78);
-      } else if (preset.id === 'combat_knife' && u < 0.25) {
-        widthScale = 0.03 + 0.72 * Math.pow(u / 0.25, 0.85);
+      // Measure transformed +X blade edge extents along z in root local space
+      hdRoot.computeWorldMatrix(true);
+      let bladeMaxX = maxW * 0.5;
+      let bladeMinX = -maxW * 0.5;
+      for (const m of meshes) {
+        if (m.isDisposed()) continue;
+        m.computeWorldMatrix(true);
+        const bb = m.getBoundingInfo().boundingBox;
+        if (bb.maximumWorld.z > 0.002) {
+          bladeMaxX = Math.max(bladeMaxX, bb.maximumWorld.x);
+          bladeMinX = Math.min(bladeMinX, bb.minimumWorld.x);
+        }
       }
 
-      const halfW = maxW * 0.5 * widthScale;
-      const halfT = Math.max(0.0004, thick * 0.5 * (0.28 + 0.72 * Math.pow(u, 0.55)));
-      const soriOffset = preset.id === 'katana' ? -0.016 * Math.sin(u * Math.PI) : 0;
+      const steps = preset.id === 'katana' ? 20 : 14;
+      const taperSpan = Math.max(0.18, preset.taperRatio);
+      const primaryEdgePath: Vector3[] = [];
+      const secondaryEdgePath: Vector3[] = [];
 
-      primaryEdgePath.push(new Vector3(halfW + soriOffset + 0.0006, 0, z));
+      for (let i = 0; i <= steps; i++) {
+        const u = i / steps; // 0 = tip (+bladeLen), 1 = guard (0)
+        const z = (1 - u) * bladeLen;
+        const taperU = Math.min(1, u / taperSpan);
+        const widthScale = u === 0 ? 0.02 : 0.06 + 0.94 * Math.pow(taperU, 0.72);
+        const soriOffset = preset.id === 'katana' ? -0.015 * Math.sin(u * Math.PI) : 0;
+        const edgeX = bladeMaxX * widthScale + soriOffset + 0.0008;
+        primaryEdgePath.push(new Vector3(edgeX, 0, z));
 
-      if (preset.edgeType === 'double') {
-        secondaryEdgePath.push(new Vector3(-halfW + soriOffset - 0.0006, 0, z));
-        rings.push([
-          new Vector3(halfW + soriOffset, 0, z),
-          new Vector3(soriOffset, halfT, z),
-          new Vector3(-halfW + soriOffset, 0, z),
-          new Vector3(soriOffset, -halfT, z),
-          new Vector3(halfW + soriOffset, 0, z),
-        ]);
-      } else {
-        const spineEdgeX = -halfW * 0.85 + soriOffset;
-        rings.push([
-          new Vector3(halfW + soriOffset, 0, z),
-          new Vector3(halfW * 0.15 + soriOffset, halfT * 0.92, z),
-          new Vector3(spineEdgeX, halfT, z),
-          new Vector3(spineEdgeX, -halfT, z),
-          new Vector3(halfW * 0.15 + soriOffset, -halfT * 0.92, z),
-          new Vector3(halfW + soriOffset, 0, z),
-        ]);
+        if (preset.edgeType === 'double') {
+          const secX = bladeMinX * widthScale + soriOffset - 0.0008;
+          secondaryEdgePath.push(new Vector3(secX, 0, z));
+        }
       }
 
-      if (!ghost) {
-        const offY = halfT + 0.00055;
-        stainRings.push([
-          new Vector3(halfW * 1.04 + soriOffset, 0, z),
-          new Vector3(soriOffset, offY, z),
-          new Vector3(-halfW * 0.90 + soriOffset, offY * 0.88, z),
-          new Vector3(-halfW * 0.90 + soriOffset, -offY * 0.88, z),
-          new Vector3(soriOffset, -offY, z),
-          new Vector3(halfW * 1.04 + soriOffset, 0, z),
-        ]);
-      }
-    }
-
-    const bladeMesh = MeshBuilder.CreateRibbon(
-      `${namePrefix}_blade`,
-      {
-        pathArray: rings,
-        closeArray: false,
-        closePath: false,
-        sideOrientation: Mesh.DOUBLESIDE,
-      },
-      scene
-    );
-    bladeMesh.createNormals(false);
-    registerPart(bladeMesh, makeBladeMat());
-
-    if (ghost) {
-      // Sleek crimson-red highlight strictly along cutting edge (+X, and -X for double-edge) + tip
-      const accentMat = makePreviewEdgeAccentMat();
       const edgeTube = MeshBuilder.CreateTube(
         `${namePrefix}_edge_accent`,
-        { path: primaryEdgePath, radius: 0.0011, tessellation: 6 },
+        { path: primaryEdgePath, radius: 0.001, tessellation: 6 },
         scene
       );
-      registerPart(edgeTube, accentMat);
+      registerAccent(edgeTube);
 
       if (secondaryEdgePath.length >= 2) {
         const edgeTube2 = MeshBuilder.CreateTube(
           `${namePrefix}_edge_accent_2`,
-          { path: secondaryEdgePath, radius: 0.0011, tessellation: 6 },
+          { path: secondaryEdgePath, radius: 0.001, tessellation: 6 },
           scene
         );
-        registerPart(edgeTube2, accentMat);
+        registerAccent(edgeTube2);
       }
 
       const tipGlow = MeshBuilder.CreateSphere(
         `${namePrefix}_tip_accent`,
-        { diameter: 0.0046, segments: 8 },
+        { diameter: 0.0044, segments: 8 },
         scene
       );
       tipGlow.position.set(0, 0, bladeLen);
-      registerPart(tipGlow, accentMat);
-    } else if (stainRings.length >= 2) {
-      stainRibbonSteps = stainRings.length - 1;
-      const ptsPerRing = stainRings[0].length;
-      stainIndicesPerStep = (ptsPerRing - 1) * 6;
-      stainOverlayMesh = MeshBuilder.CreateRibbon(
-        `${namePrefix}_blood_overlay`,
-        {
-          pathArray: stainRings,
-          closeArray: false,
-          closePath: false,
-          sideOrientation: Mesh.FRONTSIDE,
-        },
-        scene
-      );
-      stainOverlayMesh.createNormals(false);
-    }
-
-    // Procedural spine serration teeth for combat_knife inside [0, +bladeLen]
-    if (preset.edgeType === 'serrated') {
-      const toothCount = 7;
-      for (let t = 0; t < toothCount; t++) {
-        const frac = 0.42 + (t / toothCount) * 0.44;
-        const tooth = MeshBuilder.CreateBox(
-          `${namePrefix}_serration_${t}`,
-          { width: maxW * 0.16, height: thick * 0.88, depth: 0.0042 },
-          scene
-        );
-        tooth.position.set(-maxW * 0.44, 0, (1 - frac) * bladeLen);
-        tooth.rotation.y = 0.25;
-        registerPart(tooth, makeBladeMat());
-      }
+      registerAccent(tipGlow);
     }
   }
 
-  if (stainOverlayMesh) {
-    stainOverlayMat = new PBRMaterial(`${namePrefix}_mat_blood_overlay`, scene);
-    stainOverlayMat.albedoTexture = getCachedStabBladeStainTexture(scene);
-    stainOverlayMat.useAlphaFromAlbedoTexture = true;
-    stainOverlayMat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    stainOverlayMat.albedoColor = new Color3(0.86, 0.05, 0.08);
-    stainOverlayMat.emissiveColor = new Color3(0.14, 0.008, 0.014);
-    stainOverlayMat.metallic = 0.05;
-    stainOverlayMat.roughness = 0.08;
-    stainOverlayMat.clearCoat.isEnabled = true;
-    stainOverlayMat.clearCoat.intensity = 1.0;
-    stainOverlayMat.clearCoat.roughness = 0.04;
-    stainOverlayMat.alpha = 0;
-    stainOverlayMat.backFaceCulling = false;
-    stainOverlayMat.twoSidedLighting = true;
-    stainOverlayMat.zOffset = -1.5;
-    stainOverlayMat.metadata = { usesCachedTexture: true };
-    stainOverlayMesh.isVisible = false;
-    registerPart(stainOverlayMesh, stainOverlayMat);
-  }
+  let disposed = false;
 
-  // --- 2. GUARD / BOLSTER: flush at z = 0 (strict physical stop boundary) ---
-  let guardDepth = 0;
-  if (preset.hasGuard) {
-    if (preset.id === 'katana') {
-      const habaki = MeshBuilder.CreateBox(
-        `${namePrefix}_habaki`,
-        { width: maxW * 1.15, height: thick * 1.65, depth: 0.022 },
-        scene
-      );
-      habaki.position.z = 0.011;
-      registerPart(habaki, makeGuardMat());
-
-      guardDepth = 0.006;
-      const tsuba = MeshBuilder.CreateCylinder(
-        `${namePrefix}_tsuba`,
-        { height: guardDepth, diameter: 0.072, tessellation: 22 },
-        scene
-      );
-      tsuba.rotation.x = Math.PI / 2;
-      tsuba.position.z = -guardDepth * 0.5;
-      registerPart(tsuba, makeGuardMat());
-    } else if (preset.id === 'chef_knife') {
-      guardDepth = 0.014;
-      const bolster = MeshBuilder.CreateBox(
-        `${namePrefix}_bolster`,
-        { width: maxW * 0.72, height: thick * 3.4, depth: guardDepth },
-        scene
-      );
-      bolster.position.set(-maxW * 0.10, 0, -guardDepth * 0.5);
-      registerPart(bolster, makeGuardMat());
-    } else {
-      guardDepth = 0.009;
-      const guard = MeshBuilder.CreateBox(
-        `${namePrefix}_guard`,
-        { width: maxW * 2.1, height: Math.max(0.016, thick * 3.2), depth: guardDepth },
-        scene
-      );
-      guard.position.z = -guardDepth * 0.5;
-      registerPart(guard, makeGuardMat());
-    }
-  }
-
-  // --- 3. HILT / HANDLE: strictly [-hiltLen, 0] ---
-  const gripSpan = Math.max(0.04, hiltLen - guardDepth);
-  if (preset.id === 'ice_pick') {
-    const handle = MeshBuilder.CreateCylinder(
-      `${namePrefix}_hilt`,
-      { height: gripSpan, diameterTop: 0.015, diameterBottom: 0.024, tessellation: 14 },
-      scene
-    );
-    handle.rotation.x = Math.PI / 2;
-    handle.position.z = -(guardDepth + gripSpan * 0.5);
-    registerPart(handle, makeGripMat());
-  } else {
-    const gripWidth =
-      preset.id === 'katana'
-        ? 0.032
-        : Math.max(0.022, Math.min(0.034, maxW * 0.78));
-    const gripThick = preset.id === 'katana' ? 0.022 : 0.018;
-    const hasPommel = preset.id === 'dagger' || preset.id === 'combat_knife';
-    const pommelLen = hasPommel ? 0.014 : 0;
-    const mainGripLen = Math.max(0.04, gripSpan - pommelLen);
-
-    const handle = MeshBuilder.CreateBox(
-      `${namePrefix}_hilt`,
-      { width: gripWidth, height: gripThick, depth: mainGripLen },
-      scene
-    );
-    handle.position.set(
-      preset.id === 'chef_knife' ? -maxW * 0.16 : 0,
-      0,
-      -(guardDepth + mainGripLen * 0.5)
-    );
-    registerPart(handle, makeGripMat());
-
-    if (hasPommel) {
-      const pommel = MeshBuilder.CreateCylinder(
-        `${namePrefix}_pommel`,
-        { height: pommelLen, diameter: gripWidth * 1.02, tessellation: 12 },
-        scene
-      );
-      pommel.rotation.x = Math.PI / 2;
-      pommel.position.z = -(guardDepth + mainGripLen + pommelLen * 0.5);
-      registerPart(pommel, makeGuardMat());
-    }
-  }
-
-  const bloodTint = new Color3(0.46, 0.025, 0.038);
   const applyBloodStain = (intensity01: number, depthRatio01 = 0.85): void => {
-    if (ghost) return;
-    const c = Math.max(0, Math.min(1, Number.isFinite(intensity01) ? intensity01 : 0));
-    const depthFrac = Math.max(0.12, Math.min(1, Number.isFinite(depthRatio01) ? depthRatio01 : 0.85));
-    for (const pm of steelMats) {
-      // Keep gleaming steel visible while subtly tinting & adding wet gloss under blood
-      Color3.LerpToRef(baseSteelAlbedo, bloodTint, c * 0.24 * depthFrac, pm.albedoColor);
-      pm.roughness = Math.max(0.14, baseSteelRoughness - c * 0.06);
-      pm.clearCoat.isEnabled = c > 0.12;
-      pm.clearCoat.intensity = c * 0.7;
-      pm.clearCoat.roughness = 0.06;
+    if (ghost || disposed || hdRoot.isDisposed()) return;
+    const clampedIntensity = Math.max(0, Math.min(1, Number.isFinite(intensity01) ? intensity01 : 0));
+    const clampedDepth = Math.max(0.08, Math.min(1, Number.isFinite(depthRatio01) ? depthRatio01 : 0.85));
+    setWeaponBloodStain(hdRoot, clampedDepth, clampedIntensity);
+  };
+
+  const setVisible = (visible: boolean): void => {
+    if (disposed) return;
+    if (!hdRoot.isDisposed()) {
+      hdRoot.setEnabled(visible);
     }
-    if (stainOverlayMesh && !stainOverlayMesh.isDisposed() && stainOverlayMat) {
-      stainOverlayMesh.isVisible = c > 0.02;
-      stainOverlayMat.alpha = Math.min(0.96, c * 0.96);
-      if (stainIsRoundShaft) {
-        stainOverlayMesh.scaling.z = depthFrac;
-      } else if (stainRibbonSteps > 0 && stainOverlayMesh.subMeshes.length > 0) {
-        const activeSteps = Math.max(1, Math.min(stainRibbonSteps, Math.ceil(depthFrac * stainRibbonSteps)));
-        stainOverlayMesh.subMeshes[0].indexCount = activeSteps * stainIndicesPerStep;
+    for (const m of accentMeshes) {
+      if (!m.isDisposed()) {
+        m.setEnabled(visible);
       }
     }
   };
 
-  return { root, meshes, applyBloodStain };
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    for (const m of accentMeshes) {
+      if (!m.isDisposed()) {
+        m.material = null;
+        m.dispose(false, false);
+      }
+    }
+    accentMeshes.length = 0;
+    if (accentMat) {
+      accentMat.dispose(false, false);
+      accentMat = null;
+    }
+    if (!hdRoot.isDisposed()) {
+      disposeHDWeaponMesh(hdRoot);
+    }
+    meshes.length = 0;
+    if (!root.isDisposed()) {
+      root.dispose(false, false);
+    }
+  };
+
+  return { root, meshes, applyBloodStain, setVisible, dispose };
 }
 
 /**
