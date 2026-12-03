@@ -49,9 +49,9 @@ const ORGAN_ORDER: OrganId[] = [
 
 const SPEED_CYCLE: SlowMoSpeed[] = ['normal', 'slow', 'ultra'];
 const SPEED_SHORT_LABEL: Record<SlowMoSpeed, string> = {
-  normal: '0.4s',
-  slow: '2.0s',
-  ultra: '4.0s',
+  normal: '0.4 วิ',
+  slow: '2.0 วิ',
+  ultra: '4.0 วิ',
 };
 
 const TIMELAPSE_SNAPS: VitalsTimeframeMin[] = [0, 5, 15, 30];
@@ -66,9 +66,10 @@ export class BallisticsHudController {
   private simFirearmBtn!: HTMLButtonElement;
   private simStabBtn!: HTMLButtonElement;
   private simSlashBtn!: HTMLButtonElement;
-  private firearmModeSwitcherEl!: HTMLElement;
   private modeOrbitBtn!: HTMLButtonElement;
   private modeAimBtn!: HTMLButtonElement;
+  private topbarStabActionBtn!: HTMLButtonElement;
+  private topbarSlashActionBtn!: HTMLButtonElement;
   private crosshairEl!: HTMLElement;
   private hitPulseEl!: HTMLElement;
 
@@ -97,7 +98,7 @@ export class BallisticsHudController {
   private resetBtn!: HTMLButtonElement;
   private menuBtn!: HTMLButtonElement;
 
-  // Collapsible Dual-Mode Replay Scrubber & Time-Lapse Bar (Single Bar!)
+  // Collapsible Dual-Mode Replay Scrubber & Time-Lapse Bar (Single Bar)
   private scrubberWrapEl!: HTMLElement;
   private scrubberExpandedEl!: HTMLElement;
   private scrubberCollapsedBtn!: HTMLButtonElement;
@@ -172,41 +173,38 @@ export class BallisticsHudController {
       </div>
       <div id="hit-pulse" class="hit-pulse" aria-hidden="true"></div>
 
-      <!-- Minimal Single-Row Floating Top Bar -->
+      <!-- Clean 2-Row Compact Top Bar (Zero Overlap on Narrow Mobile Viewports) -->
       <header class="hud-topbar glass-panel hud-interactive">
-        <div class="topbar-left-group">
-          <div class="mode-switcher sim-mode-switcher" role="group" aria-label="Simulator Mode">
-            <button type="button" id="btn-sim-firearm" class="mode-btn active">🔫 Firearm</button>
-            <button type="button" id="btn-sim-stab" class="mode-btn mode-stab">🗡 Stab</button>
-            <button type="button" id="btn-sim-slash" class="mode-btn mode-slash">⚔ Slash</button>
-          </div>
-
-          <div id="firearm-mode-switcher" class="mode-switcher" role="group" aria-label="โหมดการควบคุม">
-            <button type="button" id="btn-mode-orbit" class="mode-btn active">🔄 หมุนดู</button>
-            <button type="button" id="btn-mode-aim" class="mode-btn mode-aim">🎯 เล็งยิง</button>
-          </div>
+        <div class="topbar-row-modes" role="group" aria-label="เลือกโหมดการจำลอง">
+          <button type="button" id="btn-sim-firearm" class="mode-btn active" title="โหมดอาวุธปืนและวิถีกระสุน (Firearm)">🔫 อาวุธปืน</button>
+          <button type="button" id="btn-sim-stab" class="mode-btn mode-stab" title="โหมดอาวุธแทง (Stab)">🗡 มีดแทง</button>
+          <button type="button" id="btn-sim-slash" class="mode-btn mode-slash" title="โหมดฟันและสับ (Slash)">⚔ ฟัน/สับ</button>
         </div>
 
-        <div class="topbar-actions">
-          <button type="button" id="btn-reset-shots" class="btn btn-danger" title="ล้างรอยแผลทั้งหมด">🗑 ล้าง</button>
-          <button type="button" id="btn-menu" class="btn" title="เมนูตั้งค่าฉาก มุมกล้อง และเครื่องมือ">☰ เมนู</button>
+        <div class="topbar-row-actions" role="group" aria-label="ปุ่มควบคุมหลัก">
+          <button type="button" id="btn-mode-orbit" class="btn topbar-action-btn active" title="โหมดหมุนดูรอบตัวละคร">🔄 หมุนดู</button>
+          <button type="button" id="btn-mode-aim" class="btn topbar-action-btn mode-action-firearm" title="สลับเป็นโหมดเล็งยิง (แตะตัวละครเพื่อยิง)">🎯 เล็งยิง</button>
+          <button type="button" id="btn-topbar-stab-action" class="btn topbar-action-btn mode-action-stab hidden" title="แทงเป้าหมายที่เลือกไว้">🗡 แทง</button>
+          <button type="button" id="btn-topbar-slash-action" class="btn topbar-action-btn mode-action-slash hidden" title="ลากนิ้วข้ามตัวละครเพื่อวาดเส้นแนวฟัน">✏️ วาดเส้นฟัน</button>
+          <button type="button" id="btn-reset-shots" class="btn btn-danger topbar-action-btn" title="ล้างบาดแผล คราบเลือด และรีเซ็ตทั้งหมด">🗑 รีเซ็ต</button>
+          <button type="button" id="btn-menu" class="btn topbar-action-btn" title="เมนูตั้งค่าฉาก มุมกล้อง และเครื่องมือ">☰ เมนู</button>
         </div>
       </header>
 
       <!-- Middle Floating Drawers (Hidden by default -> unobstructed 3D viewport) -->
       <main class="hud-middle">
-        <!-- Unified Menu Drawer (Secondary controls moved here) -->
+        <!-- Unified Menu Drawer -->
         <section id="menu-drawer" class="floating-drawer glass-panel hud-interactive hidden">
           <div class="card-header">
             <div>
               <h2>เมนูควบคุมและตั้งค่าฉาก</h2>
-              <div class="en-sub">Camera, Display, Audio &amp; Layers</div>
+              <div class="en-sub">มุมกล้อง การแสดงผล เสียง และชิ้นส่วนตัวละคร</div>
             </div>
             <button type="button" id="btn-close-menu" class="close-btn" aria-label="ปิดเมนู">×</button>
           </div>
 
           <div class="control-group">
-            <span class="section-label">ตัวละคร 3D (Subject Model)</span>
+            <span class="section-label">ตัวละคร 3 มิติ</span>
             <div class="segmented-group char-group" role="group" aria-label="เลือกตัวละคร">
               ${CHARACTER_LIST.map(
                 (ch) => `
@@ -220,36 +218,36 @@ export class BallisticsHudController {
           </div>
 
           <div class="control-group">
-            <span class="section-label">มุมกล้อง (Camera Presets)</span>
+            <span class="section-label">มุมกล้องมาตรฐาน</span>
             <div class="segmented-group full-width" role="group" aria-label="มุมกล้อง">
-              <button type="button" class="btn cam-btn active" data-cam="front">หน้า</button>
-              <button type="button" class="btn cam-btn" data-cam="right">ขวา</button>
-              <button type="button" class="btn cam-btn" data-cam="back">หลัง</button>
-              <button type="button" class="btn cam-btn" data-cam="iso">3D</button>
+              <button type="button" class="btn cam-btn active" data-cam="front">ด้านหน้า</button>
+              <button type="button" class="btn cam-btn" data-cam="right">ด้านขวา</button>
+              <button type="button" class="btn cam-btn" data-cam="back">ด้านหลัง</button>
+              <button type="button" class="btn cam-btn" data-cam="iso">มุม 3 มิติ</button>
             </div>
           </div>
 
           <div class="control-group">
-            <span class="section-label">ความเร็วภาพช้า (Slow-Motion Speed)</span>
+            <span class="section-label">ความเร็วภาพช้า (Slow-Motion)</span>
             <div class="segmented-group speed-group" role="group" aria-label="ความเร็วภาพช้า">
-              <button type="button" class="btn speed-btn" data-speed="normal">ปกติ 0.4s</button>
-              <button type="button" class="btn speed-btn active" data-speed="slow">Slow 2.0s</button>
-              <button type="button" class="btn speed-btn" data-speed="ultra">Ultra 4.0s</button>
+              <button type="button" class="btn speed-btn" data-speed="normal">ปกติ 0.4 วิ</button>
+              <button type="button" class="btn speed-btn active" data-speed="slow">ช้า 2.0 วิ</button>
+              <button type="button" class="btn speed-btn" data-speed="ultra">ช้ามาก 4.0 วิ</button>
             </div>
           </div>
 
           <div class="control-group">
-            <span class="section-label">โหมดกราฟิก (Graphics Mode)</span>
-            <div class="segmented-group char-group" role="group" aria-label="โหมดกราฟิก">
-              <button type="button" class="btn gfx-btn active" data-gfx="high">✨ สมจริง (High)</button>
-              <button type="button" class="btn gfx-btn" data-gfx="smooth">⚡ ลื่นไหล (Smooth)</button>
+            <span class="section-label">คุณภาพกราฟิก</span>
+            <div class="segmented-group char-group" role="group" aria-label="คุณภาพกราฟิก">
+              <button type="button" class="btn gfx-btn active" data-gfx="high">✨ สมจริง (สูง)</button>
+              <button type="button" class="btn gfx-btn" data-gfx="smooth">⚡ ลื่นไหล (มือถือ)</button>
             </div>
           </div>
 
           <div class="control-group">
             <span class="section-label">การแสดงผลและเสียง</span>
             <label class="layer-item">
-              <span>ยิงปุ๊บเปลี่ยนเป็นโหมด X-Ray ทันที</span>
+              <span>สลับเป็นโหมดเอ็กซเรย์ (X-Ray) ทันทีเมื่อเกิดแผล</span>
               <input type="checkbox" id="chk-auto-xray" ${this.sceneManager.isAutoXRayOnShotEnabled() ? 'checked' : ''} />
             </label>
             <label class="layer-item">
@@ -265,7 +263,7 @@ export class BallisticsHudController {
               <input type="checkbox" id="chk-landmarks" />
             </label>
             <label class="layer-item">
-              <span>เสียงยิงปืนสังเคราะห์ (Web Audio)</span>
+              <span>เสียงยิงปืนสังเคราะห์</span>
               <input type="checkbox" id="chk-sound" checked />
             </label>
           </div>
@@ -274,18 +272,18 @@ export class BallisticsHudController {
             <span class="section-label">เครื่องมือด่วน</span>
             <div class="menu-btn-grid">
               <button type="button" id="btn-replay" class="btn">▶ ดูซ้ำนัดล่าสุด</button>
-              <button type="button" id="btn-bg-mode" class="btn"><span class="bg-swatch bg-swatch-dark"></span>พื้นหลัง: Dark</button>
-              <button type="button" id="btn-open-calib" class="btn">⚙ Calibration</button>
-              <button type="button" id="btn-toggle-debug" class="btn">🐞 Debug</button>
+              <button type="button" id="btn-bg-mode" class="btn"><span class="bg-swatch bg-swatch-dark"></span>พื้นหลัง: มืด</button>
+              <button type="button" id="btn-open-calib" class="btn">⚙ ปรับตำแหน่งอวัยวะ</button>
+              <button type="button" id="btn-toggle-debug" class="btn">🐞 ข้อมูลดีบัก</button>
             </div>
           </div>
 
           <div class="control-group" style="margin-bottom:0;">
             <div class="panel-header-row">
-              <span id="layers-count-label" class="section-label">ชิ้นส่วนตัวละคร (Layers • ${layers.length})</span>
+              <span id="layers-count-label" class="section-label">ชิ้นส่วนตัวละคร (${layers.length} ชิ้น)</span>
               <div style="display:flex;gap:4px;">
                 <button type="button" id="btn-hide-outer" class="btn btn-xs">ซ่อนผม/ผ้า</button>
-                <button type="button" id="btn-show-all-layers" class="btn btn-xs">ทั้งหมด</button>
+                <button type="button" id="btn-show-all-layers" class="btn btn-xs">แสดงทั้งหมด</button>
               </div>
             </div>
             <div id="layer-list" class="layer-list"></div>
@@ -296,51 +294,51 @@ export class BallisticsHudController {
         <section id="calib-drawer" class="floating-drawer glass-panel hud-interactive hidden">
           <div class="card-header">
             <div>
-              <h2>Calibration Mode</h2>
-              <div class="en-sub">Organ Alignment &amp; Fine Offsets</div>
+              <h2>ปรับตำแหน่งอวัยวะ (Calibration)</h2>
+              <div class="en-sub">จัดแนวกลุ่มอวัยวะและระยะชดเชยรายอวัยวะ</div>
             </div>
             <button type="button" id="btn-close-calib" class="close-btn" aria-label="ปิด">×</button>
           </div>
 
           <div class="control-group">
-            <span class="section-label">Organ Root Position (m)</span>
-            ${this.makeSliderHtml('calib-pos-x', 'Pos X', -0.25, 0.25, 0.002)}
-            ${this.makeSliderHtml('calib-pos-y', 'Pos Y', 0.75, 1.35, 0.002)}
-            ${this.makeSliderHtml('calib-pos-z', 'Pos Z', -0.20, 0.20, 0.002)}
+            <span class="section-label">ตำแหน่งกลุ่มอวัยวะ (เมตร)</span>
+            ${this.makeSliderHtml('calib-pos-x', 'แกน X', -0.25, 0.25, 0.002)}
+            ${this.makeSliderHtml('calib-pos-y', 'แกน Y', 0.75, 1.35, 0.002)}
+            ${this.makeSliderHtml('calib-pos-z', 'แกน Z', -0.20, 0.20, 0.002)}
           </div>
 
           <div class="control-group">
-            <span class="section-label">Organ Root Scale</span>
-            ${this.makeSliderHtml('calib-scl-x', 'Scale X', 0.3, 1.5, 0.01)}
-            ${this.makeSliderHtml('calib-scl-y', 'Scale Y', 0.4, 1.5, 0.01)}
-            ${this.makeSliderHtml('calib-scl-z', 'Scale Z', 0.3, 1.5, 0.01)}
+            <span class="section-label">ขนาดกลุ่มอวัยวะ</span>
+            ${this.makeSliderHtml('calib-scl-x', 'ขนาด X', 0.3, 1.5, 0.01)}
+            ${this.makeSliderHtml('calib-scl-y', 'ขนาด Y', 0.4, 1.5, 0.01)}
+            ${this.makeSliderHtml('calib-scl-z', 'ขนาด Z', 0.3, 1.5, 0.01)}
           </div>
 
           <div class="control-group">
-            <span class="section-label">Per-Organ Offset</span>
+            <span class="section-label">ระยะชดเชยรายอวัยวะ</span>
             <select id="calib-organ-select" class="select-input">
               ${ORGAN_ORDER.map(
                 (id) => `<option value="${id}">${ORGAN_MEDICAL_DATA[id].nameTh}</option>`
               ).join('')}
             </select>
-            ${this.makeSliderHtml('calib-org-x', 'Offset X', -0.06, 0.06, 0.001)}
-            ${this.makeSliderHtml('calib-org-y', 'Offset Y', -0.06, 0.06, 0.001)}
-            ${this.makeSliderHtml('calib-org-z', 'Offset Z', -0.06, 0.06, 0.001)}
+            ${this.makeSliderHtml('calib-org-x', 'ชดเชย X', -0.06, 0.06, 0.001)}
+            ${this.makeSliderHtml('calib-org-y', 'ชดเชย Y', -0.06, 0.06, 0.001)}
+            ${this.makeSliderHtml('calib-org-z', 'ชดเชย Z', -0.06, 0.06, 0.001)}
           </div>
 
           <div class="calib-actions">
             <button type="button" id="btn-calib-reset" class="btn" style="justify-content:center;">รีเซ็ตค่าเริ่มต้น</button>
-            <button type="button" id="btn-calib-copy" class="btn active" style="justify-content:center;">คัดลอก JSON</button>
+            <button type="button" id="btn-calib-copy" class="btn active" style="justify-content:center;">คัดลอกค่า JSON</button>
           </div>
         </section>
 
         <!-- Debug Overlay (Only shown when toggled from Menu) -->
         <section id="debug-panel" class="debug-panel glass-panel hud-interactive hidden">
           <div class="panel-header-row" style="margin-bottom:4px;">
-            <span class="section-label">Mobile Debug</span>
-            <button type="button" id="btn-close-debug" class="close-btn">×</button>
+            <span class="section-label">ข้อมูลดีบักระบบ</span>
+            <button type="button" id="btn-close-debug" class="close-btn" aria-label="ปิด">×</button>
           </div>
-          <pre id="debug-content" class="debug-pre">Ready</pre>
+          <pre id="debug-content" class="debug-pre">พร้อมทำงาน</pre>
         </section>
       </main>
 
@@ -351,7 +349,7 @@ export class BallisticsHudController {
           <div class="sheet-top-header">
             <div>
               <strong>เลือกปืน กระสุน และระยะยิง</strong>
-              <span class="sheet-sub">Weapons, Ammo Types &amp; Distance (0.05m – 50m)</span>
+              <span class="sheet-sub">ชนิดปืน หัวกระสุน และระยะยิง (0.05 – 50 เมตร)</span>
             </div>
             <button type="button" id="btn-close-weapon-sheet" class="close-btn" aria-label="ปิด">×</button>
           </div>
@@ -363,6 +361,7 @@ export class BallisticsHudController {
                 type="button"
                 class="weapon-card ${w.id === activeWeaponId ? 'active' : ''}"
                 data-weapon="${w.id}"
+                title="${w.summaryTh}"
               >
                 <span class="weapon-name">${w.shortName}</span>
                 <span class="weapon-sub">${w.caliber.split(' ')[0]}</span>
@@ -370,15 +369,15 @@ export class BallisticsHudController {
             ).join('')}
           </div>
 
-          <div class="ammo-section-label">ชนิดกระสุน (Ammunition Type)</div>
+          <div class="ammo-section-label">ชนิดกระสุน</div>
           <div id="ammo-grid" class="ammo-grid" role="radiogroup" aria-label="เลือกชนิดกระสุน"></div>
 
           <div id="weapon-spec-bar" class="weapon-spec-bar"></div>
 
           <div class="distance-slider-box">
-            <label for="slider-distance">ระยะยิง (Distance)</label>
+            <label for="slider-distance">ระยะยิง</label>
             <input id="slider-distance" type="range" min="0.05" max="50" step="0.05" value="${dist}" />
-            <span id="val-distance" class="slider-num">${dist}m</span>
+            <span id="val-distance" class="slider-num">${dist} ม.</span>
           </div>
         </section>
 
@@ -388,8 +387,8 @@ export class BallisticsHudController {
             <div class="report-drag-pill"></div>
             <div class="report-header-row">
               <div class="report-header-left">
-                <span id="report-triage-pill" class="triage-pill triage-idle">รายงานการแพทย์</span>
-                <span id="report-header-sub" class="report-header-sub">ยังไม่มีข้อมูลการยิง</span>
+                <span id="report-triage-pill" class="triage-pill triage-idle">รายงานนิติเวช</span>
+                <span id="report-header-sub" class="report-header-sub">ยังไม่มีข้อมูลบาดแผล</span>
               </div>
               <button type="button" id="btn-close-report" class="close-btn" aria-label="พับรายงาน">×</button>
             </div>
@@ -400,7 +399,7 @@ export class BallisticsHudController {
         <!-- Collapsible Dual-Mode Replay Scrubber & Blood Time-Lapse Bar (Single Bar) -->
         <div id="replay-scrubber-wrap" class="replay-scrubber-wrap hidden">
           <div id="replay-scrubber-bar" class="replay-scrubber glass-panel hud-interactive">
-            <button type="button" id="btn-scrubber-mode" class="scrubber-mode-btn" title="สลับระหว่าง ภาพช้าวิถีกระสุน กับ ไทม์แลปส์เลือด/ชีพจร (+เวลา)">⏱ วิถี</button>
+            <button type="button" id="btn-scrubber-mode" class="scrubber-mode-btn" title="สลับระหว่าง ภาพช้าวิถีกระสุน กับ ไทม์แลปส์เลือดและชีพจร (+เวลา)">⏱ วิถี</button>
             <button type="button" id="btn-scrubber-play" class="scrubber-icon-btn" title="เล่น / หยุด">▶</button>
             <div class="scrubber-track-col">
               <div class="scrubber-meta-row">
@@ -417,27 +416,27 @@ export class BallisticsHudController {
                 aria-label="เลื่อนดูวิถีกระสุนหรือไทม์แลปส์การเสียเลือด"
               />
             </div>
-            <button type="button" id="btn-scrubber-speed" class="scrubber-speed-btn" title="สลับความเร็วภาพช้า / ข้ามเวลา">2.0s</button>
+            <button type="button" id="btn-scrubber-speed" class="scrubber-speed-btn" title="สลับความเร็วภาพช้า / ข้ามเวลา">2.0 วิ</button>
             <button type="button" id="btn-scrubber-collapse" class="scrubber-collapse-btn" title="พับแถบเวลา">▾</button>
           </div>
-          <button type="button" id="btn-scrubber-expand" class="scrubber-expand-pill glass-panel hud-interactive hidden" title="เปิดแถบ Replay &amp; Time-Lapse">
+          <button type="button" id="btn-scrubber-expand" class="scrubber-expand-pill glass-panel hud-interactive hidden" title="เปิดแถบควบคุมภาพช้าและไทม์แลปส์เลือด">
             ⏱ ไทม์ไลน์ ▴
           </button>
         </div>
 
         <!-- Standalone Stab Mode Controls (shown ONLY in Stab Mode) -->
-        <section id="stab-controls-panel" class="stab-controls-panel glass-panel hud-interactive hidden" aria-label="Stab Mode Controls">
-          <div class="stab-preset-grid" role="radiogroup" aria-label="Blade Weapon Preset">
+        <section id="stab-controls-panel" class="stab-controls-panel glass-panel hud-interactive hidden" aria-label="แผงควบคุมโหมดแทง">
+          <div class="stab-preset-grid" role="radiogroup" aria-label="เลือกอาวุธมีคม">
             ${BLADE_PRESET_LIST.map(
               (b) => `
               <button
                 type="button"
                 class="stab-preset-btn ${b.id === 'chef_knife' ? 'active' : ''}"
                 data-blade="${b.id}"
-                title="${b.name} (${b.bladeLengthCm} cm)"
+                title="${b.nameTh} (${b.bladeLengthCm} ซม.) — ${b.forensicSummaryTh}"
               >
-                <span class="stab-preset-name">${b.shortName}</span>
-                <span class="stab-preset-len">${b.bladeLengthCm}cm</span>
+                <span class="stab-preset-name">${b.shortNameTh}</span>
+                <span class="stab-preset-len">${b.bladeLengthCm} ซม.</span>
               </button>`
             ).join('')}
           </div>
@@ -445,14 +444,14 @@ export class BallisticsHudController {
           <div class="stab-sliders-row">
             <div class="stab-slider-cell">
               <div class="stab-slider-hdr">
-                <label for="slider-stab-force">Thrust Force</label>
-                <span id="val-stab-force" class="slider-num">260 N</span>
+                <label for="slider-stab-force">แรงแทง</label>
+                <span id="val-stab-force" class="slider-num">260 นิวตัน</span>
               </div>
               <input id="slider-stab-force" type="range" min="50" max="600" step="5" value="260" />
             </div>
             <div class="stab-slider-cell">
               <div class="stab-slider-hdr">
-                <label for="slider-stab-roll">Blade Roll</label>
+                <label for="slider-stab-roll">มุมหมุนใบมีด</label>
                 <span id="val-stab-roll" class="slider-num">0°</span>
               </div>
               <input id="slider-stab-roll" type="range" min="-180" max="180" step="1" value="0" />
@@ -460,28 +459,28 @@ export class BallisticsHudController {
           </div>
 
           <div class="stab-actions-row">
-            <div class="segmented-group stab-aim-group" role="group" aria-label="Aim Direction">
-              <button type="button" id="btn-stab-aim-camera" class="btn btn-xs active">Camera Angle</button>
-              <button type="button" id="btn-stab-aim-normal" class="btn btn-xs">Surface Normal</button>
+            <div class="segmented-group stab-aim-group" role="group" aria-label="ทิศทางการแทง">
+              <button type="button" id="btn-stab-aim-camera" class="btn btn-xs active" title="แทงตามแนวสายตากล้อง">ตามมุมกล้อง</button>
+              <button type="button" id="btn-stab-aim-normal" class="btn btn-xs" title="แทงตั้งฉากกับพื้นผิวร่างกาย">ตั้งฉากผิว</button>
             </div>
-            <button type="button" id="btn-stab-withdraw" class="btn btn-xs stab-withdraw-btn" title="Toggle Leave Embedded vs. Withdraw Blade">Embedded</button>
-            <button type="button" id="btn-stab-execute" class="btn stab-execute-btn" disabled>🗡 Execute Stab</button>
+            <button type="button" id="btn-stab-withdraw" class="btn btn-xs stab-withdraw-btn" title="สลับระหว่างปักมีดคาไว้ (กดอุดเลือด Tamponade 25%) กับดึงมีดออก (เลือดพุ่งทะลัก 2.5 วินาที)">ปักคาไว้</button>
+            <button type="button" id="btn-stab-execute" class="btn stab-execute-btn" disabled title="ดำเนินการแทงตามจุดที่เล็งไว้">🗡 แทงเป้าหมาย</button>
           </div>
         </section>
 
         <!-- Standalone Slash Mode Controls (shown ONLY in Slash Mode) -->
-        <section id="slash-controls-panel" class="stab-controls-panel slash-controls-panel glass-panel hud-interactive hidden" aria-label="Slash Mode Controls">
-          <div class="stab-preset-grid" role="radiogroup" aria-label="Slash Weapon Preset">
+        <section id="slash-controls-panel" class="stab-controls-panel slash-controls-panel glass-panel hud-interactive hidden" aria-label="แผงควบคุมโหมดฟันและสับ">
+          <div class="stab-preset-grid" role="radiogroup" aria-label="เลือกอาวุธฟันและสับ">
             ${SLASH_WEAPON_LIST.map(
               (w) => `
               <button
                 type="button"
                 class="stab-preset-btn slash-preset-btn ${w.id === 'katana' ? 'active' : ''}"
                 data-slash-weapon="${w.id}"
-                title="${w.name} (${w.woundClass}, max ${w.maxContactLengthCm} cm)"
+                title="${w.nameTh} — ${w.summaryTh}"
               >
-                <span class="stab-preset-name">${w.shortName}</span>
-                <span class="stab-preset-len">${w.woundClass === 'chop' ? `Chop ≤${w.maxContactLengthCm}cm` : `${w.maxBaseCutDepthCm}cm`}</span>
+                <span class="stab-preset-name">${w.shortNameTh}</span>
+                <span class="stab-preset-len">${w.woundClass === 'chop' ? `สับ ≤${w.maxContactLengthCm}ซม.` : `ลึก ${w.maxBaseCutDepthCm}ซม.`}</span>
               </button>`
             ).join('')}
           </div>
@@ -489,14 +488,14 @@ export class BallisticsHudController {
           <div class="stab-sliders-row">
             <div class="stab-slider-cell">
               <div class="stab-slider-hdr">
-                <label for="slider-slash-force">Swing Force</label>
-                <span id="val-slash-force" class="slider-num">320 N</span>
+                <label for="slider-slash-force">แรงเหวี่ยงฟัน</label>
+                <span id="val-slash-force" class="slider-num">320 นิวตัน</span>
               </div>
               <input id="slider-slash-force" type="range" min="80" max="700" step="10" value="320" />
             </div>
             <div class="stab-slider-cell">
               <div class="stab-slider-hdr">
-                <label for="slider-slash-pitch">Blade Pitch</label>
+                <label for="slider-slash-pitch">มุมเอียงใบมีด</label>
                 <span id="val-slash-pitch" class="slider-num">0°</span>
               </div>
               <input id="slider-slash-pitch" type="range" min="-45" max="45" step="1" value="0" />
@@ -504,26 +503,26 @@ export class BallisticsHudController {
           </div>
 
           <div class="stab-actions-row">
-            <button type="button" id="btn-slash-draw" class="btn btn-xs slash-draw-btn">✏️ Draw Slash</button>
-            <button type="button" id="btn-slash-clear" class="btn btn-xs">Clear Arc</button>
-            <div class="segmented-group slash-quick-group" role="group" aria-label="Quick Preset Arc">
-              <button type="button" class="btn btn-xs slash-quick-btn active" data-quick-arc="horizontal">Horizontal</button>
-              <button type="button" class="btn btn-xs slash-quick-btn" data-quick-arc="diag_down">Diag Down</button>
-              <button type="button" class="btn btn-xs slash-quick-btn" data-quick-arc="diag_up">Diag Up</button>
+            <button type="button" id="btn-slash-draw" class="btn btn-xs slash-draw-btn" title="ลากนิ้วข้ามร่างกายเพื่อวาดแนวฟัน">✏️ วาดเส้นฟัน</button>
+            <button type="button" id="btn-slash-clear" class="btn btn-xs" title="ล้างเฉพาะเส้นร่างแนวฟันที่ยังไม่ฟัน (แผลที่ฟันแล้วจะไม่หาย)">ล้างเส้นร่าง</button>
+            <div class="segmented-group slash-quick-group" role="group" aria-label="แนวฟันด่วน">
+              <button type="button" class="btn btn-xs slash-quick-btn active" data-quick-arc="horizontal" title="วางแนวฟันแนวนอนเมื่อแตะร่างกาย">แนวนอน</button>
+              <button type="button" class="btn btn-xs slash-quick-btn" data-quick-arc="diag_down" title="วางแนวฟันเฉียงลงเมื่อแตะร่างกาย">เฉียงลง</button>
+              <button type="button" class="btn btn-xs slash-quick-btn" data-quick-arc="diag_up" title="วางแนวฟันเฉียงขึ้นเมื่อแตะร่างกาย">เฉียงขึ้น</button>
             </div>
-            <button type="button" id="btn-slash-execute" class="btn stab-execute-btn slash-execute-btn" disabled>⚔ Execute Slash</button>
+            <button type="button" id="btn-slash-execute" class="btn stab-execute-btn slash-execute-btn" disabled title="ดำเนินการฟันตามแนวที่กำหนด">⚔ ฟันเป้าหมาย</button>
           </div>
         </section>
 
         <!-- Minimal Single-Row Bottom Floating Bar -->
         <footer class="bottom-compact-bar glass-panel hud-interactive">
-          <button type="button" id="btn-weapon-sheet" class="compact-weapon-btn" title="แตะเพื่อเปลี่ยนปืนและปรับระยะยิง">
-            <span id="weapon-pill-label">G19 FMJ · 5m</span>
+          <button type="button" id="btn-weapon-sheet" class="compact-weapon-btn" title="แตะเพื่อเปลี่ยนปืน กระสุน และปรับระยะยิง">
+            <span id="weapon-pill-label">G19 FMJ · 5 ม.</span>
             <span class="pill-caret">▾</span>
           </button>
 
           <div class="compact-xray-wrap">
-            <button type="button" id="btn-xray" class="btn btn-xray-pill ${xray.enabled ? 'active' : ''}" title="เปิด/ปิดโหมด X-Ray">X-Ray</button>
+            <button type="button" id="btn-xray" class="btn btn-xray-pill ${xray.enabled ? 'active' : ''}" title="เปิด/ปิดโหมดเอ็กซเรย์ (X-Ray)">X-Ray</button>
             <input
               id="slider-xray"
               class="mini-xray-slider"
@@ -532,11 +531,11 @@ export class BallisticsHudController {
               max="100"
               step="1"
               value="${Math.round(xray.opacity * 100)}"
-              aria-label="ความโปร่งใสผิว X-Ray"
+              aria-label="ความโปร่งใสผิวโหมดเอ็กซเรย์"
             />
           </div>
 
-          <button type="button" id="btn-report-trigger" class="report-trigger-btn hidden" title="เปิดอ่านรายงานการแพทย์และนิติเวช">
+          <button type="button" id="btn-report-trigger" class="report-trigger-btn hidden" title="เปิดอ่านรายงานนิติเวชและบาดแผลสะสม">
             📋 รายงาน ▲
           </button>
         </footer>
@@ -548,9 +547,10 @@ export class BallisticsHudController {
     this.simFirearmBtn = this.root.querySelector('#btn-sim-firearm')!;
     this.simStabBtn = this.root.querySelector('#btn-sim-stab')!;
     this.simSlashBtn = this.root.querySelector('#btn-sim-slash')!;
-    this.firearmModeSwitcherEl = this.root.querySelector('#firearm-mode-switcher')!;
     this.modeOrbitBtn = this.root.querySelector('#btn-mode-orbit')!;
     this.modeAimBtn = this.root.querySelector('#btn-mode-aim')!;
+    this.topbarStabActionBtn = this.root.querySelector('#btn-topbar-stab-action')!;
+    this.topbarSlashActionBtn = this.root.querySelector('#btn-topbar-slash-action')!;
     this.crosshairEl = this.root.querySelector('#aim-crosshair')!;
     this.hitPulseEl = this.root.querySelector('#hit-pulse')!;
 
@@ -638,21 +638,21 @@ export class BallisticsHudController {
   }
 
   private bindEvents(): void {
-    // Simulator Mode switcher (Firearm vs Standalone Stab Mode)
+    // Simulator Mode switcher (Firearm vs Standalone Stab Mode vs Slash Mode)
     this.simFirearmBtn.addEventListener('click', () => {
       this.closeAllPopups();
       this.sceneManager.setSimulatorMode('firearm');
-      this.showToast('โหมดอาวุธปืน (Firearm Ballistics)');
+      this.showToast('โหมดอาวุธปืน (Firearm): แตะปุ่ม "เล็งยิง" แล้วแตะร่างกายเพื่อยิง (บาดแผลเดิมยังคงอยู่)');
     });
     this.simStabBtn.addEventListener('click', () => {
       this.closeAllPopups();
       this.sceneManager.setSimulatorMode('stab');
-      this.showToast('โหมดอาวุธมีคม (Stab Mode): หมุนมุมกล้องแล้วแตะบนร่างกายเพื่อเล็งจุดแทง');
+      this.showToast('โหมดมีดแทง (Stab): แตะบนร่างกายเพื่อเลือกจุดแทง แล้วกด "แทง" (บาดแผลเดิมยังคงอยู่)');
     });
     this.simSlashBtn.addEventListener('click', () => {
       this.closeAllPopups();
       this.sceneManager.setSimulatorMode('slash');
-      this.showToast('โหมดฟัน/สับ (Slash Mode): แตะร่างกายเพื่อวางแนวฟันด่วน หรือกด Draw Slash เพื่อลากเส้นฟัน');
+      this.showToast('โหมดฟัน/สับ (Slash): แตะร่างกายเพื่อวางแนวฟันด่วน หรือกด "วาดเส้นฟัน" (บาดแผลสะสมต่อเนื่อง)');
     });
 
     // Standalone Slash Mode controls
@@ -665,18 +665,27 @@ export class BallisticsHudController {
       });
     });
 
-    this.slashDrawBtn.addEventListener('click', () => {
+    const toggleSlashDrawMode = () => {
       const ctrl = this.sceneManager.getSlashController();
       if (!ctrl) return;
       const next = !ctrl.isDrawMode();
       ctrl.setDrawMode(next);
       if (next) {
-        this.showToast('Draw Slash: ลากนิ้วข้ามตัวละครเพื่อกำหนดแนวฟัน (ปล่อยนิ้วเพื่อกลับสู่หมุนมุมกล้อง)');
+        this.showToast('โหมดวาดเส้นฟัน: ลากนิ้วข้ามตัวละครเพื่อกำหนดแนวฟัน (ปล่อยนิ้วแล้วกด "ฟันเป้าหมาย")');
+      } else {
+        this.showToast('กลับสู่โหมดหมุนดูรอบตัวละคร');
       }
+    };
+
+    this.slashDrawBtn.addEventListener('click', toggleSlashDrawMode);
+    this.topbarSlashActionBtn.addEventListener('click', () => {
+      this.closeAllPopups();
+      toggleSlashDrawMode();
     });
 
     this.slashClearBtn.addEventListener('click', () => {
       this.sceneManager.getSlashController()?.clearArc();
+      this.showToast('ล้างเส้นร่างแนวฟันแล้ว (รอยแผลที่ฟันไว้ยังคงอยู่)');
     });
 
     this.root.querySelectorAll<HTMLButtonElement>('.slash-quick-btn').forEach((btn) => {
@@ -685,13 +694,13 @@ export class BallisticsHudController {
         this.sceneManager.getSlashController()?.setQuickArcOrientation(orient);
         this.root.querySelectorAll('.slash-quick-btn').forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
-        this.showToast(`Quick Arc (${btn.textContent?.trim() ?? orient}): แตะ 1 จุดบนร่างกายเพื่อวางแนวฟัน`);
+        this.showToast(`แนวฟันด่วน (${btn.textContent?.trim() ?? orient}): แตะ 1 จุดบนร่างกายเพื่อวางแนวฟัน`);
       });
     });
 
     this.slashForceSlider.addEventListener('input', () => {
       const val = Number(this.slashForceSlider.value);
-      this.slashForceValEl.textContent = `${val} N`;
+      this.slashForceValEl.textContent = `${val} นิวตัน`;
       this.sceneManager.getSlashController()?.setSwingForceN(val);
     });
 
@@ -705,7 +714,7 @@ export class BallisticsHudController {
       const ctrl = this.sceneManager.getSlashController();
       if (!ctrl) return;
       if (!ctrl.hasValidArc()) {
-        this.showToast('ลากเส้นฟันด้วย Draw Slash หรือแตะร่างกายเพื่อวาง Quick Arc ก่อน');
+        this.showToast('กรุณาวาดเส้นฟัน หรือแตะบนร่างกายเพื่อวางแนวฟันด่วนก่อน');
         return;
       }
       ctrl.executeSlash();
@@ -723,7 +732,7 @@ export class BallisticsHudController {
 
     this.stabForceSlider.addEventListener('input', () => {
       const val = Number(this.stabForceSlider.value);
-      this.stabForceValEl.textContent = `${val} N`;
+      this.stabForceValEl.textContent = `${val} นิวตัน`;
       this.sceneManager.getStabController()?.setThrustForceN(val);
     });
 
@@ -747,10 +756,15 @@ export class BallisticsHudController {
       const next = !ctrl.isWithdrawMode();
       ctrl.setWithdrawMode(next);
       this.stabWithdrawBtn.classList.toggle('active', next);
-      this.stabWithdrawBtn.textContent = next ? 'Withdraw' : 'Embedded';
+      this.stabWithdrawBtn.textContent = next ? 'ดึงมีดออก' : 'ปักคาไว้';
+      this.showToast(
+        next
+          ? 'ดึงใบมีดออกหลังแทง — เลือดจะพุ่งทะลักฉับพลัน (2.5 วินาที) เมื่อหมดแรงกดอุด'
+          : 'ปักใบมีดคาแผลไว้ — เกิดภาวะกดอุดเลือดชั่วคราว (Tamponade ลดเลือดออกเหลือ 25%)'
+      );
     });
 
-    this.stabExecuteBtn.addEventListener('click', () => {
+    const executeStabAction = () => {
       const ctrl = this.sceneManager.getStabController();
       if (!ctrl) return;
       if (!ctrl.hasAimTarget()) {
@@ -758,12 +772,26 @@ export class BallisticsHudController {
         return;
       }
       ctrl.executeStab();
+    };
+
+    this.stabExecuteBtn.addEventListener('click', executeStabAction);
+    this.topbarStabActionBtn.addEventListener('click', () => {
+      this.closeAllPopups();
+      executeStabAction();
     });
 
-    // Mode switcher
+    // Top-bar Orbit & Firearm Aim buttons
     this.modeOrbitBtn.addEventListener('click', () => {
-      this.sceneManager.setInteractionMode('orbit');
-      this.showToast('โหมดหมุนดู: ลากเพื่อหมุน • ถ่างนิ้วเพื่อซูม');
+      const simMode = this.sceneManager.getSimulatorMode();
+      if (simMode === 'firearm') {
+        this.sceneManager.setInteractionMode('orbit');
+      } else if (simMode === 'slash') {
+        this.sceneManager.getSlashController()?.setDrawMode(false);
+        this.modeOrbitBtn.classList.add('active');
+      } else {
+        this.modeOrbitBtn.classList.add('active');
+      }
+      this.showToast('โหมดหมุนดู: ลาก 1 นิ้วเพื่อหมุน • ถ่างนิ้วเพื่อซูม');
     });
     this.modeAimBtn.addEventListener('click', () => {
       this.closeAllPopups();
@@ -801,19 +829,12 @@ export class BallisticsHudController {
       }
     });
 
-    // Reset all shots
+    // Reset all wounds, blood, and embedded blades across ALL modes
     this.resetBtn.addEventListener('click', () => {
       this.sceneManager.resetAllShots();
       this.sceneManager.setXRayMode(false);
       this.resetReportUi();
-      const simMode = this.sceneManager.getSimulatorMode();
-      this.showToast(
-        simMode === 'slash'
-          ? 'ล้างรอยแผลฟันและรีเซ็ตแล้ว'
-          : simMode === 'stab'
-            ? 'ล้างรอยแผลแทงและรีเซ็ตแล้ว'
-            : 'ล้างรอยกระสุนทั้งหมดแล้ว'
-      );
+      this.showToast('ล้างบาดแผล คราบเลือด และรีเซ็ตทั้งหมดแล้ว');
     });
 
     // Menu Drawer toggle
@@ -1249,9 +1270,9 @@ export class BallisticsHudController {
   }
 
   private formatDistance(meters: number): string {
-    if (meters < 0.2) return `${meters.toFixed(2)}m`;
-    if (meters < 2 || !Number.isInteger(meters)) return `${meters.toFixed(1)}m`;
-    return `${meters}m`;
+    if (meters < 0.2) return `${meters.toFixed(2)} ม.`;
+    if (meters < 2 || !Number.isInteger(meters)) return `${meters.toFixed(1)} ม.`;
+    return `${meters} ม.`;
   }
 
   private updateWeaponReadouts(): void {
@@ -1267,35 +1288,37 @@ export class BallisticsHudController {
 
     const closeBadge =
       dist <= 0.1
-        ? '<span class="spec-badge spec-hot">จ่อติดผิว (Stellate แก๊สฉีก)</span>'
+        ? '<span class="spec-badge spec-hot">จ่อติดผิว (ปากแผลแฉกจากแก๊ส / Stellate)</span>'
         : dist <= 0.5
-          ? '<span class="spec-badge spec-hot">ประชิด (เขม่า + รอยไหม้)</span>'
+          ? '<span class="spec-badge spec-hot">ระยะประชิด (เขม่า + รอยไหม้)</span>'
           : dist <= 1.5
-            ? '<span class="spec-badge spec-warn">ระยะกลาง (Tattooing/Stippling)</span>'
+            ? '<span class="spec-badge spec-warn">ระยะกลาง (รอยสักดินปืน / Stippling)</span>'
             : '';
 
     const extraBadges: string[] = [];
     if (weapon.pelletCount > 1) {
-      extraBadges.push(`<span class="spec-badge">กระจาย ±${b.effectiveSpreadDeg}° (×${weapon.pelletCount})</span>`);
+      extraBadges.push(`<span class="spec-badge">กระจาย ±${b.effectiveSpreadDeg}° (×${weapon.pelletCount} เม็ด)</span>`);
     } else if (weapon.isSlug) {
-      extraBadges.push(`<span class="spec-badge spec-hot">12G Slug พลังชนสูง</span>`);
+      extraBadges.push(`<span class="spec-badge spec-hot">ลูกโดด 12G Slug พลังชนสูง</span>`);
     }
     if (weapon.highVelocityYaw) {
-      extraBadges.push(`<span class="spec-badge spec-hot">Yaw @${weapon.yawDepthCm ?? 10}cm · Cav ⌀${(b.effectiveTempCavityCm * 2).toFixed(1)}cm</span>`);
+      extraBadges.push(
+        `<span class="spec-badge spec-hot">พลิกขวาง (Yaw) ~${weapon.yawDepthCm ?? 10} ซม. · โพรงชั่วคราว ⌀${(b.effectiveTempCavityCm * 2).toFixed(1)} ซม.</span>`
+      );
     }
     if (weapon.fragmentsOnImpact) {
-      extraBadges.push(`<span class="spec-badge spec-warn">Lead Snowstorm แตกสะเก็ด</span>`);
+      extraBadges.push(`<span class="spec-badge spec-warn">แตกสะเก็ดตะกั่ว (Lead Snowstorm)</span>`);
     } else if (weapon.expandsOnImpact) {
-      extraBadges.push(`<span class="spec-badge spec-warn">หัวขยายตัว (Expand)</span>`);
+      extraBadges.push(`<span class="spec-badge spec-warn">หัวกระสุนขยายตัว (Expanding)</span>`);
     } else if ((weapon.boneResistanceMult ?? 1) < 0.5) {
-      extraBadges.push(`<span class="spec-badge">เจาะเกราะ/กระดูก AP</span>`);
+      extraBadges.push(`<span class="spec-badge">เจาะเกราะ/กระดูก (AP)</span>`);
     }
 
     this.weaponSpecBarEl.innerHTML = `
       <span class="spec-title" style="color:${weapon.accentHex}">${weapon.name}</span>
-      <span class="spec-mono">${b.impactVelocityMs} m/s</span>
-      <span class="spec-mono">${b.impactEnergyJ.toLocaleString()} J</span>
-      <span class="spec-mono">ทะลุ ~${b.effectivePenetrationCm} cm</span>
+      <span class="spec-mono">${b.impactVelocityMs} ม./วิ</span>
+      <span class="spec-mono">${b.impactEnergyJ.toLocaleString()} จูล</span>
+      <span class="spec-mono">ทะลุ ~${b.effectivePenetrationCm} ซม.</span>
       ${extraBadges.join('')}
       ${closeBadge}
     `;
@@ -1305,7 +1328,9 @@ export class BallisticsHudController {
   syncModeUi(mode: InteractionMode): void {
     const isFirearm = this.sceneManager.getSimulatorMode() === 'firearm';
     const isAim = isFirearm && mode === 'aim';
-    this.modeOrbitBtn.classList.toggle('active', !isAim);
+    if (isFirearm) {
+      this.modeOrbitBtn.classList.toggle('active', !isAim);
+    }
     this.modeAimBtn.classList.toggle('active', isAim);
     this.crosshairEl.classList.toggle('hidden', !isAim);
     document.body.classList.toggle('mode-aim-cursor', isAim);
@@ -1324,8 +1349,11 @@ export class BallisticsHudController {
     this.simStabBtn.classList.toggle('active', isStab);
     this.simSlashBtn.classList.toggle('active', isSlash);
 
-    // Hide firearm & stab controls cleanly when in Slash Mode; restore cleanly on switch back
-    this.firearmModeSwitcherEl.classList.toggle('hidden', !isFirearm);
+    // Swap Row-2 mode action button cleanly without overlap
+    this.modeAimBtn.classList.toggle('hidden', !isFirearm);
+    this.topbarStabActionBtn.classList.toggle('hidden', !isStab);
+    this.topbarSlashActionBtn.classList.toggle('hidden', !isSlash);
+
     this.weaponPillBtn.classList.toggle('hidden', !isFirearm);
     this.weaponSheetEl.classList.add('hidden');
     this.weaponPillBtn.classList.remove('active');
@@ -1333,19 +1361,23 @@ export class BallisticsHudController {
     this.stabControlsPanelEl.classList.toggle('hidden', !isStab);
     this.slashControlsPanelEl.classList.toggle('hidden', !isSlash);
 
+    const hasAnyReport = Boolean(this.latestReport || this.latestStabReport || this.latestSlashReport);
+    this.reportSheetEl.classList.add('hidden');
+    this.reportTriggerBtn.classList.toggle('hidden', !hasAnyReport);
+
     if (isStab) {
       this.crosshairEl.classList.add('hidden');
       document.body.classList.remove('mode-aim-cursor');
-      this.reportSheetEl.classList.add('hidden');
-      this.reportTriggerBtn.classList.toggle('hidden', !this.latestStabReport);
+      this.modeOrbitBtn.classList.add('active');
+      if (this.latestStabReport) {
+        this.showStabReport(this.latestStabReport, true);
+      }
       this.syncStabAimUi(this.sceneManager.getStabController()?.hasAimTarget() ?? false);
     } else if (isSlash) {
       this.crosshairEl.classList.add('hidden');
       document.body.classList.remove('mode-aim-cursor');
-      this.reportSheetEl.classList.add('hidden');
-      this.reportTriggerBtn.classList.toggle('hidden', !this.latestSlashReport);
       if (this.latestSlashReport) {
-        this.showSlashReport(this.latestSlashReport);
+        this.showSlashReport(this.latestSlashReport, true);
       }
       const ctrl = this.sceneManager.getSlashController();
       if (ctrl) {
@@ -1360,10 +1392,8 @@ export class BallisticsHudController {
       }
     } else {
       this.syncModeUi(this.sceneManager.getInteractionMode());
-      this.reportSheetEl.classList.add('hidden');
-      this.reportTriggerBtn.classList.toggle('hidden', !this.latestReport);
       if (this.latestReport) {
-        this.showShotReport(this.latestReport);
+        this.showShotReport(this.latestReport, true);
       }
     }
   }
@@ -1371,17 +1401,27 @@ export class BallisticsHudController {
   syncStabAimUi(hasTarget: boolean): void {
     const anim = this.sceneManager.getStabController()?.getIsAnimating() ?? false;
     this.stabExecuteBtn.disabled = !hasTarget || anim;
+    this.topbarStabActionBtn.classList.toggle('ready', hasTarget && !anim);
+    this.topbarStabActionBtn.disabled = anim;
   }
 
   syncStabAnimatingUi(isAnimating: boolean): void {
     const hasTarget = this.sceneManager.getStabController()?.hasAimTarget() ?? false;
     this.stabExecuteBtn.disabled = isAnimating || !hasTarget;
-    this.stabExecuteBtn.textContent = isAnimating ? '⏳ Thrusting...' : '🗡 Execute Stab';
+    this.stabExecuteBtn.textContent = isAnimating ? '⏳ กำลังแทง...' : '🗡 แทงเป้าหมาย';
+    this.topbarStabActionBtn.disabled = isAnimating;
+    this.topbarStabActionBtn.classList.toggle('ready', hasTarget && !isAnimating);
+    this.topbarStabActionBtn.textContent = isAnimating ? '⏳ กำลังแทง...' : '🗡 แทง';
   }
 
   syncSlashStateUi(state: SlashUiState): void {
     this.slashDrawBtn.classList.toggle('active', state.drawMode);
-    this.slashDrawBtn.textContent = state.drawMode ? '✏️ Drawing...' : '✏️ Draw Slash';
+    this.slashDrawBtn.textContent = state.drawMode ? '✏️ กำลังวาด...' : '✏️ วาดเส้นฟัน';
+    this.topbarSlashActionBtn.classList.toggle('active', state.drawMode);
+    this.topbarSlashActionBtn.textContent = state.drawMode ? '✏️ กำลังวาด...' : '✏️ วาดเส้นฟัน';
+    if (this.sceneManager.getSimulatorMode() === 'slash') {
+      this.modeOrbitBtn.classList.toggle('active', !state.drawMode);
+    }
     this.slashExecuteBtn.disabled = !state.hasArc || state.isAnimating;
     this.root.querySelectorAll<HTMLButtonElement>('.slash-quick-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.quickArc === state.activeQuickArc);
@@ -1394,7 +1434,7 @@ export class BallisticsHudController {
   syncSlashAnimatingUi(isAnimating: boolean): void {
     const hasArc = this.sceneManager.getSlashController()?.hasValidArc() ?? false;
     this.slashExecuteBtn.disabled = isAnimating || !hasArc;
-    this.slashExecuteBtn.textContent = isAnimating ? '⏳ Slashing...' : '⚔ Execute Slash';
+    this.slashExecuteBtn.textContent = isAnimating ? '⏳ กำลังฟัน...' : '⚔ ฟันเป้าหมาย';
   }
 
   syncXRayUi(enabled: boolean, opacity: number): void {
@@ -1506,19 +1546,18 @@ export class BallisticsHudController {
 
   syncTimeLapseUi(state: TimeLapseState): void {
     const roundedMin = Math.round(state.minutes);
-    const snapLabel =
-      roundedMin === 0 ? 'ทันที' : `+${roundedMin}m`;
+    const snapLabel = roundedMin === 0 ? 'ทันที' : `+${roundedMin} น.`;
 
     if (this.scrubberMode === 'timelapse' && state.vitals.totalShotsAccumulated > 0) {
       this.scrubberSlider.value = String(Math.round((state.minutes / 30) * 1000));
       this.scrubberPlayBtn.textContent = state.playing ? '⏸' : '▶';
       this.scrubberSpeedBtn.textContent = snapLabel;
-      this.scrubberPhaseEl.textContent = `🩸 ${snapLabel} • เสียเลือด ${state.vitals.bloodLossMl.toLocaleString()} mL (HR ${state.vitals.hrBpm})`;
+      this.scrubberPhaseEl.textContent = `🩸 ${snapLabel} • เสียเลือด ${state.vitals.bloodLossMl.toLocaleString()} มล. (ชีพจร ${state.vitals.hrBpm})`;
     }
 
-    // Live-sync Trauma Monitor inside Medical Report sheet if currently mounted
+    // Live-sync Trauma Monitor inside Medical Report sheet across ALL modes (Firearm, Stab, Slash)
     const monEl = this.reportBodyEl.querySelector<HTMLElement>('#trauma-monitor-card');
-    if (monEl && this.latestReport) {
+    if (monEl && state.vitals.totalShotsAccumulated > 0) {
       this.selectedVitalsTime = state.vitals.timeframeMin;
       monEl.innerHTML = this.renderTraumaMonitorHtml(state.vitals.timeframeMin, state.minutes);
       this.bindTraumaMonitorButtons();
@@ -1532,20 +1571,20 @@ export class BallisticsHudController {
   }
 
   syncBackgroundUi(preset: BackgroundPreset): void {
-    const label = preset === 'light' ? 'Light' : preset === 'neutral' ? 'Neutral' : 'Dark';
+    const label = preset === 'light' ? 'สว่าง' : preset === 'neutral' ? 'เทากลาง' : 'มืด';
     this.bgBtn.innerHTML = `<span class="bg-swatch bg-swatch-${preset}"></span>พื้นหลัง: ${label}`;
   }
 
   updateDebugPanel(telemetry: DebugTelemetry): void {
     if (this.debugPanelEl.classList.contains('hidden')) return;
     const errText =
-      telemetry.errors.length > 0 ? `\nErrors:\n- ${telemetry.errors.join('\n- ')}` : '\nErrors: none';
+      telemetry.errors.length > 0 ? `\nข้อผิดพลาด:\n- ${telemetry.errors.join('\n- ')}` : '\nข้อผิดพลาด: ไม่มี';
     this.debugContentEl.textContent =
-      `FPS: ${telemetry.fps} | Shots: ${telemetry.totalShots}\n` +
-      `Mesh: ${telemetry.lastMeshName}\n` +
-      `Organ/Zone: ${telemetry.lastOrganId}\n` +
-      `World: ${telemetry.lastWorldPoint}\n` +
-      `Info: ${telemetry.lastHitSummary}${errText}`;
+      `เฟรมเรต: ${telemetry.fps} FPS | บาดแผลสะสม: ${telemetry.totalShots}\n` +
+      `ชิ้นส่วน (Mesh): ${telemetry.lastMeshName}\n` +
+      `อวัยวะ/โซน: ${telemetry.lastOrganId}\n` +
+      `พิกัด 3 มิติ: ${telemetry.lastWorldPoint}\n` +
+      `สรุปล่าสุด: ${telemetry.lastHitSummary}${errText}`;
   }
 
   private resetReportUi(): void {
@@ -1655,7 +1694,7 @@ export class BallisticsHudController {
     const yawMarker =
       w.highVelocityYaw && yawCm > 1 && yawCm < plotEndCm
         ? `<line x1="${xOf(yawCm).toFixed(1)}" y1="14" x2="${xOf(yawCm).toFixed(1)}" y2="86" stroke="#fbbf24" stroke-width="1" stroke-dasharray="3,2" />
-           <text x="${(xOf(yawCm) + 3).toFixed(1)}" y="21" fill="#fde68a" font-size="7.5" font-weight="600">Yaw ~${yawCm.toFixed(0)}cm</text>`
+           <text x="${(xOf(yawCm) + 3).toFixed(1)}" y="21" fill="#fde68a" font-size="7.5" font-weight="600">พลิกขวาง ~${yawCm.toFixed(0)} ซม.</text>`
         : '';
 
     // Lead Snowstorm / Bone fragmentation flecks
@@ -1680,13 +1719,13 @@ export class BallisticsHudController {
     const endX = xOf(plotEndCm);
     const endMarker = isThrough
       ? `<line x1="${endX.toFixed(1)}" y1="10" x2="${endX.toFixed(1)}" y2="90" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="4,2" />
-         <text x="${Math.min(W - 44, endX + 3).toFixed(1)}" y="86" fill="#fda4af" font-size="7.5" font-weight="700">EXIT ${bodyDepthCm.toFixed(0)}cm (${report.exitToEntryRatio.toFixed(1)}×)</text>`
+         <text x="${Math.min(W - 56, endX + 3).toFixed(1)}" y="86" fill="#fda4af" font-size="7.5" font-weight="700">ออก ${bodyDepthCm.toFixed(0)} ซม. (${report.exitToEntryRatio.toFixed(1)}×)</text>`
       : `<circle cx="${endX.toFixed(1)}" cy="${midY}" r="4.2" fill="#facc15" stroke="#1e293b" stroke-width="1.2" />
-         <text x="${Math.min(W - 56, endX + 6).toFixed(1)}" y="${midY + 3}" fill="#fde047" font-size="7.5" font-weight="700">STOP ${bodyDepthCm.toFixed(1)}cm</text>`;
+         <text x="${Math.min(W - 60, endX + 6).toFixed(1)}" y="${midY + 3}" fill="#fde047" font-size="7.5" font-weight="700">ฝังใน ${bodyDepthCm.toFixed(1)} ซม.</text>`;
 
     return `
       <div class="fbi-profile-card">
-        <svg class="fbi-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="FBI Wound Ballistics Profile 0 to 50 cm">
+        <svg class="fbi-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="แผนภาพโปรไฟล์บาดแผลมาตรฐาน FBI ระยะ 0 ถึง 50 เซนติเมตร">
           <defs>
             <linearGradient id="fbiTempGrad" x1="0" y1="0" x2="1" y2="0">
               <stop offset="0%" stop-color="#f97316" stop-opacity="0.45" />
@@ -1706,12 +1745,12 @@ export class BallisticsHudController {
           ${flecksSvg}
           <circle cx="${padL}" cy="${midY}" r="3.4" fill="#fb923c" stroke="#0f172a" stroke-width="1" />
           ${endMarker}
-          <text x="${W - padR}" y="105" text-anchor="end" fill="#64748b" font-size="7.5">cm</text>
+          <text x="${W - padR}" y="105" text-anchor="end" fill="#64748b" font-size="7.5">ซม.</text>
         </svg>
         <div class="fbi-legend">
-          <span class="fbi-legend-item"><i class="fbi-dot" style="background:#be123c"></i>โพรงถาวร (Permanent ⌀${w.permanentCavityMm}mm)</span>
-          <span class="fbi-legend-item"><i class="fbi-dot" style="background:#f97316"></i>โพรงชั่วคราว (Temp ⌀${(b.effectiveTempCavityCm * 2).toFixed(1)}cm)</span>
-          ${w.fragmentsOnImpact ? `<span class="fbi-legend-item"><i class="fbi-dot" style="background:#e2e8f0"></i>Lead Snowstorm</span>` : ''}
+          <span class="fbi-legend-item"><i class="fbi-dot" style="background:#be123c"></i>โพรงถาวร (Permanent ⌀${w.permanentCavityMm} มม.)</span>
+          <span class="fbi-legend-item"><i class="fbi-dot" style="background:#f97316"></i>โพรงชั่วคราว (Temporary ⌀${(b.effectiveTempCavityCm * 2).toFixed(1)} ซม.)</span>
+          ${w.fragmentsOnImpact ? `<span class="fbi-legend-item"><i class="fbi-dot" style="background:#e2e8f0"></i>แตกสะเก็ดตะกั่ว (Lead Snowstorm)</span>` : ''}
           ${report.boneDeflectionDeg > 0 ? `<span class="fbi-legend-item"><i class="fbi-dot" style="background:#facc15"></i>แฉลบกระดูก ~${report.boneDeflectionDeg.toFixed(0)}°</span>` : ''}
         </div>
       </div>
@@ -1723,6 +1762,7 @@ export class BallisticsHudController {
       continuousMinutes !== undefined
         ? this.sceneManager.getVitalsAtContinuousMinutes(continuousMinutes)
         : this.sceneManager.getVitalsSnapshot(minutes);
+    const counts = this.sceneManager.vitals.getWoundCounts();
     const timeOptions: { min: VitalsTimeframeMin; label: string }[] = [
       { min: 0, label: 'ทันที' },
       { min: 5, label: '+5 นาที' },
@@ -1732,13 +1772,28 @@ export class BallisticsHudController {
     const barPct = Math.min(100, Math.round((v.bloodLossPct / 50) * 100));
     const bpText = v.bpSys === 0 ? '0/0' : `${v.bpSys}/${v.bpDia}`;
 
+    const breakdownParts: string[] = [];
+    if (counts.firearm > 0) breakdownParts.push(`ปืน ${counts.firearm}`);
+    if (counts.stab > 0) breakdownParts.push(`แทง ${counts.stab}`);
+    if (counts.slash > 0) breakdownParts.push(`ฟัน ${counts.slash}`);
+    const countLabel =
+      breakdownParts.length > 0
+        ? `สะสมรวม ${counts.total} แผล (${breakdownParts.join(' · ')})`
+        : `สะสมรวม ${v.totalShotsAccumulated} แผล`;
+
+    const tamponadeHtml =
+      counts.embeddedBlades > 0
+        ? `<div class="tamponade-badge">🗡 ใบมีดปักคาแผล ${counts.embeddedBlades} เล่ม — เกิดภาวะกดอุดเลือดชั่วคราว (Tamponade ลดเลือดออกเหลือ 25% จนกว่าจะดึงออก)</div>`
+        : '';
+
     return `
       <div class="trauma-mon-top">
         <span class="atls-badge atls-${v.statusColor}">${v.atlsLabelTh}</span>
-        <span class="vitals-shots-tag">สะสม ${v.totalShotsAccumulated} นัด</span>
+        <span class="vitals-shots-tag">${countLabel}</span>
       </div>
+      ${tamponadeHtml}
 
-      <div class="vitals-time-tabs" role="tablist" aria-label="ช่วงเวลาหลังถูกยิง">
+      <div class="vitals-time-tabs" role="tablist" aria-label="ช่วงเวลาหลังบาดเจ็บ">
         ${timeOptions
           .map(
             (opt) => `
@@ -1753,31 +1808,31 @@ export class BallisticsHudController {
 
       <div class="vitals-grid">
         <div class="vital-cell">
-          <span class="vital-label">HR</span>
+          <span class="vital-label">ชีพจร (HR)</span>
           <span class="vital-val vital-hr">${v.hrBpm}</span>
-          <span class="vital-unit">bpm</span>
+          <span class="vital-unit">ครั้ง/นาที</span>
         </div>
         <div class="vital-cell">
-          <span class="vital-label">BP</span>
+          <span class="vital-label">ความดัน (BP)</span>
           <span class="vital-val vital-bp">${bpText}</span>
-          <span class="vital-unit">mmHg</span>
+          <span class="vital-unit">มม.ปรอท</span>
         </div>
         <div class="vital-cell">
-          <span class="vital-label">SpO₂</span>
+          <span class="vital-label">ออกซิเจน (SpO₂)</span>
           <span class="vital-val vital-spo2">${v.spo2Pct}%</span>
-          <span class="vital-unit">O₂ Sat</span>
+          <span class="vital-unit">ความอิ่มตัว</span>
         </div>
         <div class="vital-cell">
-          <span class="vital-label">RR</span>
+          <span class="vital-label">หายใจ (RR)</span>
           <span class="vital-val vital-rr">${v.rrPerMin}</span>
-          <span class="vital-unit">/นาที</span>
+          <span class="vital-unit">ครั้ง/นาที</span>
         </div>
       </div>
 
       <div class="blood-loss-box">
         <div class="blood-loss-row">
-          <span>🩸 เสียเลือดสะสม: <strong>${v.bloodLossMl.toLocaleString()} mL (${v.bloodLossPct}%)</strong></span>
-          <span>อัตรา ~${v.bleedRateMlPerMin.toLocaleString()} mL/นาที</span>
+          <span>🩸 เสียเลือดสะสม: <strong>${v.bloodLossMl.toLocaleString()} มล. (${v.bloodLossPct}%)</strong></span>
+          <span>อัตรา ~${v.bleedRateMlPerMin.toLocaleString()} มล./นาที</span>
         </div>
         <div class="blood-loss-bar-bg">
           <div class="blood-loss-bar-fill" style="width:${barPct}%"></div>
@@ -1790,7 +1845,7 @@ export class BallisticsHudController {
       </div>
 
       <div class="vitals-edu-note">
-        * ค่าสัญญาณชีพและอัตราเสียเลือดเป็นการจำลองตามเกณฑ์ ATLS (หากไม่ได้รับการห้ามเลือด/กู้ชีพ) เพื่อการศึกษาเท่านั้น
+        * ค่าสัญญาณชีพและปริมาณเลือดเสียสะสมเป็นการจำลองตามเกณฑ์ ATLS (ภาวะช็อกจากการเสียเลือดระดับ I–IV) หากไม่ได้รับการห้ามเลือดหรือกู้ชีพ เพื่อการศึกษาเท่านั้น
       </div>
     `;
   }
@@ -1808,7 +1863,7 @@ export class BallisticsHudController {
     });
   }
 
-  showShotReport(report: ShotReport): void {
+  showShotReport(report: ShotReport, silent = false): void {
     this.latestReport = report;
     this.updateWeaponReadouts();
 
@@ -1825,12 +1880,14 @@ export class BallisticsHudController {
       black: '⚫',
     };
 
+    const totalWounds = Math.max(report.shotNumber, this.sceneManager.vitals.getTotalWounds());
+
     // Pop the compact report button into the bottom bar with attention pulse (without blocking the 3D view!)
     this.reportTriggerBtn.className = `report-trigger-btn report-btn-${report.triageLevel} pop-in`;
-    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} รายงาน #${report.shotNumber} ▲`;
+    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} รายงาน (${totalWounds} แผล) ▲`;
 
     this.reportHeaderBadgeEl.className = `triage-pill triage-${report.triageLevel}`;
-    this.reportHeaderBadgeEl.textContent = `นัด #${report.shotNumber} • Triage ${triageShortMap[report.triageLevel]}`;
+    this.reportHeaderBadgeEl.textContent = `กระสุน #${report.shotNumber} • คัดกรองสี${triageShortMap[report.triageLevel]}`;
 
     const hitTargetsSummary =
       report.directOrgans.length > 0
@@ -2031,33 +2088,36 @@ export class BallisticsHudController {
 
     this.bindTraumaMonitorButtons();
 
-    // Show brief toast summarizing what was hit; user taps the glowing Report button to open full sheet
-    this.showToast(`โดน: ${hitTargetsSummary || 'เนื้อเยื่ออ่อน'} — แตะปุ่ม "รายงาน" ด้านล่าง`);
+    if (!silent) {
+      // Show brief toast summarizing what was hit; user taps the glowing Report button to open full sheet
+      this.showToast(`โดน: ${hitTargetsSummary || 'เนื้อเยื่ออ่อน'} — แตะปุ่ม "รายงาน (${totalWounds} แผล)" ด้านล่าง`);
+    }
   }
 
-  showStabReport(report: StabTraumaReport): void {
+  showStabReport(report: StabTraumaReport, silent = false): void {
     this.latestStabReport = report;
 
     const triageShortMap = { green: 'เขียว', yellow: 'เหลือง', red: 'แดง', black: 'ดำ' };
     const triageDotMap = { green: '🟢', yellow: '🟡', red: '🔴', black: '⚫' };
+    const totalWounds = Math.max(report.stabNumber, this.sceneManager.vitals.getTotalWounds());
 
     this.reportTriggerBtn.className = `report-trigger-btn report-btn-${report.triageLevel} pop-in`;
-    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} Stab #${report.stabNumber} ▲`;
+    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} รายงาน (${totalWounds} แผล) ▲`;
 
     this.reportHeaderBadgeEl.className = `triage-pill triage-${report.triageLevel}`;
-    this.reportHeaderBadgeEl.textContent = `Stab #${report.stabNumber} • ${report.woundType} • Triage ${triageShortMap[report.triageLevel]}`;
+    this.reportHeaderBadgeEl.textContent = `แผลแทง #${report.stabNumber} • ${report.woundTypeTh} • คัดกรองสี${triageShortMap[report.triageLevel]}`;
 
     const hitSummary =
       report.penetratedStructures.length > 0
-        ? report.penetratedStructures.map((s) => s.name).join(' → ')
-        : 'Soft Tissue Only';
-    this.reportHeaderSubEl.textContent = `${report.weaponName} (${report.actualDepthCm.toFixed(1)} cm) → ${hitSummary}`;
+        ? report.penetratedStructures.map((s) => s.nameTh).join(' → ')
+        : 'ชั้นเนื้อเยื่ออ่อนเท่านั้น';
+    this.reportHeaderSubEl.textContent = `${report.weaponNameTh} (ลึก ${report.actualDepthCm.toFixed(1)} ซม.) → ${hitSummary}`;
 
     const edgeMorphologyLabel: Record<StabTraumaReport['edgeType'], string> = {
-      single: 'Single-Edge (Sharp + Blunt/Fishtail corner)',
-      double: 'Double-Edge (Both ends sharply tapered)',
-      serrated: 'Serrated Spine (Sharp + Abraded blunt corner)',
-      round: 'Round Shaft (Pinpoint circular puncture)',
+      single: 'คมด้านเดียว (Single-Edge — มุมหนึ่งแหลม อีกมุมทู่/หางปลา)',
+      double: 'คมสองด้าน (Double-Edge — มุมแผลทั้งสองด้านเรียวแหลม)',
+      serrated: 'สันฟันเลื่อย (Serrated Spine — ด้านคมเรียบ ด้านสันมีรอยครูดถลอก)',
+      round: 'แท่งกลมปลายแหลม (Round Shaft — รูเจาะทรงกลมขนาดเล็ก)',
     };
 
     const structuresHtml =
@@ -2067,98 +2127,121 @@ export class BallisticsHudController {
               (s, idx) => `
               <div class="flow-organ-pill ${s.isBoneStopImpact ? 'flow-step-shock' : 'flow-step-direct'}">
                 <span class="flow-step-idx">${idx + 1}</span>
-                <span>${s.name} (${s.nameTh})</span>
+                <span>${s.nameTh} (${s.name})</span>
                 <span class="flow-step-meta">
-                  ${s.isBoneStopImpact ? `Bone Arrest @ ${s.entryDepthCm.toFixed(1)} cm` : `Depth ${s.entryDepthCm.toFixed(1)}–${s.exitDepthCm.toFixed(1)} cm · Thick ${s.thicknessCm.toFixed(1)} cm`}
+                  ${
+                    s.isBoneStopImpact
+                      ? `หยุดชนกระดูกที่ความลึก ${s.entryDepthCm.toFixed(1)} ซม.`
+                      : `ความลึก ${s.entryDepthCm.toFixed(1)}–${s.exitDepthCm.toFixed(1)} ซม. · หนา ${s.thicknessCm.toFixed(1)} ซม.`
+                  }
                 </span>
               </div>`
             )
             .join('')
-        : `<div class="flow-organ-pill flow-step-soft">Subcutaneous Fat &amp; Skeletal Muscle (${report.actualDepthCm.toFixed(1)} cm tract)</div>`;
+        : `<div class="flow-organ-pill flow-step-soft">ชั้นไขมันใต้ผิวหนังและกล้ามเนื้อ (แนวโพรงแผลลึก ${report.actualDepthCm.toFixed(1)} ซม.)</div>`;
 
     const boneBanner = report.boneStop
-      ? `<div class="flow-bone-note">🦴 Cortical Bone Stop: arrested at <strong>${report.boneImpactName ?? 'Bone'}</strong> (${report.boneImpactMesh ?? '-'}) @ ${report.actualDepthCm.toFixed(1)} cm</div>`
+      ? `<div class="flow-bone-note">🦴 หยุดชนกระดูกทึบ (Cortical Bone Stop): ปลายใบมีดติดหยุดที่ <strong>${report.boneImpactNameTh ?? report.boneImpactName ?? 'กระดูก'}</strong> ที่ความลึก ${report.actualDepthCm.toFixed(1)} ซม.</div>`
       : '';
 
     const hiltBanner = report.hiltBruise
-      ? `<div class="forensic-note" style="margin-top:6px;"><strong>Hilt / Guard Contusion:</strong> Full blade immersion (${report.bladeLengthCm} cm) + ${report.tissueCompressionCm.toFixed(1)} cm tissue compression produced a guard bruise ring around the entry slit.</div>`
+      ? `<div class="forensic-note" style="margin-top:6px;"><strong>รอยฟกช้ำจากโกร่งมีด (Hilt / Guard Contusion):</strong> ใบมีดแทงจมสุดความยาว (${report.bladeLengthCm} ซม.) ร่วมกับการยุบตัวของเนื้อเยื่อ ${report.tissueCompressionCm.toFixed(1)} ซม. ทำให้เกิดรอยช้ำรูปโกร่งมีดรอบปากแผลทางเข้า</div>`
       : '';
 
     this.reportBodyEl.innerHTML = `
       <div class="triage-banner triage-banner-${report.triageLevel}">
         <div class="triage-banner-title">${report.triageLabelTh}</div>
-        <div class="triage-banner-window">⏱ Survival Window: ${report.survivalWindowTh}</div>
+        <div class="triage-banner-window">⏱ หน้าต่างเวลาวิกฤต (Survival Window): ${report.survivalWindowTh}</div>
       </div>
 
       <div class="report-section">
-        <h3>🗡 Forensic Sharp-Force Wound Summary</h3>
+        <h3>📟 มอนิเตอร์สัญญาณชีพและเลือดเสียสะสม (Cumulative Trauma Monitor)</h3>
+        <div id="trauma-monitor-card" class="trauma-monitor">
+          ${this.renderTraumaMonitorHtml(this.selectedVitalsTime)}
+        </div>
+      </div>
+
+      <div class="report-section">
+        <h3>🗡 สรุปบาดแผลจากของมีคมทางนิติเวช (Sharp-Force Trauma)</h3>
         <div class="forensic-grid">
-          <div><span>Wound Type</span><strong>${report.woundType} Wound${report.exitSlitWidthCm !== null ? ' (Entry + Exit)' : ''}</strong></div>
-          <div><span>Weapon</span><strong>${report.weaponName}</strong></div>
-          <div><span>Penetration Depth</span><strong>${report.actualDepthCm.toFixed(1)} cm / ${report.bladeLengthCm} cm${report.tissueCompressionCm > 0 ? ` (+${report.tissueCompressionCm.toFixed(1)} cm comp.)` : ''}</strong></div>
-          <div><span>Entry Slit Width</span><strong>${report.entrySlitWidthCm.toFixed(2)} cm${report.exitSlitWidthCm !== null ? ` • Exit ${report.exitSlitWidthCm.toFixed(2)} cm` : ''}</strong></div>
-          <div><span>Edge Morphology</span><strong>${edgeMorphologyLabel[report.edgeType]}</strong></div>
-          <div><span>Thrust / Roll</span><strong>${report.thrustForceN} N • ${report.rollAngleDeg}°</strong></div>
-          <div><span>Hilt Bruise</span><strong>${report.hiltBruise ? 'Present (Guard Impact)' : 'Absent'}</strong></div>
-          <div><span>Bone Stop</span><strong>${report.boneStop ? `Yes (${report.boneImpactName ?? 'Bone'})` : 'No'}</strong></div>
+          <div><span>ชนิดบาดแผล</span><strong>${report.woundTypeTh}${report.exitSlitWidthCm !== null ? ' (ทะลุเข้า + ออก)' : ''}</strong></div>
+          <div><span>อาวุธที่ใช้</span><strong>${report.weaponNameTh}</strong></div>
+          <div><span>ความลึกแนวแผล</span><strong>${report.actualDepthCm.toFixed(1)} ซม. / ใบมีด ${report.bladeLengthCm} ซม.${report.tissueCompressionCm > 0 ? ` (ยุบตัว +${report.tissueCompressionCm.toFixed(1)} ซม.)` : ''}</strong></div>
+          <div><span>ความกว้างปากแผล</span><strong>${report.entrySlitWidthCm.toFixed(2)} ซม.${report.exitSlitWidthCm !== null ? ` • ทางออก ${report.exitSlitWidthCm.toFixed(2)} ซม.` : ''}</strong></div>
+          <div><span>ลักษณะขอบแผล</span><strong>${edgeMorphologyLabel[report.edgeType]}</strong></div>
+          <div><span>แรงแทง / มุมหมุนใบมีด</span><strong>${report.thrustForceN} นิวตัน • ${report.rollAngleDeg}°</strong></div>
+          <div><span>รอยช้ำโกร่งมีด (Hilt Bruise)</span><strong>${report.hiltBruise ? 'พบรอยช้ำจากการกระแทกโกร่ง' : 'ไม่พบ'}</strong></div>
+          <div><span>การชนกระดูก (Bone Stop)</span><strong>${report.boneStop ? `หยุดชนกระดูก (${report.boneImpactNameTh ?? report.boneImpactName ?? 'กระดูก'})` : 'ไม่ชนกระดูก'}</strong></div>
         </div>
         ${hiltBanner}
       </div>
 
       <div class="report-section">
-        <h3>🧬 Ordered Penetrated Structures (Depth &amp; True Thickness)</h3>
+        <h3>🧬 ลำดับโครงสร้างและอวัยวะที่ถูกแทงทะลุ (ความลึกและความหนาจริง)</h3>
         <div class="flow-organ-list">${structuresHtml}</div>
         ${boneBanner}
       </div>
 
       <div class="report-section">
-        <h3>🩸 Estimated Hemorrhage Severity: ${report.hemorrhageSeverity}</h3>
+        <h3>🩸 ระดับความรุนแรงของการเสียเลือด: ${report.hemorrhageSeverityTh}</h3>
         <ul class="medical-list">
           ${report.hemorrhageNotes.map((n) => `<li>${n}</li>`).join('')}
         </ul>
       </div>
 
       <div class="report-section">
-        <h3>🚑 ATLS Sharp-Force First Aid &amp; Management</h3>
+        <h3>🚑 แนวทางปฐมพยาบาลและการกู้ชีพตามเกณฑ์ ATLS (บาดแผลของมีคม)</h3>
         <ul class="medical-list list-atls">
           ${report.firstAidAtlsTh.map((a) => `<li>${a}</li>`).join('')}
         </ul>
       </div>
 
       <p class="disclaimer-note">
-        ⚠️ Sharp-force forensic simulation for medical &amp; anatomical education only. No ballistic temporary cavitation is modeled in Stab Mode.
+        ⚠️ ข้อจำกัดความรับผิดชอบ: แบบจำลองบาดแผลจากการแทงนี้จัดทำขึ้นเพื่อการศึกษาทางกายวิภาคศาสตร์และนิติวิทยาศาสตร์เท่านั้น (ไม่มีกลไกโพรงชั่วคราวแบบกระสุนความเร็วสูง) ไม่สามารถใช้แทนการวินิจฉัยหรือการรักษาทางการแพทย์จริงได้
       </p>
     `;
 
-    this.showToast(
-      `${report.woundType}: ${report.actualDepthCm.toFixed(1)} cm${report.boneStop ? ' (Bone Stop)' : ''} — แตะปุ่ม "Stab #${report.stabNumber}" ด้านล่าง`
-    );
+    this.bindTraumaMonitorButtons();
+
+    if (!silent) {
+      this.showToast(
+        `${report.woundTypeTh}: ลึก ${report.actualDepthCm.toFixed(1)} ซม.${report.boneStop ? ' (หยุดชนกระดูก)' : ''} — แตะปุ่ม "รายงาน (${totalWounds} แผล)" ด้านล่าง`
+      );
+    }
   }
 
-  showSlashReport(report: SlashTraumaReport): void {
+  showSlashReport(report: SlashTraumaReport, silent = false): void {
     this.latestSlashReport = report;
 
     const triageShortMap = { green: 'เขียว', yellow: 'เหลือง', red: 'แดง', black: 'ดำ' };
     const triageDotMap = { green: '🟢', yellow: '🟡', red: '🔴', black: '⚫' };
+    const totalWounds = Math.max(report.slashNumber, this.sceneManager.vitals.getTotalWounds());
+
+    const boneTierLabelTh: Record<'none' | 'score' | 'kerf' | 'fracture', string> = {
+      none: '',
+      score: 'ขูดผิวกระดูก (Score)',
+      kerf: 'รอยบากกระดูก (Kerf)',
+      fracture: 'กระดูกแตกร้าว (Fracture)',
+    };
 
     this.reportTriggerBtn.className = `report-trigger-btn report-btn-${report.triageLevel} pop-in`;
-    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} Slash #${report.slashNumber} ▲`;
+    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} รายงาน (${totalWounds} แผล) ▲`;
 
     this.reportHeaderBadgeEl.className = `triage-pill triage-${report.triageLevel}`;
-    this.reportHeaderBadgeEl.textContent = `Slash #${report.slashNumber} • ${report.woundType} • Triage ${triageShortMap[report.triageLevel]}`;
+    this.reportHeaderBadgeEl.textContent = `แผลฟัน #${report.slashNumber} • ${report.woundTypeTh} • คัดกรองสี${triageShortMap[report.triageLevel]}`;
 
     const hitSummary =
       report.damagedStructures.length > 0
-        ? report.damagedStructures.map((s) => s.organName).join(', ')
-        : 'Soft Tissue Only';
-    this.reportHeaderSubEl.textContent = `${report.weaponName} (${report.incisionLengthCm.toFixed(1)}×${report.maxDepthCm.toFixed(1)} cm) → ${hitSummary}`;
+        ? report.damagedStructures.map((s) => s.nameTh).join(', ')
+        : 'ชั้นเนื้อเยื่ออ่อนเท่านั้น';
+    this.reportHeaderSubEl.textContent = `${report.weaponNameTh} (ยาว ${report.incisionLengthCm.toFixed(1)} × ลึก ${report.maxDepthCm.toFixed(1)} ซม.) → ${hitSummary}`;
 
     const structuresHtml =
       report.damagedStructures.length > 0
         ? report.damagedStructures
             .map((s, idx) => {
               const boneTag =
-                s.worstBoneDamageTier !== 'none' ? ` · Bone: ${s.worstBoneDamageTier.toUpperCase()}` : '';
+                s.worstBoneDamageTier !== 'none' ? ` · กระดูก: ${boneTierLabelTh[s.worstBoneDamageTier]}` : '';
               const cls =
                 s.worstBoneDamageTier === 'fracture'
                   ? 'flow-step-fragment'
@@ -2168,74 +2251,85 @@ export class BallisticsHudController {
               return `
                 <div class="flow-organ-pill ${cls}">
                   <span class="flow-step-idx">${idx + 1}</span>
-                  <span>${s.organName} (${s.nameTh})</span>
-                  <span class="flow-step-meta">Cut ${s.cutLengthCm.toFixed(1)} cm · Max ${s.maxDepthCm.toFixed(1)} cm${boneTag}</span>
+                  <span>${s.nameTh} (${s.organName})</span>
+                  <span class="flow-step-meta">แนวตัด ${s.cutLengthCm.toFixed(1)} ซม. · ลึกสุด ${s.maxDepthCm.toFixed(1)} ซม.${boneTag}</span>
                 </div>`;
             })
             .join('')
-        : `<div class="flow-organ-pill flow-step-soft">Skin, Subcutaneous Fat &amp; Skeletal Muscle (no internal organ meshes intersected)</div>`;
+        : `<div class="flow-organ-pill flow-step-soft">ผิวหนัง ชั้นไขมันใต้ผิวหนัง และกล้ามเนื้อ (แนวฟันไม่ตัดผ่านอวัยวะภายใน)</div>`;
 
     const boneHtml =
       report.boneFindings.length > 0
         ? report.boneFindings
             .map(
               (b) =>
-                `<div class="flow-bone-note">🦴 <strong>${b.structureName}</strong> [${b.tier.toUpperCase()}]: ${b.note}</div>`
+                `<div class="flow-bone-note">🦴 <strong>${b.structureNameTh}</strong> [${boneTierLabelTh[b.tier]}]: ${b.note}</div>`
             )
             .join('')
         : '';
 
     const regionalNoteHtml = report.regionalNote
-      ? `<div class="forensic-note" style="margin-top:6px;"><strong>Anatomical Zone Note:</strong> ${report.regionalNote}</div>`
+      ? `<div class="forensic-note" style="margin-top:6px;"><strong>ข้อสังเกตเชิงกายวิภาคตามบริเวณ:</strong> ${report.regionalNote}</div>`
       : '';
 
     this.reportBodyEl.innerHTML = `
       <div class="triage-banner triage-banner-${report.triageLevel}">
         <div class="triage-banner-title">${report.triageLabelTh}</div>
-        <div class="triage-banner-window">⏱ Survival Window: ${report.survivalWindowTh}</div>
+        <div class="triage-banner-window">⏱ หน้าต่างเวลาวิกฤต (Survival Window): ${report.survivalWindowTh}</div>
       </div>
 
       <div class="report-section">
-        <h3>⚔ Forensic Incised / Chop Wound Summary</h3>
+        <h3>📟 มอนิเตอร์สัญญาณชีพและเลือดเสียสะสม (Cumulative Trauma Monitor)</h3>
+        <div id="trauma-monitor-card" class="trauma-monitor">
+          ${this.renderTraumaMonitorHtml(this.selectedVitalsTime)}
+        </div>
+      </div>
+
+      <div class="report-section">
+        <h3>⚔ สรุปบาดแผลฟันและสับทางนิติเวช (Incised / Chop Wound)</h3>
         <div class="forensic-grid">
-          <div><span>Wound Type</span><strong>${report.woundType}</strong></div>
-          <div><span>Weapon</span><strong>${report.weaponName}</strong></div>
-          <div><span>Incision Length</span><strong>${report.incisionLengthCm.toFixed(1)} cm</strong></div>
-          <div><span>Max Depth</span><strong>${report.maxDepthCm.toFixed(1)} cm</strong></div>
-          <div><span>Swing Force / Pitch</span><strong>${report.swingForceN} N • ${report.bladePitchDeg}°</strong></div>
-          <div><span>Tailing Direction</span><strong>${report.tailingDirection}</strong></div>
+          <div><span>ชนิดบาดแผล</span><strong>${report.woundTypeTh}</strong></div>
+          <div><span>อาวุธที่ใช้</span><strong>${report.weaponNameTh}</strong></div>
+          <div><span>ความยาวปากแผล</span><strong>${report.incisionLengthCm.toFixed(1)} ซม.</strong></div>
+          <div><span>ความลึกสูงสุด</span><strong>${report.maxDepthCm.toFixed(1)} ซม.</strong></div>
+          <div><span>แรงเหวี่ยง / มุมเอียงใบมีด</span><strong>${report.swingForceN} นิวตัน • ${report.bladePitchDeg}°</strong></div>
+          <div><span>ทิศทางหางแผล (Tailing)</span><strong>${report.tailingDirection}</strong></div>
         </div>
         ${regionalNoteHtml}
       </div>
 
       <div class="report-section">
-        <h3>🧬 Grounded Damaged Structures (Intersected Meshes)</h3>
+        <h3>🧬 โครงสร้างและอวัยวะที่ถูกแนวฟันตัดผ่าน (ตรวจจับจากโมเดล 3 มิติจริง)</h3>
         <div class="flow-organ-list">${structuresHtml}</div>
         ${boneHtml}
       </div>
 
       <div class="report-section">
-        <h3>🩸 Hemorrhage Severity: ${report.hemorrhageSeverity}</h3>
+        <h3>🩸 ระดับความรุนแรงของการเสียเลือด: ${report.hemorrhageSeverityTh}</h3>
         <ul class="medical-list">
           ${report.hemorrhageNotes.map((n) => `<li>${n}</li>`).join('')}
         </ul>
       </div>
 
       <div class="report-section">
-        <h3>🚑 ATLS Sharp-Force / Chop Management</h3>
+        <h3>🚑 แนวทางปฐมพยาบาลและการกู้ชีพตามเกณฑ์ ATLS (บาดแผลฟัน/สับ)</h3>
         <ul class="medical-list list-atls">
           ${report.firstAidAtlsTh.map((a) => `<li>${a}</li>`).join('')}
         </ul>
       </div>
 
       <p class="disclaimer-note">
-        ⚠️ Grounded forensic slash/chop simulation for anatomical education only. Reported structures reflect strictly intersected 3D organ/bone meshes.
+        ⚠️ ข้อจำกัดความรับผิดชอบ: แบบจำลองบาดแผลจากการฟันและสับนี้จัดทำขึ้นเพื่อการศึกษาทางกายวิภาคศาสตร์และนิติวิทยาศาสตร์เท่านั้น โครงสร้างที่รายงานอ้างอิงจากชิ้นส่วน 3 มิติที่ถูกแนวระนาบใบมีดตัดผ่านจริง ไม่สามารถใช้แทนการวินิจฉัยหรือการรักษาทางการแพทย์ได้
       </p>
     `;
 
-    this.showToast(
-      `${report.woundType}: ${report.incisionLengthCm.toFixed(1)} cm × ${report.maxDepthCm.toFixed(1)} cm — แตะปุ่ม "Slash #${report.slashNumber}" ด้านล่าง`
-    );
+    this.bindTraumaMonitorButtons();
+
+    if (!silent) {
+      this.showToast(
+        `${report.woundTypeTh}: ยาว ${report.incisionLengthCm.toFixed(1)} × ลึก ${report.maxDepthCm.toFixed(1)} ซม. — แตะปุ่ม "รายงาน (${totalWounds} แผล)" ด้านล่าง`
+      );
+    }
   }
 
   showToast(message: string): void {

@@ -64,6 +64,7 @@ export interface StabTraumaReport {
   readonly stabNumber: number;
   readonly timestampIso: string;
   readonly woundType: StabWoundType;
+  readonly woundTypeTh: string;
   readonly weaponId: BladePresetId;
   readonly weaponName: string;
   readonly weaponNameTh: string;
@@ -79,9 +80,12 @@ export interface StabTraumaReport {
   readonly boneStop: boolean;
   readonly boneImpactMesh: string | null;
   readonly boneImpactName: string | null;
+  readonly boneImpactNameTh: string | null;
   readonly penetratedStructures: readonly PenetratedStructure[];
   readonly hemorrhageSeverity: HemorrhageSeverity;
+  readonly hemorrhageSeverityTh: string;
   readonly hemorrhageNotes: readonly string[];
+  readonly isArterialHit: boolean;
   readonly triageLevel: TriageLevel;
   readonly triageLabelTh: string;
   readonly survivalWindowTh: string;
@@ -426,20 +430,29 @@ function assessStabTrauma(
   woundType: StabWoundType,
   actualDepthCm: number,
   boneStop: boolean,
-  boneImpactName: string | null,
+  boneImpactNameTh: string | null,
   preset: BladePreset
 ): {
   hemorrhageSeverity: HemorrhageSeverity;
+  hemorrhageSeverityTh: string;
   hemorrhageNotes: string[];
+  isArterialHit: boolean;
   triageLevel: TriageLevel;
   triageLabelTh: string;
   survivalWindowTh: string;
   firstAidAtlsTh: string[];
 } {
   const organIds = new Set<OrganId>();
+  let isArterialHit = false;
   for (const s of structures) {
     if (s.organId && !s.isBoneStopImpact) {
       organIds.add(s.organId);
+    }
+    if (
+      !s.isBoneStopImpact &&
+      (s.organId === 'heart' || s.organId === 'aorta' || s.tissueClass === 'vessel')
+    ) {
+      isArterialHit = true;
     }
   }
 
@@ -473,40 +486,44 @@ function assessStabTrauma(
 
   if (organIds.has('heart')) {
     escalateSeverity('Massive / Catastrophic');
-    escalateTriage('black', 'วิกฤตสูงสุด: 1 – 5 นาที (Cardiac Tamponade / Exsanguination)');
-    notes.push('Myocardial laceration — acute cardiac tamponade & rapid exsanguinating hemorrhage.');
+    escalateTriage('black', 'วิกฤตสูงสุด: 1 – 5 นาที (ภาวะบีบรัดหัวใจ Cardiac Tamponade / เสียเลือดรุนแรง)');
+    notes.push('กล้ามเนื้อหัวใจฉีกขาด (Myocardial Laceration) — เสี่ยงภาวะเลือดคั่งในถุงหุ้มหัวใจ (Cardiac Tamponade) และเสียเลือดถึงชีวิตอย่างรวดเร็ว');
   }
   if (organIds.has('aorta')) {
     escalateSeverity('Massive / Catastrophic');
-    escalateTriage('black', 'วิกฤตสูงสุด: 30 วินาที – 3 นาที (Major Vessel Transection)');
-    notes.push('Major arterial laceration (Aorta) — catastrophic high-pressure internal bleeding.');
+    escalateTriage('black', 'วิกฤตสูงสุด: 30 วินาที – 3 นาที (หลอดเลือดแดงใหญ่ฉีกขาด)');
+    notes.push('หลอดเลือดแดงใหญ่ฉีกขาด (Aortic Laceration) — เลือดแดงพุ่งเป็นจังหวะความดันสูงและตกเลือดภายในวิกฤต');
   }
   if (organIds.has('brain')) {
     escalateSeverity('Severe');
     escalateTriage('black', 'วิกฤตสูงสุด: เสี่ยงเลือดออกในกะโหลกศีรษะและหยุดหายใจเฉียบพลัน');
-    notes.push('Penetrating intracranial stab injury — high risk of intracranial hemorrhage & herniation.');
+    notes.push('บาดแผลแทงทะลุกะโหลกเข้าเนื้อสมอง — เสี่ยงเลือดออกในกะโหลกศีรษะ (Intracranial Hemorrhage) และสมองเลื่อนกดทับ');
   }
   if (organIds.has('lungs')) {
     escalateSeverity('Severe');
-    escalateTriage('red', 'วิกฤต: 5 – 20 นาที หากเกิด Tension Pneumothorax / Massive Hemothorax');
-    notes.push('Pleural & pulmonary parenchymal laceration — open/tension pneumothorax & hemothorax risk.');
+    escalateTriage('red', 'วิกฤต: 5 – 20 นาที หากเกิดลมรั่วกดทับปอด (Tension Pneumothorax) หรือเลือดคั่งในช่องอก');
+    notes.push('เยื่อหุ้มปอดและเนื้อปอดฉีกขาด — เสี่ยงภาวะลมรั่วในช่องอก (Pneumothorax) และเลือดคั่งในช่องอก (Hemothorax)');
   }
   if (organIds.has('liver') || organIds.has('spleen')) {
     escalateSeverity('Severe');
-    escalateTriage('red', 'วิกฤต: 10 – 40 นาที (Massive Hemoperitoneum)');
-    notes.push(
-      `Solid vascular organ laceration (${organIds.has('liver') && organIds.has('spleen') ? 'Liver & Spleen' : organIds.has('liver') ? 'Liver' : 'Spleen'}) — major intra-abdominal hemorrhage.`
-    );
+    escalateTriage('red', 'วิกฤต: 10 – 40 นาที (เลือดออกในช่องท้องรุนแรง Hemoperitoneum)');
+    const orgLabel =
+      organIds.has('liver') && organIds.has('spleen')
+        ? 'ตับและม้าม'
+        : organIds.has('liver')
+          ? 'ตับ'
+          : 'ม้าม';
+    notes.push(`อวัยวะตันที่มีเลือดมาเลี้ยงสูงฉีกขาด (${orgLabel}) — เสี่ยงภาวะเลือดออกในช่องท้องรุนแรง (Hemoperitoneum)`);
   }
   if (organIds.has('kidneys')) {
     escalateSeverity('Severe');
-    escalateTriage('red', 'เร่งด่วนมาก: 20 – 60 นาที (Retroperitoneal Hemorrhage)');
-    notes.push('Renal parenchymal/pedicle stab laceration — retroperitoneal hemorrhage & hematuria.');
+    escalateTriage('red', 'เร่งด่วนมาก: 20 – 60 นาที (เลือดออกหลังเยื่อบุช่องท้อง Retroperitoneal Hemorrhage)');
+    notes.push('เนื้อไตหรือขั้วหลอดเลือดไตฉีกขาด — เสี่ยงเลือดออกหลังเยื่อบุช่องท้องและปัสสาวะเป็นเลือด (Hematuria)');
   }
   if (organIds.has('spine')) {
     escalateSeverity('Moderate');
-    escalateTriage('red', 'วิกฤตระบบประสาท: เสี่ยงไขสันหลังบาดเจ็บ/อัมพาต (Brown-Séquard / Transection)');
-    notes.push('Spinal column impact/impingement — acute spinal cord injury risk.');
+    escalateTriage('red', 'วิกฤตระบบประสาท: เสี่ยงไขสันหลังบาดเจ็บหรืออัมพาต (Spinal Cord Injury)');
+    notes.push('ใบมีดกระทบแนวกระดูกสันหลัง — เสี่ยงบาดเจ็บไขสันหลังและสูญเสียการทำงานระบบประสาทเฉียบพลัน');
   }
   if (
     organIds.has('stomach') ||
@@ -518,59 +535,68 @@ function assessStabTrauma(
     organIds.has('gallbladder')
   ) {
     escalateSeverity('Moderate');
-    escalateTriage('red', 'เร่งด่วน: 1 – 4 ชั่วโมง (เสี่ยงเยื่อบุช่องท้องอักเสบและติดเชื้อ)');
-    notes.push('Hollow viscus / GI tract perforation — peritoneal contamination & mesenteric bleeding.');
+    escalateTriage('red', 'เร่งด่วน: 1 – 4 ชั่วโมง (เสี่ยงเยื่อบุช่องท้องอักเสบและติดเชื้อในกระแสเลือด)');
+    notes.push('อวัยวะกลวงหรือทางเดินอาหารทะลุ (Hollow Viscus Perforation) — เสี่ยงการปนเปื้อนในช่องท้องและเลือดออกเยื่อแขวนลำไส้');
   }
 
   if (preset.edgeType === 'round' && actualDepthCm >= 6 && notes.length > 0) {
-    notes.push('Ice-pick puncture profile: minimal external bleeding masks severe occult internal hemorrhage.');
+    notes.push('ลักษณะแผลเจาะรูจากเหล็กแหลม (Ice-Pick): เลือดออกภายนอกน้อยแต่ซ่อนภาวะเลือดออกภายในรุนแรง');
   }
   if (woundType === 'Perforating') {
     escalateSeverity('Severe');
-    notes.push('Full perforating (through-and-through) wound with both entry and exit defects.');
+    notes.push('บาดแผลแทงทะลุตลอดแนว (Perforating / Through-and-Through) พบทั้งแผลทางเข้าและแผลทางออก');
   }
-  if (boneStop && boneImpactName) {
-    notes.push(`Blade arrested by cortical bone (${boneImpactName}), limiting deeper visceral penetration.`);
+  if (boneStop && boneImpactNameTh) {
+    notes.push(`ใบมีดหยุดชะงักเมื่อชนกระดูกทึบ (${boneImpactNameTh}) ช่วยจำกัดความลึกไม่ให้ทะลุอวัยวะชั้นลึกกว่านี้`);
   }
   if (notes.length === 0) {
     if (actualDepthCm >= 5) {
       escalateSeverity('Moderate');
       escalateTriage('yellow', 'เร่งด่วนปานกลาง: 30 – 120 นาที ตรวจประเมินหลอดเลือดส่วนปลายและกล้ามเนื้อ');
-      notes.push('Deep muscular & subcutaneous tract without direct major organ penetration.');
+      notes.push('แผลแทงลึกในชั้นกล้ามเนื้อและเนื้อเยื่ออ่อน (Deep Soft-Tissue Tract) ไม่พบการแทงทะลุอวัยวะหลักโดยตรง');
     } else {
-      notes.push('Superficial soft-tissue laceration; minimal external hemorrhage.');
+      notes.push('บาดแผลเนื้อเยื่ออ่อนระดับตื้น เลือดซึมเล็กน้อยจากหลอดเลือดฝอยและหลอดเลือดดำส่วนตื้น');
     }
   }
 
   // Sharp-force ATLS / TCCC protocol (critical rule: NEVER remove an impaled blade in the field)
   firstAid.push(
-    'ATLS (Impaled Object Rule): ห้ามดึงมีดหรือวัตถุที่ปักคาอยู่ออกนอกโรงพยาบาล เพราะตัวใบมีดอาจอุดหลอดเลือดไว้ (Tamponade Effect) — ให้ตรึงวัตถุให้อยู่นิ่งแล้วนำส่งห้องผ่าตัดทันที'
+    'กฎหลัก ATLS (ห้ามดึงวัตถุที่ปักคาออก): ห้ามดึงมีดหรือวัตถุที่ปักคาอยู่ออกนอกโรงพยาบาล เพราะตัวใบมีดช่วยกดอุดหลอดเลือดชั่วคราว (Tamponade Effect ลดเลือดออกเหลือ ~25%) — ให้ตรึงใบมีดให้อยู่นิ่งแล้วนำส่งห้องผ่าตัดทันที'
   );
   if (organIds.has('lungs') || organIds.has('heart')) {
     firstAid.push(
-      'Thoracic Trauma: ปิดปากแผลทรวงอกด้วย Vented Chest Seal หากไม่มีใบมีดปักคา และเฝ้าระวัง Tension Pneumothorax / Cardiac Tamponade'
+      'การบาดเจ็บทรวงอก (Thoracic Trauma): หากไม่มีใบมีดปักคา ให้ปิดปากแผลด้วยแผ่นปิดทรวงอกแบบมีวาล์ว (Vented Chest Seal) และเฝ้าระวังลมรั่วกดทับปอดหรือภาวะบีบรัดหัวใจ'
     );
   }
   if (rank[severity] >= rank.Severe) {
     firstAid.push(
-      'Hemorrhage Control: เปิดหลอดเลือดดำขนาดใหญ่ 2 เส้น ให้ Tranexamic Acid (TXA) และเตรียม Massive Transfusion Protocol + Emergency Surgery'
+      'การควบคุมภาวะตกเลือด: เปิดหลอดเลือดดำขนาดใหญ่ 2 เส้น ให้ยาต้านการสลายลิ่มเลือด (Tranexamic Acid: TXA) เตรียมให้เลือดเร่งด่วน (Massive Transfusion) และผ่าตัดฉุกเฉิน'
     );
   } else {
     firstAid.push(
-      'Wound Care: กดห้ามเลือดโดยตรงด้วยผ้าก๊อซสะอาด (หากไม่มีใบมีดปักคา) ประเมินความลึกแผลและหลอดเลือด/เส้นประสาทส่วนปลาย'
+      'การดูแลบาดแผล: กดห้ามเลือดโดยตรงด้วยผ้าก๊อซสะอาด (เฉพาะกรณีไม่มีใบมีดปักคา) พร้อมตรวจประเมินความลึกแผล ชีพจร และเส้นประสาทส่วนปลาย'
     );
   }
 
+  const severityLabelTh: Record<HemorrhageSeverity, string> = {
+    Minimal: 'เล็กน้อย (Minimal)',
+    Moderate: 'ปานกลาง (Moderate)',
+    Severe: 'รุนแรง (Severe)',
+    'Massive / Catastrophic': 'รุนแรงวิกฤตถึงชีวิต (Massive / Catastrophic)',
+  };
+
   const triageLabelMap: Record<TriageLevel, string> = {
-    green: 'Triage เขียว — บาดเจ็บเนื้อเยื่ออ่อน (Minor)',
-    yellow: 'Triage เหลือง — เร่งด่วน (Delayed / Urgent)',
-    red: 'Triage แดง — วิกฤตฉุกเฉิน (Immediate)',
-    black: 'Triage ดำ — วิกฤตสูงสุดถึงชีวิต (Expectant / Critical)',
+    green: 'ระดับความเร่งด่วนสีเขียว (Minor) — บาดเจ็บเนื้อเยื่ออ่อน',
+    yellow: 'ระดับความเร่งด่วนสีเหลือง (Urgent) — เร่งด่วนปานกลาง',
+    red: 'ระดับความเร่งด่วนสีแดง (Immediate) — วิกฤตฉุกเฉิน',
+    black: 'ระดับความเร่งด่วนสีดำ (Critical) — วิกฤตสูงสุดถึงชีวิต',
   };
 
   return {
     hemorrhageSeverity: severity,
+    hemorrhageSeverityTh: severityLabelTh[severity],
     hemorrhageNotes: notes,
+    isArterialHit,
     triageLevel,
     triageLabelTh: triageLabelMap[triageLevel],
     survivalWindowTh,
@@ -787,6 +813,7 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
   let boneStop = false;
   let boneImpactMesh: string | null = null;
   let boneImpactName: string | null = null;
+  let boneImpactNameTh: string | null = null;
 
   if (remainingEnergy <= 0) {
     // Insufficient force to fully breach dermis — superficial nick only
@@ -829,6 +856,7 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
           boneStop = true;
           boneImpactMesh = seg.mesh.name;
           boneImpactName = seg.classification.name;
+          boneImpactNameTh = seg.classification.nameTh;
           actualDepthCm = Math.max(0.4, Math.min(preset.bladeLengthCm, seg.entryDepthCm));
           remainingEnergy = 0;
           halted = true;
@@ -843,6 +871,7 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
           boneStop = true;
           boneImpactMesh = seg.mesh.name;
           boneImpactName = seg.classification.name;
+          boneImpactNameTh = seg.classification.nameTh;
           actualDepthCm = Math.min(
             preset.bladeLengthCm,
             cursorCm + Math.min(0.6, remainingEnergy / seg.classification.resistancePerCm)
@@ -949,6 +978,12 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
     : preset.edgeType === 'round'
       ? 'Puncture'
       : 'Stab';
+  const woundTypeTh =
+    woundType === 'Perforating'
+      ? 'แผลแทงทะลุ (Perforating Wound)'
+      : woundType === 'Puncture'
+        ? 'แผลเจาะรู (Puncture Wound)'
+        : 'แผลถูกแทง (Stab Wound)';
 
   const entrySlitWidthCm = computeSlitWidthCm(preset, actualDepthCm);
   const exitSlitWidthCm =
@@ -961,14 +996,20 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
     woundType,
     actualDepthCm,
     boneStop,
-    boneImpactName,
+    boneImpactNameTh,
     preset
   );
+
+  // Deep cervical (neck) or inguinal (femoral) stabs also carry major arterial spurt risk
+  const isCervicalArterial =
+    entryPoint.y >= 1.28 && entryPoint.y <= 1.41 && Math.abs(entryPoint.x) <= 0.1 && actualDepthCm >= 2.5;
+  const isArterialHit = trauma.isArterialHit || isCervicalArterial;
 
   const report: StabTraumaReport = {
     stabNumber,
     timestampIso: new Date().toISOString(),
     woundType,
+    woundTypeTh,
     weaponId: preset.id,
     weaponName: preset.name,
     weaponNameTh: preset.nameTh,
@@ -984,9 +1025,12 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
     boneStop,
     boneImpactMesh,
     boneImpactName,
+    boneImpactNameTh,
     penetratedStructures,
     hemorrhageSeverity: trauma.hemorrhageSeverity,
+    hemorrhageSeverityTh: trauma.hemorrhageSeverityTh,
     hemorrhageNotes: trauma.hemorrhageNotes,
+    isArterialHit,
     triageLevel: trauma.triageLevel,
     triageLabelTh: trauma.triageLabelTh,
     survivalWindowTh: trauma.survivalWindowTh,

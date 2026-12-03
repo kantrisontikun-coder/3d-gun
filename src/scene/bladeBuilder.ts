@@ -262,10 +262,11 @@ export interface WoundDecalOptions {
   readonly hiltBruise: boolean;
   readonly isExit: boolean;
   readonly name: string;
+  readonly zOffset?: number;
 }
 
 /**
- * Projects a skin-conforming wound decal with world-space normal and zOffset=-2.
+ * Projects a skin-conforming wound decal with world-space normal and incremental zOffset.
  * Guards against 0-vertex decals (disposes and returns null safely).
  */
 export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
@@ -280,6 +281,7 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
     hiltBruise,
     isExit,
     name,
+    zOffset = -2,
   } = opts;
 
   if (!isFiniteVector3(position) || !isFiniteVector3(worldNormal) || worldNormal.lengthSquared() < 1e-6) {
@@ -318,7 +320,7 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
   mat.useAlphaFromDiffuseTexture = true;
   mat.backFaceCulling = false;
   mat.disableLighting = true;
-  mat.zOffset = -2;
+  mat.zOffset = zOffset;
   mat.metadata = { usesCachedTexture: true };
 
   decal.material = mat;
@@ -330,6 +332,47 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
 export interface BuiltBladeAssembly {
   readonly root: TransformNode;
   readonly meshes: Mesh[];
+  readonly applyBloodStain: (intensity01: number) => void;
+}
+
+function getCachedStabBladeStainTexture(scene: Scene): DynamicTexture {
+  const cache = getTextureCacheForScene(scene);
+  const key = 'stab_blade_blood_stain';
+  const existing = cache.get(key);
+  if (existing) return existing;
+
+  const tex = new DynamicTexture('tex_stab_blade_blood', { width: 128, height: 128 }, scene, true);
+  tex.hasAlpha = true;
+  const ctx = tex.getContext();
+  ctx.clearRect(0, 0, 128, 128);
+
+  // Blood coat thickest near the tip (top of UV) tapering along blade body
+  const grad = ctx.createLinearGradient(0, 0, 0, 128);
+  grad.addColorStop(0.0, 'rgba(128, 6, 14, 0.96)');
+  grad.addColorStop(0.45, 'rgba(148, 12, 20, 0.84)');
+  grad.addColorStop(0.78, 'rgba(110, 8, 16, 0.36)');
+  grad.addColorStop(1.0, 'rgba(85, 6, 12, 0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 128, 128);
+
+  ctx.fillStyle = 'rgba(170, 14, 24, 0.58)';
+  for (let i = 0; i < 12; i++) {
+    const x = 10 + ((i * 21) % 108);
+    const len = 30 + ((i * 17) % 62);
+    const rx = 4 + (i % 3);
+    const ry = len * 0.5;
+    ctx.save();
+    ctx.translate(x, ry);
+    ctx.scale(rx, ry);
+    ctx.beginPath();
+    ctx.arc(0, 0, 1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  tex.update();
+  cache.set(key, tex);
+  return tex;
 }
 
 /**
@@ -345,10 +388,20 @@ export function buildBladeAssembly(
 ): BuiltBladeAssembly {
   const root = new TransformNode(`${namePrefix}_root`, scene);
   const meshes: Mesh[] = [];
+  const steelMats: PBRMaterial[] = [];
 
   const bladeLen = preset.bladeLengthCm * CM_TO_WORLD;
   const maxW = preset.maxWidthCm * CM_TO_WORLD;
   const thick = preset.thicknessCm * CM_TO_WORLD;
+
+  const baseSteelAlbedo =
+    preset.id === 'combat_knife'
+      ? new Color3(0.20, 0.22, 0.25)
+      : preset.id === 'katana'
+        ? new Color3(0.84, 0.87, 0.91)
+        : new Color3(0.74, 0.78, 0.82);
+  const baseSteelRoughness =
+    preset.id === 'combat_knife' ? 0.44 : preset.id === 'katana' ? 0.14 : 0.22;
 
   // Materials (non-cached, owned by meshes and disposed via mesh.dispose(false, true))
   const makeBladeMat = (): StandardMaterial | PBRMaterial => {
@@ -362,19 +415,10 @@ export function buildBladeAssembly(
       return gm;
     }
     const pm = new PBRMaterial(`${namePrefix}_mat_steel`, scene);
-    if (preset.id === 'combat_knife') {
-      pm.albedoColor = new Color3(0.20, 0.22, 0.25);
-      pm.metallic = 0.78;
-      pm.roughness = 0.44;
-    } else if (preset.id === 'katana') {
-      pm.albedoColor = new Color3(0.84, 0.87, 0.91);
-      pm.metallic = 0.96;
-      pm.roughness = 0.14;
-    } else {
-      pm.albedoColor = new Color3(0.74, 0.78, 0.82);
-      pm.metallic = 0.92;
-      pm.roughness = 0.22;
-    }
+    pm.albedoColor = baseSteelAlbedo.clone();
+    pm.metallic = preset.id === 'combat_knife' ? 0.78 : preset.id === 'katana' ? 0.96 : 0.92;
+    pm.roughness = baseSteelRoughness;
+    steelMats.push(pm);
     return pm;
   };
 
@@ -435,6 +479,9 @@ export function buildBladeAssembly(
     return mesh;
   };
 
+  let stainOverlayMesh: Mesh | null = null;
+  let stainOverlayMat: StandardMaterial | null = null;
+
   // --- 1. BLADE GEOMETRY ---
   if (preset.edgeType === 'round') {
     // Ice Pick: slender conical needle tip + cylindrical steel shaft
@@ -459,10 +506,22 @@ export function buildBladeAssembly(
     shaftMesh.rotation.x = Math.PI / 2;
     shaftMesh.position.z = -(tipLen + shaftLen * 0.5);
     registerPart(shaftMesh, makeBladeMat());
+
+    if (!ghost) {
+      const stainLen = bladeLen * 0.82;
+      stainOverlayMesh = MeshBuilder.CreateCylinder(
+        `${namePrefix}_blood_overlay`,
+        { height: stainLen, diameterTop: radius * 1.1, diameterBottom: radius * 2.24, tessellation: 12 },
+        scene
+      );
+      stainOverlayMesh.rotation.x = Math.PI / 2;
+      stainOverlayMesh.position.z = -stainLen * 0.5;
+    }
   } else {
     // Tapered beveled blade ribbon/extrusion from z = 0 (tip) to z = -bladeLen (base)
     const steps = preset.id === 'katana' ? 24 : 16;
     const rings: Vector3[][] = [];
+    const stainRings: Vector3[][] = [];
     const taperSpan = Math.max(0.15, preset.taperRatio);
 
     for (let i = 0; i <= steps; i++) {
@@ -505,6 +564,18 @@ export function buildBladeAssembly(
           new Vector3(halfW + soriOffset, 0, z),
         ]);
       }
+
+      if (!ghost && u <= 0.88) {
+        const offY = halfT + 0.00045;
+        stainRings.push([
+          new Vector3(halfW * 1.02 + soriOffset, 0, z),
+          new Vector3(soriOffset, offY, z),
+          new Vector3(-halfW * 0.88 + soriOffset, offY * 0.85, z),
+          new Vector3(-halfW * 0.88 + soriOffset, -offY * 0.85, z),
+          new Vector3(soriOffset, -offY, z),
+          new Vector3(halfW * 1.02 + soriOffset, 0, z),
+        ]);
+      }
     }
 
     const bladeMesh = MeshBuilder.CreateRibbon(
@@ -519,6 +590,19 @@ export function buildBladeAssembly(
     );
     bladeMesh.createNormals(false);
     registerPart(bladeMesh, makeBladeMat());
+
+    if (!ghost && stainRings.length >= 2) {
+      stainOverlayMesh = MeshBuilder.CreateRibbon(
+        `${namePrefix}_blood_overlay`,
+        {
+          pathArray: stainRings,
+          closeArray: false,
+          closePath: false,
+          sideOrientation: Mesh.DOUBLESIDE,
+        },
+        scene
+      );
+    }
 
     // Procedural spine serration teeth for combat_knife
     if (preset.edgeType === 'serrated') {
@@ -535,6 +619,21 @@ export function buildBladeAssembly(
         registerPart(tooth, makeBladeMat());
       }
     }
+  }
+
+  if (stainOverlayMesh) {
+    stainOverlayMat = new StandardMaterial(`${namePrefix}_mat_blood_overlay`, scene);
+    stainOverlayMat.diffuseTexture = getCachedStabBladeStainTexture(scene);
+    stainOverlayMat.diffuseTexture.hasAlpha = true;
+    stainOverlayMat.useAlphaFromDiffuseTexture = true;
+    stainOverlayMat.emissiveColor = new Color3(0.22, 0.015, 0.025);
+    stainOverlayMat.specularColor = new Color3(0.45, 0.12, 0.14);
+    stainOverlayMat.alpha = 0;
+    stainOverlayMat.backFaceCulling = false;
+    stainOverlayMat.zOffset = -1;
+    stainOverlayMat.metadata = { usesCachedTexture: true };
+    stainOverlayMesh.isVisible = false;
+    registerPart(stainOverlayMesh, stainOverlayMat);
   }
 
   // --- 2. GUARD / BOLSTER ---
@@ -639,7 +738,21 @@ export function buildBladeAssembly(
     registerPart(indicator, guideMat);
   }
 
-  return { root, meshes };
+  const bloodTint = new Color3(0.38, 0.025, 0.035);
+  const applyBloodStain = (intensity01: number): void => {
+    if (ghost) return;
+    const c = Math.max(0, Math.min(1, Number.isFinite(intensity01) ? intensity01 : 0));
+    for (const pm of steelMats) {
+      Color3.LerpToRef(baseSteelAlbedo, bloodTint, c * 0.48, pm.albedoColor);
+      pm.roughness = Math.max(0.1, baseSteelRoughness - c * 0.12);
+    }
+    if (stainOverlayMesh && !stainOverlayMesh.isDisposed() && stainOverlayMat) {
+      stainOverlayMesh.isVisible = c > 0.02;
+      stainOverlayMat.alpha = c * 0.9;
+    }
+  };
+
+  return { root, meshes, applyBloodStain };
 }
 
 /**
