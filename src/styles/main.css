@@ -2154,6 +2154,39 @@ body.mode-aim-cursor #render-canvas {
   min-height: 32px;
 }
 
+.slash-dismember-btn {
+  white-space: nowrap;
+  border-color: rgba(148, 163, 184, 0.32);
+  color: var(--text-muted);
+}
+
+.slash-dismember-btn.active {
+  background: rgba(220, 38, 38, 0.24);
+  border-color: rgba(248, 113, 113, 0.78);
+  color: #fee2e2;
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.24);
+}
+
+.slash-sever-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  font-size: 0.67rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: #fecaca;
+  background: rgba(220, 38, 38, 0.2);
+  border: 1px solid rgba(248, 113, 113, 0.52);
+  border-radius: 999px;
+  padding: 2px 9px;
+  line-height: 1.35;
+}
+
+.slash-sever-hint.hidden {
+  display: none;
+}
+
 .tamponade-badge {
   display: inline-flex;
   align-items: center;

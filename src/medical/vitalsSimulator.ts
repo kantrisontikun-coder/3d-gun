@@ -265,6 +265,39 @@ export class CumulativeVitalsSimulator {
     this.immediateBurstLossMl += totalAddedRate * 0.2;
   }
 
+  /**
+   * Records a complete biomechanical dismemberment (limb amputation, decapitation, or torso bisection)
+   * driving immediate Class III–IV hemorrhagic shock or instant fatal cardiac/aortic arrest.
+   */
+  recordDismemberment(zone: 'left_arm' | 'right_arm' | 'left_leg' | 'right_leg' | 'torso_waist' | 'neck_head'): void {
+    if (zone === 'torso_waist') {
+      this.nonStabBleedRateMlPerMin += 2400;
+      this.immediateBurstLossMl += 2850;
+      this.addOrganPhysiology('aorta', 1.0);
+      this.addOrganPhysiology('spine', 1.0);
+      this.addOrganPhysiology('liver', 0.9);
+      this.addOrganPhysiology('smallIntestine', 0.9);
+      return;
+    }
+    if (zone === 'neck_head') {
+      this.nonStabBleedRateMlPerMin += 2100;
+      this.immediateBurstLossMl += 2500;
+      this.addOrganPhysiology('brain', 1.0);
+      this.addOrganPhysiology('aorta', 1.0);
+      this.addOrganPhysiology('spine', 1.0);
+      return;
+    }
+    if (zone === 'left_leg' || zone === 'right_leg') {
+      // Transected femoral/popliteal artery -> immediate severe ATLS Class III–IV shock
+      this.nonStabBleedRateMlPerMin += 780;
+      this.immediateBurstLossMl += 1820;
+      return;
+    }
+    // Severed arm (brachial / radial-ulnar arterial hemorrhage -> immediate ATLS Class III shock)
+    this.nonStabBleedRateMlPerMin += 560;
+    this.immediateBurstLossMl += 1550;
+  }
+
   /** Adds real-time incremental blood loss (e.g. during 2.5s stab withdrawal surge) */
   addRealtimeBloodLossMl(deltaMl: number): void {
     if (!Number.isFinite(deltaMl) || deltaMl <= 0) return;
@@ -315,7 +348,7 @@ export class CumulativeVitalsSimulator {
       minutes < 2.5 ? 0 : minutes < 10 ? 5 : minutes < 22.5 ? 15 : 30;
     const totalWounds = this.getTotalWounds();
 
-    if (totalWounds === 0) {
+    if (totalWounds === 0 && this.immediateBurstLossMl <= 0) {
       return {
         timeframeMin: nearestDiscrete,
         totalShotsAccumulated: 0,

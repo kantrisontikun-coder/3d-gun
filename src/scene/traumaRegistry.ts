@@ -1,4 +1,5 @@
 import type { BoneTraumaMark, CumulativeWoundInput } from '../cumulativeTraumaAnalyzer';
+import type { SeverableZoneId } from '../dismembermentEngine';
 import type { OrganHitType, OrganId, SimulatorMode } from '../types';
 import type { BuiltOrgansRig } from './organBuilder';
 
@@ -37,6 +38,7 @@ export interface CommittedWoundEntry {
   readonly hasCavitationOrFragments?: boolean;
   readonly estimatedBloodLossMl?: number;
   readonly bleedRateMlPerMin?: number;
+  readonly severedZone?: SeverableZoneId;
 }
 
 export interface WoundModeCounts {
@@ -182,6 +184,7 @@ export class TraumaRegistry {
         damagedBones: Array.from(boneKeys),
         boneTraumaMarks: entry.boneTraumaMarks,
         hasCavitationOrFragments: entry.hasCavitationOrFragments,
+        severedZone: entry.severedZone,
       };
     });
   }

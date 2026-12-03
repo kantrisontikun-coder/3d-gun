@@ -1,5 +1,6 @@
 import { AbstractMesh, Ray, Scene, Vector3 } from '@babylonjs/core';
 import { ORGAN_MEDICAL_DATA } from '../data/medicalData';
+import type { SeverableZoneId, SeverSubRegion } from '../dismembermentEngine';
 import type { OrganId, TriageLevel } from '../types';
 import type { BuiltOrgansRig } from './organBuilder';
 import type { SlashWeaponId, SlashWeaponPreset, SlashWoundClass } from './slashWeapons';
@@ -68,6 +69,9 @@ export interface SlashTraumaReport {
   readonly survivalWindowTh: string;
   readonly firstAidAtlsTh: readonly string[];
   readonly regionalNote?: string;
+  readonly severedZone?: SeverableZoneId | null;
+  readonly severedSubRegion?: SeverSubRegion | null;
+  readonly severedLabelTh?: string;
 }
 
 export interface SlashSimulationInput {
@@ -273,6 +277,38 @@ export function computeUnifiedCutDirection(
   if (!isFiniteVec3(tilted) || tilted.lengthSquared() < 1e-6) return baseCut;
   tilted.normalize();
   return Vector3.Dot(tilted, midInward) < 0.12 ? Vector3.Lerp(baseCut, tilted, 0.5).normalize() : tilted;
+}
+
+/**
+ * Computes the 3D mathematical cut plane (`planePoint`, `planeNormal`, `slashDirection`)
+ * spanned by the blade sweep arc and inward cut direction.
+ */
+export function computeSlashCutPlane(
+  arcPoints: readonly Vector3[],
+  tangents: readonly Vector3[],
+  cutDir: Vector3
+): { readonly planePoint: Vector3; readonly planeNormal: Vector3; readonly slashDirection: Vector3 } | null {
+  const n = arcPoints.length;
+  if (n < 2 || !isFiniteVec3(cutDir) || cutDir.lengthSquared() < 1e-8) return null;
+  const midIdx = Math.floor(n * 0.5);
+  const planePoint = arcPoints[midIdx].clone();
+  const chord = arcPoints[n - 1].subtract(arcPoints[0]);
+  const slashDirection =
+    chord.lengthSquared() > 1e-6
+      ? chord.normalize()
+      : tangents[midIdx] && tangents[midIdx].lengthSquared() > 1e-6
+        ? tangents[midIdx].clone().normalize()
+        : Vector3.Right();
+
+  const unitCut = cutDir.clone().normalize();
+  let planeNormal = Vector3.Cross(slashDirection, unitCut);
+  if (planeNormal.lengthSquared() < 1e-6) {
+    const ref = Math.abs(Vector3.Dot(slashDirection, Vector3.Up())) > 0.94 ? Vector3.Right() : Vector3.Up();
+    planeNormal = Vector3.Cross(slashDirection, ref);
+  }
+  if (planeNormal.lengthSquared() < 1e-6) return null;
+  planeNormal.normalize();
+  return { planePoint, planeNormal, slashDirection };
 }
 
 /** Skewed bell curve: shallow entry -> peak near t ≈ 0.38–0.46 -> superficial tailing scratch at t -> 1. */
@@ -588,7 +624,7 @@ export function simulateSlash(input: SlashSimulationInput): SlashSimulationResul
     return !meta.isSlashVisual && !meta.isStabVisual && Boolean(meta.isCharacterBody);
   };
 
-  const clampedForceN = Math.max(60, Math.min(800, Number.isFinite(swingForceN) ? swingForceN : 320));
+  const clampedForceN = Math.max(60, Math.min(1200, Number.isFinite(swingForceN) ? swingForceN : 320));
   const forceFactor = clampedForceN / 320;
   const actualDepthCm: number[] = [];
   const bottomPoints: Vector3[] = [];

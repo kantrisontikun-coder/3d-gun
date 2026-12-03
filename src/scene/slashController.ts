@@ -2,11 +2,18 @@ import {
   AbstractMesh, ArcRotateCamera, Color3, Color4, Curve3, DynamicTexture, Matrix, Mesh, MeshBuilder,
   Observer, ParticleSystem, Quaternion, Ray, Scene, StandardMaterial, TransformNode, Vector3,
 } from '@babylonjs/core';
+import {
+  type DismembermentController,
+  type SeverableZoneId,
+  type SeverExecutionResult,
+  type SeverSubRegion,
+} from '../dismembermentEngine';
 import { meleeAudioEngine } from '../meleeAudioEngine';
 import type { BloodSimulationSystem } from './bloodSystem';
 import type { BuiltOrgansRig } from './organBuilder';
 import {
   type BoneDamageTier,
+  computeSlashCutPlane,
   computeUnifiedCutDirection, isFiniteVec3, simulateSlash, SLASH_CM_TO_WORLD, SLASH_WORLD_TO_CM,
   type SlashSimulationResult, type SlashTraumaReport,
 } from './slashEngine';
@@ -24,21 +31,115 @@ export interface SlashUiState {
   readonly isAnimating: boolean;
   readonly activeQuickArc: QuickArcOrientation;
   readonly presetId: SlashWeaponId;
+  readonly dismembermentEnabled: boolean;
+  readonly swingForceN: number;
+  readonly bladePitchDeg: number;
+  readonly canSeverWithCurrentSettings: boolean;
+  readonly severHintTh: string | null;
 }
 
 export interface SlashCommittedEvent {
   readonly woundId: string;
   readonly result: SlashSimulationResult;
   readonly zOffsetSlot: number;
+  readonly severResult: SeverExecutionResult | null;
+}
+
+export interface SlashSeverExecutedEvent {
+  readonly woundId: string;
+  readonly severResult: SeverExecutionResult;
+  readonly slashResult: SlashSimulationResult;
+  readonly zOffsetSlot: number;
 }
 
 export interface SlashControllerCallbacks {
   readonly onStateChanged?: (state: SlashUiState) => void;
   readonly onSlashCommitted?: (event: SlashCommittedEvent) => void;
+  readonly onSeverExecuted?: (event: SlashSeverExecutedEvent) => void;
   readonly onSlashCompleted?: (report: SlashTraumaReport) => void;
   readonly onAnimationStateChanged?: (isAnimating: boolean) => void;
   readonly onAutoXRayRequest?: () => void;
   readonly onMessage?: (msg: string) => void;
+}
+
+interface PendingSeverPlan {
+  readonly zone: SeverableZoneId;
+  readonly subRegion: SeverSubRegion;
+  readonly planePoint: Vector3;
+  readonly planeNormal: Vector3;
+  readonly slashDirection: Vector3;
+  readonly bladePitchRad: number;
+  readonly swingForceN: number;
+  readonly weaponId: SlashWeaponId;
+  readonly cutArcPoints: readonly Vector3[];
+}
+
+const WEAPON_MIN_SEVER_FORCE_N: Readonly<Record<SlashWeaponId, { readonly limbN: number | null; readonly torsoN: number | null; readonly maxPitchDeg: number }>> = {
+  box_cutter: { limbN: null, torsoN: null, maxPitchDeg: 0 },
+  chef_knife: { limbN: null, torsoN: null, maxPitchDeg: 0 },
+  machete: { limbN: 780, torsoN: 1150, maxPitchDeg: 32 },
+  meat_cleaver: { limbN: 720, torsoN: 1150, maxPitchDeg: 38 },
+  hatchet: { limbN: 720, torsoN: 1150, maxPitchDeg: 38 },
+  katana: { limbN: 680, torsoN: 950, maxPitchDeg: 38 },
+};
+
+const SEVER_ZONE_LABEL_TH: Readonly<Record<SeverableZoneId, string>> = {
+  left_arm: 'แขนซ้ายถูกตัดขาดสมบูรณ์ (Left Arm Amputation)',
+  right_arm: 'แขนขวาถูกตัดขาดสมบูรณ์ (Right Arm Amputation)',
+  left_leg: 'ขาซ้ายถูกตัดขาดสมบูรณ์ (Left Leg Amputation)',
+  right_leg: 'ขาขวาถูกตัดขาดสมบูรณ์ (Right Leg Amputation)',
+  neck_head: 'ศีรษะและลำคอถูกตัดขาดสมบูรณ์ (Complete Decapitation)',
+  torso_waist: 'ลำตัวถูกตัดขาดครึ่งท่อนสมบูรณ์ (Complete Torso Transection)',
+};
+
+function enrichReportWithSever(
+  base: SlashTraumaReport,
+  zone: SeverableZoneId,
+  subRegion: SeverSubRegion
+): SlashTraumaReport {
+  const isInstantFatal = zone === 'torso_waist' || zone === 'neck_head';
+  const severedLabelTh = SEVER_ZONE_LABEL_TH[zone];
+  const severHemorrhageNote =
+    zone === 'torso_waist'
+      ? 'ลำตัวถูกตัดขาดครึ่งท่อนสมบูรณ์ — หลอดเลือดแดงใหญ่ช่องท้อง (Aorta), หลอดเลือดดำใหญ่ (IVC), กระดูกสันหลัง และอวัยวะภายในถูกตัดขาดพร้อมกัน เสียชีวิตทันที'
+      : zone === 'neck_head'
+        ? 'ศีรษะถูกตัดขาดสมบูรณ์ — หลอดเลือดแดงคาโรติดทั้งสองข้าง หลอดลม และไขสันหลังระดับคอขาดทันที'
+        : zone === 'left_leg' || zone === 'right_leg'
+          ? 'ขาถูกตัดขาดสมบูรณ์พร้อมกระดูกต้นขา/หน้าแข้ง — หลอดเลือดแดงใหญ่ขา (Femoral/Tibial) พุ่งเป็นจังหวะความดันสูง เข้าสู่ภาวะช็อกระดับ III–IV เฉียบพลัน'
+          : 'แขนถูกตัดขาดสมบูรณ์พร้อมกระดูกแขน — หลอดเลือดแดงใหญ่แขน (Brachial/Radial) พุ่งเป็นจังหวะ เสียเลือดปริมาณมากระดับ III–IV';
+
+  const severFirstAid = isInstantFatal
+    ? [
+        'ภาวะบาดเจ็บถึงแก่ชีวิตเฉียบพลัน (Non-Survivable Catastrophic Transection): ไม่สามารถกู้ชีพได้ในภาคสนาม',
+        ...base.firstAidAtlsTh,
+      ]
+    : [
+        'รัดสายห้ามเลือด (Tourniquet) เหนือตอแผลที่ถูกตัดขาด 5–8 ซม. ทันทีเพื่อหยุดเลือดแดงใหญ่พุ่ง พร้อมให้สารน้ำ/เลือดทดแทน (Massive Transfusion Protocol)',
+        'เก็บรักษาชิ้นส่วนอวัยวะที่ถูกตัดขาดในผ้าก๊อซชุบน้ำเกลือหมาดใส่ถุงปิดสนิทแช่น้ำแข็ง (ห้ามสัมผัสน้ำแข็งโดยตรง) และส่งห้องผ่าตัดฉุกเฉินทันที',
+        ...base.firstAidAtlsTh,
+      ];
+
+  return {
+    ...base,
+    woundType: 'Chop Wound',
+    woundTypeTh: isInstantFatal
+      ? 'แผลตัดขาดลำตัว/ศีรษะสมบูรณ์ (Catastrophic Transection)'
+      : 'แผลตัดขาดอวัยวะสมบูรณ์ (Traumatic Amputation)',
+    hemorrhageSeverity: 'Massive / Catastrophic',
+    hemorrhageSeverityTh: 'รุนแรงวิกฤตถึงชีวิต (Massive / Catastrophic)',
+    hemorrhageNotes: [severHemorrhageNote, ...base.hemorrhageNotes],
+    triageLevel: isInstantFatal || zone === 'left_leg' || zone === 'right_leg' ? 'black' : 'red',
+    triageLabelTh: isInstantFatal
+      ? 'ระดับความเร่งด่วนสีดำ (Critical / Fatal) — ตัดขาดลำตัวหรือศีรษะเสียชีวิตทันที'
+      : 'ระดับความเร่งด่วนสีแดง/ดำ (Catastrophic Amputation) — ช็อกเสียเลือดระดับ III–IV เฉียบพลัน',
+    survivalWindowTh: isInstantFatal
+      ? 'เสียชีวิตเฉียบพลันภายในไม่กี่วินาที (Instant Fatal Transection)'
+      : 'วิกฤตสูงสุด: 1 – 4 นาที (ต้องรัดสายห้ามเลือด Tourniquet ทันที)',
+    firstAidAtlsTh: severFirstAid,
+    severedZone: zone,
+    severedSubRegion: subRegion,
+    severedLabelTh,
+  };
 }
 
 interface RawArcSample { readonly point: Vector3; readonly normal: Vector3; }
@@ -351,11 +452,13 @@ export class SlashController {
   private readonly callbacks: SlashControllerCallbacks;
   private readonly traumaRegistry: TraumaRegistry | null;
   private readonly bloodSystem: BloodSimulationSystem | null;
+  private readonly dismembermentController: DismembermentController | null;
 
   private enabled = false;
   private drawMode = false;
   private isAnimating = false;
   private xrayEnabled = false;
+  private dismembermentEnabled = true;
   private slashCounter = 0;
 
   private presetId: SlashWeaponId = 'katana';
@@ -402,13 +505,15 @@ export class SlashController {
     getCharacterBounds: () => { min: Vector3; max: Vector3 } | null,
     callbacks: SlashControllerCallbacks = {},
     traumaRegistry: TraumaRegistry | null = null,
-    bloodSystem: BloodSimulationSystem | null = null
+    bloodSystem: BloodSimulationSystem | null = null,
+    dismembermentController: DismembermentController | null = null
   ) {
     this.scene = scene; this.canvas = canvas; this.camera = camera;
     this.organsRig = organsRig; this.subjectRig = subjectRig;
     this.getCharacterBounds = getCharacterBounds; this.callbacks = callbacks;
     this.traumaRegistry = traumaRegistry;
     this.bloodSystem = bloodSystem;
+    this.dismembermentController = dismembermentController;
 
     this.previewRoot = new TransformNode('slash_preview_root', scene);
     if (subjectRig) this.previewRoot.parent = subjectRig;
@@ -440,12 +545,79 @@ export class SlashController {
     this.camera.detachControl();
   }
 
-  private emitState(): void {
-    this.callbacks.onStateChanged?.({
+  private computeSeverReadinessHint(): { readonly canSever: boolean; readonly hintTh: string | null } {
+    if (!this.dismembermentEnabled) {
+      return { canSever: false, hintTh: null };
+    }
+
+    // If a live preview arc exists, check exact biomechanical eligibility on that arc first
+    if (this.resampledArc && this.rawCameraViewDir && this.dismembermentController) {
+      const pitchRad = (this.bladePitchDeg * Math.PI) / 180;
+      const cutDir = computeUnifiedCutDirection(
+        this.resampledArc.points,
+        this.resampledArc.normals,
+        this.resampledArc.tangents,
+        this.rawCameraViewDir,
+        pitchRad
+      );
+      if (cutDir) {
+        const plane = computeSlashCutPlane(this.resampledArc.points, this.resampledArc.tangents, cutDir);
+        if (plane) {
+          const check = this.dismembermentController.evaluateEligibility({
+            weaponId: this.presetId,
+            swingForceN: this.swingForceN,
+            planePoint: plane.planePoint,
+            planeNormal: plane.planeNormal,
+            slashDirection: plane.slashDirection,
+            bladePitchRad: pitchRad,
+            cutArcPoints: this.resampledArc.points,
+          });
+          if (check.eligible) {
+            const targetHint =
+              check.zone === 'torso_waist'
+                ? 'แรงฟันถึงเกณฑ์ตัดขาดลำตัวได้'
+                : check.zone === 'neck_head'
+                  ? 'แรงฟันถึงเกณฑ์ตัดขาดลำคอได้'
+                  : 'แรงฟันถึงเกณฑ์ตัดขาดแขน-ขาได้';
+            return { canSever: true, hintTh: targetHint };
+          }
+        }
+      }
+    }
+
+    // General weapon + force + blade pitch readiness hint
+    const thresh = WEAPON_MIN_SEVER_FORCE_N[this.presetId];
+    if (thresh.limbN === null) {
+      return { canSever: false, hintTh: null };
+    }
+    if (Math.abs(this.bladePitchDeg) > thresh.maxPitchDeg) {
+      return { canSever: false, hintTh: null };
+    }
+    if (thresh.torsoN !== null && this.swingForceN >= thresh.torsoN) {
+      return { canSever: true, hintTh: 'แรงฟันถึงเกณฑ์ตัดขาดได้ (แขน-ขา / ลำตัว)' };
+    }
+    if (this.swingForceN >= thresh.limbN) {
+      return { canSever: true, hintTh: 'แรงฟันถึงเกณฑ์ตัดขาดได้' };
+    }
+    return { canSever: false, hintTh: null };
+  }
+
+  getUiState(): SlashUiState {
+    const severReadiness = this.computeSeverReadinessHint();
+    return {
       drawMode: this.drawMode, hasArc: this.hasValidArc(),
       arcLengthCm: this.resampledArc ? Math.round(this.resampledArc.lengthCm * 10) / 10 : 0,
       isAnimating: this.isAnimating, activeQuickArc: this.activeQuickArc, presetId: this.presetId,
-    });
+      dismembermentEnabled: this.dismembermentEnabled,
+      swingForceN: this.swingForceN,
+      bladePitchDeg: this.bladePitchDeg,
+      canSeverWithCurrentSettings: severReadiness.canSever,
+      severHintTh: severReadiness.hintTh,
+    };
+  }
+
+  private emitState(): void {
+    this.callbacks.onStateChanged?.(this.getUiState());
   }
 
   /** Clears ONLY transient unsliced preview dashes, markers, and ghost weapon. NEVER touches committed slashes. */
@@ -505,13 +677,26 @@ export class SlashController {
   }
 
   setSwingForceN(forceN: number): void {
-    if (Number.isFinite(forceN)) this.swingForceN = Math.max(80, Math.min(700, Math.round(forceN)));
+    if (!Number.isFinite(forceN)) return;
+    this.swingForceN = Math.max(80, Math.min(1200, Math.round(forceN)));
+    this.emitState();
+  }
+
+  setDismembermentEnabled(enabled: boolean): void {
+    if (this.dismembermentEnabled === enabled) return;
+    this.dismembermentEnabled = enabled;
+    this.emitState();
+  }
+
+  isDismembermentEnabled(): boolean {
+    return this.dismembermentEnabled;
   }
 
   setBladePitchDeg(deg: number): void {
     if (!Number.isFinite(deg)) return;
     this.bladePitchDeg = Math.max(-45, Math.min(45, Math.round(deg)));
     if (this.enabled && !this.isAnimating && this.resampledArc) this.updateGhostWeaponTransform();
+    this.emitState();
   }
 
   /** Live X-Ray sync for ALL committed slice planes and bone kerf/fracture markers */
@@ -976,15 +1161,54 @@ export class SlashController {
     this.slashCounter = slot.modeWoundNumber;
     const woundId = `slash_${slot.sequenceNumber}`;
 
-    const result = simulateSlash({
+    const bladePitchRad = (this.bladePitchDeg * Math.PI) / 180;
+    const rawResult = simulateSlash({
       scene: this.scene, organsRig: this.organsRig, arcPoints: arc.points, arcNormals: arc.normals,
-      cameraViewDir: viewDir, swingForceN: this.swingForceN, bladePitchRad: (this.bladePitchDeg * Math.PI) / 180,
+      cameraViewDir: viewDir, swingForceN: this.swingForceN, bladePitchRad,
       preset, slashNumber: this.slashCounter, characterBounds: this.getCharacterBounds(),
     });
-    if (!result) {
+    if (!rawResult) {
       this.emitState();
       return null;
     }
+
+    // Evaluate realistic biomechanical dismemberment eligibility when toggle is ON
+    let severPlan: PendingSeverPlan | null = null;
+    if (this.dismembermentEnabled && this.dismembermentController) {
+      const cutPlane = computeSlashCutPlane(rawResult.arcPoints, rawResult.tangents, rawResult.cutDir);
+      if (cutPlane) {
+        const elig = this.dismembermentController.evaluateEligibility({
+          weaponId: preset.id,
+          swingForceN: this.swingForceN,
+          planePoint: cutPlane.planePoint,
+          planeNormal: cutPlane.planeNormal,
+          slashDirection: cutPlane.slashDirection,
+          bladePitchRad,
+          cutArcPoints: rawResult.arcPoints,
+        });
+        if (elig.eligible && elig.zone !== 'none') {
+          severPlan = {
+            zone: elig.zone,
+            subRegion: elig.subRegion,
+            planePoint: cutPlane.planePoint,
+            planeNormal: cutPlane.planeNormal,
+            slashDirection: cutPlane.slashDirection,
+            bladePitchRad,
+            swingForceN: this.swingForceN,
+            weaponId: preset.id,
+            cutArcPoints: rawResult.arcPoints,
+          };
+        }
+      }
+    }
+
+    const result: SlashSimulationResult = severPlan
+      ? {
+          ...rawResult,
+          report: enrichReportWithSever(rawResult.report, severPlan.zone, severPlan.subRegion),
+          hasMajorVesselOrHeartHit: true,
+        }
+      : rawResult;
 
     this.isAnimating = true;
     this.callbacks.onAnimationStateChanged?.(true);
@@ -1067,26 +1291,60 @@ export class SlashController {
       else boneSet.add('ribcage');
     }
 
+    let severEstLossMl: number | undefined;
+    let severBleedRateMlPerMin: number | undefined;
+    if (severPlan) {
+      boneMarkSet.add('fracture');
+      if (severPlan.zone === 'torso_waist') {
+        vesselSet.add('aorta');
+        vesselSet.add('vena_cava');
+        boneSet.add('spine');
+        boneSet.add('ribcage');
+        severEstLossMl = 2650;
+        severBleedRateMlPerMin = 2400;
+      } else if (severPlan.zone === 'neck_head') {
+        vesselSet.add('carotid');
+        vesselSet.add('jugular');
+        boneSet.add('spine');
+        organKeySet.add('brain');
+        severEstLossMl = 2250;
+        severBleedRateMlPerMin = 2100;
+      } else if (severPlan.zone === 'left_leg' || severPlan.zone === 'right_leg') {
+        vesselSet.add('femoral');
+        severEstLossMl = 1520;
+        severBleedRateMlPerMin = 720;
+      } else {
+        vesselSet.add('subclavian');
+        severEstLossMl = 1320;
+        severBleedRateMlPerMin = 520;
+      }
+    }
+
     this.traumaRegistry?.registerWound({
       id: woundId,
       sequenceNumber: slot.sequenceNumber,
       mode: 'slash',
       modeWoundNumber: this.slashCounter,
       timestampIso: result.report.timestampIso,
-      labelTh: `แผลฟัน #${this.slashCounter}`,
+      labelTh: severPlan ? `ตัดขาด #${this.slashCounter}` : `แผลฟัน #${this.slashCounter}`,
       weaponNameTh: preset.nameTh,
       zOffset: slot.zOffset,
       normalLiftSlot: slot.normalLiftSlot,
       damagedOrgans,
-      isArterial: result.hasMajorVesselOrHeartHit,
-      summaryTh: `${preset.shortNameTh} ยาว ${result.incisionLengthCm.toFixed(1)} × ลึก ${result.maxDepthCm.toFixed(1)} ซม.`,
+      isArterial: result.hasMajorVesselOrHeartHit || severPlan !== null,
+      summaryTh: severPlan
+        ? `${preset.shortNameTh} — ${SEVER_ZONE_LABEL_TH[severPlan.zone]}`
+        : `${preset.shortNameTh} ยาว ${result.incisionLengthCm.toFixed(1)} × ลึก ${result.maxDepthCm.toFixed(1)} ซม.`,
       depthCm: result.maxDepthCm,
       lengthCm: result.incisionLengthCm,
-      isPerforating: false,
+      isPerforating: severPlan !== null,
+      estimatedBloodLossMl: severEstLossMl,
+      bleedRateMlPerMin: severBleedRateMlPerMin,
       damagedOrganKeys: Array.from(organKeySet),
       damagedVessels: Array.from(vesselSet),
       damagedBones: Array.from(boneSet),
       boneTraumaMarks: Array.from(boneMarkSet),
+      severedZone: severPlan?.zone,
       disposeVisuals: () => {
         const idx = this.committedWounds.indexOf(committed);
         if (idx >= 0) this.committedWounds.splice(idx, 1);
@@ -1113,7 +1371,8 @@ export class SlashController {
       sliceIdxPerSeg,
       boneMarkers,
       trail,
-      blood
+      blood,
+      severPlan
     );
     return result.report;
   }
@@ -1284,7 +1543,8 @@ export class SlashController {
     woundRibbon: Mesh | null, woundIdxPerSeg: number, sliceRibbon: Mesh | null, sliceIdxPerSeg: number,
     boneMarkers: { mesh: Mesh; stepIndex: number }[],
     trail: { mesh: Mesh; mat: StandardMaterial; outerPts: Vector3[]; innerPts: Vector3[] },
-    blood: { castOff: ParticleSystem; woundDrips: ParticleSystem; arterialSpurt: ParticleSystem | null; dripEmitterPos: Vector3; castOffEmitterPos: Vector3 }
+    blood: { castOff: ParticleSystem; woundDrips: ParticleSystem; arterialSpurt: ParticleSystem | null; dripEmitterPos: Vector3; castOffEmitterPos: Vector3 },
+    severPlan: PendingSeverPlan | null
   ): void {
     const result = committed.result;
     const n = result.arcPoints.length;
@@ -1303,6 +1563,8 @@ export class SlashController {
     let committedEmitted = false;
     let castOffDisposed = false;
     let postElapsed = 0;
+    let severTriggered = false;
+    let executedSeverResult: SeverExecutionResult | null = null;
 
     // Procedural melee audio state & entry bone tier detection
     const boneTierRank: Record<BoneDamageTier, number> = { none: 0, score: 1, kerf: 2, fracture: 3 };
@@ -1336,6 +1598,58 @@ export class SlashController {
       }
     };
 
+    const triggerSeverIfPlanned = () => {
+      if (severTriggered || !severPlan || !this.dismembermentController) return;
+      severTriggered = true;
+
+      const severRes = this.dismembermentController.sever({
+        weaponId: severPlan.weaponId,
+        swingForceN: severPlan.swingForceN,
+        planePoint: severPlan.planePoint,
+        planeNormal: severPlan.planeNormal,
+        slashDirection: severPlan.slashDirection,
+        bladePitchRad: severPlan.bladePitchRad,
+        cutArcPoints: severPlan.cutArcPoints,
+        bypassEligibilityCheck: true,
+      });
+
+      if (severRes) {
+        executedSeverResult = severRes;
+        // Hide surface wound ribbon & slice ribbon — the real 3D mesh split & stump caps replace them cleanly
+        if (woundRibbon && !woundRibbon.isDisposed()) {
+          woundRibbon.isVisible = false;
+        }
+        if (sliceRibbon && !sliceRibbon.isDisposed()) {
+          sliceRibbon.isVisible = false;
+        }
+        // Release slash's generic drip/spurt particle slots so stump arterial jets have full budget
+        blood.woundDrips.emitRate = 0;
+        if (blood.arterialSpurt) blood.arterialSpurt.emitRate = 0;
+
+        meleeAudioEngine.playSeverImpact(severRes.zone, severPlan.weaponId);
+        if (!arterialSpurtAudioPlayed) {
+          arterialSpurtAudioPlayed = true;
+          meleeAudioEngine.playArterialSpurt(1.0);
+        }
+        this.callbacks.onSeverExecuted?.({
+          woundId: committed.woundId,
+          severResult: severRes,
+          slashResult: result,
+          zOffsetSlot,
+        });
+      } else if (!slashImpactAudioPlayed) {
+        // Fallback: if geometry did not split, run normal impact audio cleanly
+        slashImpactAudioPlayed = true;
+        highestBoneRankPlayed = boneTierRank[entryBoneTier];
+        meleeAudioEngine.playSlashImpact(
+          result.preset.id,
+          result.maxDepthCm,
+          result.report.swingForceN,
+          entryBoneTier
+        );
+      }
+    };
+
     const emitCommittedOnce = () => {
       if (committedEmitted) return;
       committedEmitted = true;
@@ -1346,22 +1660,30 @@ export class SlashController {
           if (s.organId) this.organsRig.setOrganDamageState(s.organId, s.worstBoneDamageTier === 'fracture' ? 'fragment' : 'direct');
         }
       }
-      this.callbacks.onSlashCommitted?.({ woundId: committed.woundId, result, zOffsetSlot });
+      this.callbacks.onSlashCommitted?.({
+        woundId: committed.woundId,
+        result,
+        zOffsetSlot,
+        severResult: executedSeverResult,
+      });
     };
 
     const finalize = () => {
-      if (woundRibbon && !woundRibbon.isDisposed() && woundRibbon.subMeshes.length > 0) {
-        woundRibbon.subMeshes[0].indexCount = segCount * woundIdxPerSeg;
-      }
-      if (sliceRibbon && !sliceRibbon.isDisposed() && sliceRibbon.subMeshes.length > 0) {
-        sliceRibbon.subMeshes[0].indexCount = segCount * sliceIdxPerSeg;
-        sliceRibbon.isVisible = this.xrayEnabled;
+      triggerSeverIfPlanned();
+      if (!executedSeverResult) {
+        if (woundRibbon && !woundRibbon.isDisposed() && woundRibbon.subMeshes.length > 0) {
+          woundRibbon.subMeshes[0].indexCount = segCount * woundIdxPerSeg;
+        }
+        if (sliceRibbon && !sliceRibbon.isDisposed() && sliceRibbon.subMeshes.length > 0) {
+          sliceRibbon.subMeshes[0].indexCount = segCount * sliceIdxPerSeg;
+          sliceRibbon.isVisible = this.xrayEnabled;
+        }
       }
       for (const bm of boneMarkers) {
         if (!bm.mesh.isDisposed()) {
           const meta = bm.mesh.metadata as { isSlashVisual: boolean; revealed?: boolean };
           meta.revealed = true;
-          bm.mesh.isVisible = this.xrayEnabled;
+          bm.mesh.isVisible = !executedSeverResult && this.xrayEnabled;
         }
       }
       emitCommittedOnce();
@@ -1377,8 +1699,13 @@ export class SlashController {
         completionEmitted = true;
         this.callbacks.onSlashCompleted?.(result.report);
       }
-      // Keep persistent drip/arterial emitter position updating cleanly in background
-      this.attachPersistentBloodObserver(committed, blood);
+      // Keep persistent drip/arterial emitter position updating cleanly in background for non-sever wounds
+      if (!executedSeverResult) {
+        this.attachPersistentBloodObserver(committed, blood);
+      } else {
+        committed.disposeParticleSystem(blood.woundDrips);
+        if (blood.arterialSpurt) committed.disposeParticleSystem(blood.arterialSpurt);
+      }
     };
 
     const startLeadTip = result.arcPoints[0].subtract(result.tangents[0].scale(0.08)).subtract(result.cutDir.scale(0.11));
@@ -1392,7 +1719,7 @@ export class SlashController {
       const dt = Math.min(this.scene.getEngine().getDeltaTime() / 1000, 0.05);
       clock += dt;
 
-      if (cutProgress > 0.05) {
+      if (cutProgress > 0.05 && !executedSeverResult) {
         const revealedMax = Math.max(0, Math.min(n - 1, Math.floor(cutProgress * (n - 1))));
         dripCursor = (dripCursor + 1) % (revealedMax + 1);
         blood.dripEmitterPos.copyFrom(result.arcPoints[dripCursor].add(result.arcNormals[dripCursor].scale(0.003)));
@@ -1421,7 +1748,8 @@ export class SlashController {
         if (u >= 1) {
           phase = 'cut';
           phaseTime = 0;
-          if (!slashImpactAudioPlayed) {
+          // For normal non-sever cuts, play slash impact immediately at blade entry; sever cuts trigger playSeverImpact at cleave
+          if (!severPlan && !slashImpactAudioPlayed) {
             slashImpactAudioPlayed = true;
             highestBoneRankPlayed = boneTierRank[entryBoneTier];
             meleeAudioEngine.playSlashImpact(
@@ -1444,25 +1772,36 @@ export class SlashController {
         }
         phaseTime += dt;
         cutProgress = Math.min(1, phaseTime / cutDur);
+
+        // Trigger biomechanical 3D dismemberment right as the blade cleaves across the center of the limb/torso
+        if (severPlan && !severTriggered && cutProgress >= 0.45) {
+          triggerSeverIfPlanned();
+          if (executedSeverResult) {
+            hitStopRem = 0.045;
+          }
+        }
+
         const curStep = Math.min(n - 1, Math.floor(cutProgress * (n - 1)));
         for (let s = lastCheckedStep + 1; s <= curStep; s++) {
           const tier = result.stepBoneTiers[s];
-          if (tier !== 'none' && boneTierRank[tier] > highestBoneRankPlayed) {
+          if (!severPlan && tier !== 'none' && boneTierRank[tier] > highestBoneRankPlayed) {
             highestBoneRankPlayed = boneTierRank[tier];
             meleeAudioEngine.playBoneImpact(tier, result.report.swingForceN);
           }
-          if (tier === 'kerf' || tier === 'fracture') { hitStopRem = 0.05; break; }
+          if (!severPlan && (tier === 'kerf' || tier === 'fracture')) { hitStopRem = 0.05; break; }
         }
         lastCheckedStep = curStep;
 
-        const revealedSegs = Math.max(0, Math.min(segCount, Math.ceil(cutProgress * segCount)));
-        if (woundRibbon && !woundRibbon.isDisposed() && woundRibbon.subMeshes.length > 0) woundRibbon.subMeshes[0].indexCount = revealedSegs * woundIdxPerSeg;
-        if (sliceRibbon && !sliceRibbon.isDisposed() && sliceRibbon.subMeshes.length > 0) sliceRibbon.subMeshes[0].indexCount = revealedSegs * sliceIdxPerSeg;
+        if (!executedSeverResult) {
+          const revealedSegs = Math.max(0, Math.min(segCount, Math.ceil(cutProgress * segCount)));
+          if (woundRibbon && !woundRibbon.isDisposed() && woundRibbon.subMeshes.length > 0) woundRibbon.subMeshes[0].indexCount = revealedSegs * woundIdxPerSeg;
+          if (sliceRibbon && !sliceRibbon.isDisposed() && sliceRibbon.subMeshes.length > 0) sliceRibbon.subMeshes[0].indexCount = revealedSegs * sliceIdxPerSeg;
 
-        for (const bm of boneMarkers) {
-          if (bm.stepIndex <= curStep && !bm.mesh.isDisposed()) {
-            const meta = bm.mesh.metadata as { isSlashVisual: boolean; revealed?: boolean };
-            if (!meta.revealed) { meta.revealed = true; bm.mesh.isVisible = this.xrayEnabled; }
+          for (const bm of boneMarkers) {
+            if (bm.stepIndex <= curStep && !bm.mesh.isDisposed()) {
+              const meta = bm.mesh.metadata as { isSlashVisual: boolean; revealed?: boolean };
+              if (!meta.revealed) { meta.revealed = true; bm.mesh.isVisible = this.xrayEnabled; }
+            }
           }
         }
         if (cutProgress >= 0.02) {
@@ -1479,9 +1818,10 @@ export class SlashController {
         blood.castOffEmitterPos.copyFrom(skinPt.add(norm.scale(0.004)));
         blood.castOff.direction1 = tan.scale(0.85).add(norm.scale(0.45)).add(new Vector3(-0.15, 0.05, -0.15));
         blood.castOff.direction2 = tan.scale(1.25).add(norm.scale(0.85)).add(new Vector3(0.15, 0.25, 0.15));
-        blood.castOff.emitRate = 95 + Math.min(65, result.maxDepthCm * 6);
+        blood.castOff.emitRate = (executedSeverResult ? 150 : 95) + Math.min(65, result.maxDepthCm * 6);
 
         if (cutProgress >= 1) {
+          triggerSeverIfPlanned();
           blood.castOff.emitRate = 0;
           emitCommittedOnce();
           phase = 'follow'; phaseTime = 0;
@@ -1523,7 +1863,12 @@ export class SlashController {
           committed.disposeParticleSystem(blood.castOff);
         }
         committed.disposeTransientSwingVisuals();
-        this.attachPersistentBloodObserver(committed, blood);
+        if (!executedSeverResult) {
+          this.attachPersistentBloodObserver(committed, blood);
+        } else {
+          committed.disposeParticleSystem(blood.woundDrips);
+          if (blood.arterialSpurt) committed.disposeParticleSystem(blood.arterialSpurt);
+        }
       }
     });
     committed.setActiveObserver(observer, finalize);

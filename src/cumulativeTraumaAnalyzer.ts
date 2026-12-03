@@ -52,6 +52,8 @@ export interface CumulativeWoundInput {
   readonly boneTraumaMarks?: readonly BoneTraumaMark[];
   /** True for high-energy ballistic cavitation or secondary bone fragmentation. */
   readonly hasCavitationOrFragments?: boolean;
+  /** Optional anatomical dismemberment zone when a limb, neck, or torso was completely severed. */
+  readonly severedZone?: string;
 }
 
 export interface CumulativeTraumaOptions {
@@ -110,6 +112,7 @@ export interface ForensicPatternSummary {
   readonly damagedVesselsTh: readonly string[];
   readonly damagedBonesTh: readonly string[];
   readonly boneTraumaMarks: readonly BoneTraumaMark[];
+  readonly severedZonesTh?: readonly string[];
   readonly antemortemWoundCount: number;
   readonly agonalOrPostmortemWoundCount: number;
   /** Zero-based index of the first wound that pushed physiology into fatal arrest/exsanguination. */
@@ -574,6 +577,7 @@ export function analyzeCumulativeTrauma(
   const allVessels = new Set<CanonicalVesselKey>();
   const allBones = new Set<CanonicalBoneKey>();
   const allBoneMarks = new Set<BoneTraumaMark>();
+  const severedZones = new Set<string>();
 
   let perforatingCount = 0;
   let embeddedBladeCount = 0;
@@ -594,6 +598,7 @@ export function analyzeCumulativeTrauma(
   for (let i = 0; i < orderedWounds.length; i++) {
     const w = orderedWounds[i].wound;
     const parsed = extractWoundStructures(w);
+    const sevZone = w.severedZone ? w.severedZone.toLowerCase().trim() : '';
 
     const wasAlreadyFatal = fatalArrestReached;
     if (wasAlreadyFatal) {
@@ -629,14 +634,46 @@ export function analyzeCumulativeTrauma(
       allBoneMarks.add(m);
     }
 
+    let severMinLossMl = 0;
+    if (sevZone) {
+      severedZones.add(sevZone);
+      allBoneMarks.add('fracture');
+      if (sevZone === 'torso_waist') {
+        allVessels.add('aorta');
+        allVessels.add('vena_cava');
+        allBones.add('spine');
+        allBones.add('ribcage');
+        aortaHitCount++;
+        severMinLossMl = wasAlreadyFatal ? 240 : 2650;
+      } else if (sevZone === 'neck_head') {
+        allVessels.add('carotid_jugular');
+        allBones.add('spine');
+        allOrgans.add('brain');
+        brainHitCount++;
+        severMinLossMl = wasAlreadyFatal ? 200 : 2250;
+      } else if (sevZone === 'left_leg' || sevZone === 'right_leg') {
+        allVessels.add('femoral_iliac');
+        allBones.add('limb_bone');
+        severMinLossMl = wasAlreadyFatal ? 160 : 1520;
+      } else if (sevZone === 'left_arm' || sevZone === 'right_arm') {
+        allVessels.add('other_major_vessel');
+        allBones.add('limb_bone');
+        severMinLossMl = wasAlreadyFatal ? 120 : 1320;
+      }
+    }
+
     // Diminishing repeat-hit bleeding multiplier keeps multi-wound accumulation realistic
-    const woundLoss = estimateSingleWoundBloodLossMl(w, parsed, elapsedMin, wasAlreadyFatal);
-    const repeatFactor = i === 0 ? 1.0 : Math.max(0.55, 1 - i * 0.06);
+    const woundLoss = Math.max(
+      estimateSingleWoundBloodLossMl(w, parsed, elapsedMin, wasAlreadyFatal),
+      severMinLossMl
+    );
+    const repeatFactor = sevZone ? 1.0 : i === 0 ? 1.0 : Math.max(0.55, 1 - i * 0.06);
     runningLossMl += woundLoss * repeatFactor;
 
     // Evaluate whether cumulative trauma at wound `i` has triggered fatal cardiac/CNS arrest
     if (!fatalArrestReached) {
       const runningPct = (runningLossMl / totalBloodVolumeMl) * 100;
+      const directFatalSever = sevZone === 'torso_waist' || sevZone === 'neck_head';
       const directFatalBrain = parsed.organs.has('brain') && (w.modality === 'firearm' || depth >= 5);
       const directFatalHeart =
         parsed.organs.has('heart') &&
@@ -646,12 +683,20 @@ export function analyzeCumulativeTrauma(
         parsed.vessels.has('aorta') && !w.isEmbedded && (runningPct >= 34 || aortaHitCount >= 2 || w.modality === 'firearm');
       const fatalExsanguination = runningPct >= 52;
 
-      if (directFatalBrain || directFatalHeart || directFatalAorta || fatalExsanguination) {
+      if (directFatalSever || directFatalBrain || directFatalHeart || directFatalAorta || fatalExsanguination) {
         fatalArrestReached = true;
         firstFatalWoundIndex = i;
       }
     }
   }
+
+  const hasTorsoTransection = severedZones.has('torso_waist');
+  const hasDecapitation = severedZones.has('neck_head');
+  const hasSeveredLimb =
+    severedZones.has('left_arm') ||
+    severedZones.has('right_arm') ||
+    severedZones.has('left_leg') ||
+    severedZones.has('right_leg');
 
   // Resolve final cumulative blood loss (respect explicit options.totalBloodLossMl override if given)
   const rawCumulativeLossMl =
@@ -683,6 +728,8 @@ export function analyzeCumulativeTrauma(
   // Re-evaluate arrest if explicit totalBloodLossMl override exceeds exsanguination threshold
   const isCardiacArrest =
     fatalArrestReached ||
+    hasTorsoTransection ||
+    hasDecapitation ||
     bloodLossPct >= 52 ||
     (hasBrain && bloodLossPct >= 20) ||
     (hasHeart && hasAorta && !hasEmbeddedBlade);
@@ -863,6 +910,53 @@ export function analyzeCumulativeTrauma(
   // 3. ACTIVE PATHOPHYSIOLOGY CASCADE
   // ============================================================================
   const cascade: PhysiologyCascadeItem[] = [];
+
+  const severZoneLabelMap: Record<string, string> = {
+    torso_waist: 'ลำตัว/เอวขาดครึ่งท่อน (Complete Torso Transection)',
+    neck_head: 'ศีรษะและลำคอถูกตัดขาด (Complete Decapitation)',
+    left_arm: 'แขนซ้ายถูกตัดขาด (Left Upper Limb Amputation)',
+    right_arm: 'แขนขวาถูกตัดขาด (Right Upper Limb Amputation)',
+    left_leg: 'ขาซ้ายถูกตัดขาด (Left Lower Limb Amputation)',
+    right_leg: 'ขาขวาถูกตัดขาด (Right Lower Limb Amputation)',
+  };
+  const severedZonesTh = Array.from(severedZones).map((z) => severZoneLabelMap[z] ?? z);
+
+  if (hasTorsoTransection) {
+    cascade.push({
+      id: 'dismemberment_torso_transection',
+      severity: 'fatal',
+      systemTh: 'การตัดขาดลำตัวสมบูรณ์ (Complete Torso Transection)',
+      titleTh: 'ลำตัวถูกตัดขาดครึ่งท่อน — เสียชีวิตเฉียบพลันทันที (Instant Fatal Transection)',
+      mechanismTh:
+        'หลอดเลือดแดงใหญ่ช่องท้อง (Abdominal Aorta), หลอดเลือดดำใหญ่ (IVC), กระดูกสันหลัง/ไขสันหลัง และอวัยวะในช่องท้องถูกตัดขาดสมบูรณ์พร้อมกัน เกิดภาวะความดันโลหิตตกเป็นศูนย์และหัวใจหยุดเต้นทันที (Instant Exsanguination & Catastrophic Shock)',
+    });
+  }
+
+  if (hasDecapitation) {
+    cascade.push({
+      id: 'dismemberment_decapitation',
+      severity: 'fatal',
+      systemTh: 'การตัดขาดบริเวณลำคอ (Complete Decapitation)',
+      titleTh: 'ศีรษะถูกตัดขาดสมบูรณ์ — ระบบประสาทส่วนกลางและหลอดเลือดคาโรติดขาดทันที',
+      mechanismTh:
+        'ไขสันหลังระดับคอ (Cervical Spinal Cord), หลอดลม และหลอดเลือดแดงคาโรติดทั้งสองข้างถูกตัดขาดพร้อมกัน สมองขาดเลือดและสัญญาณประสาทควบคุมการหายใจ/หัวใจหยุดทำงานทันที',
+    });
+  }
+
+  if (hasSeveredLimb) {
+    const limbList = Array.from(severedZones)
+      .filter((z) => z !== 'torso_waist' && z !== 'neck_head')
+      .map((z) => severZoneLabelMap[z] ?? z)
+      .join(', ');
+    cascade.push({
+      id: 'dismemberment_limb_amputation',
+      severity: bloodLossPct >= 40 || isCardiacArrest ? 'fatal' : 'critical',
+      systemTh: 'การตัดขาดแขน/ขา (Traumatic Limb Amputation)',
+      titleTh: `อวัยวะรยางค์ถูกตัดขาด (${limbList}) — เลือดแดงใหญ่พุ่งเป็นจังหวะและช็อกระดับ III–IV เฉียบพลัน`,
+      mechanismTh:
+        'หลอดเลือดแดงหลักของแขน/ขา (Brachial / Femoral / Tibial Artery) ถูกตัดขาดสมบูรณ์พร้อมกระดูกและเส้นประสาท เกิดเลือดแดงความดันสูงพุ่งจากตออวัยวะ ทำให้สูญเสียเลือดปริมาณมหาศาลและเข้าสู่ภาวะช็อกระดับ III–IV ภายในไม่กี่นาที หากไม่รัดสายห้ามเลือด (Tourniquet) เหนือแผลทันที',
+    });
+  }
 
   if (hasEmbeddedBlade) {
     cascade.push({
@@ -1112,7 +1206,13 @@ export function analyzeCumulativeTrauma(
 
   const contributingFactorsTh: string[] = [];
 
-  if (hasBrain && (isCardiacArrest || deepestTrackCm >= 4)) {
+  if (hasTorsoTransection) {
+    primaryCauseTh =
+      'ลำตัวถูกตัดขาดครึ่งท่อนสมบูรณ์ (Complete Torso Transection — หลอดเลือดเอออร์ตา ไขสันหลัง และอวัยวะช่องท้องขาดทันที)';
+  } else if (hasDecapitation) {
+    primaryCauseTh =
+      'ศีรษะถูกตัดขาดสมบูรณ์ (Complete Decapitation — ไขสันหลังระดับคอและหลอดเลือดคาโรติดขาดทั้งสองข้าง)';
+  } else if (hasBrain && (isCardiacArrest || deepestTrackCm >= 4)) {
     primaryCauseTh = 'การบาดเจ็บรุนแรงต่อเนื้อสมองและระบบประสาทส่วนกลาง (Severe Traumatic Brain Injury)';
   } else if (hasHeart && hasAorta) {
     primaryCauseTh = 'การฉีกขาดของหัวใจและหลอดเลือดแดงใหญ่เอออร์ตา ร่วมกับการเสียเลือดเฉียบพลัน (Cardio-Aortic Exsanguination)';
@@ -1120,6 +1220,9 @@ export function analyzeCumulativeTrauma(
     primaryCauseTh = 'บาดแผลทะลุหัวใจ ภาวะบีบรัดหัวใจ (Cardiac Tamponade) และภาวะตกเลือดเฉียบพลัน';
   } else if (hasAorta || allVessels.has('vena_cava') || allVessels.has('pulmonary_vessel')) {
     primaryCauseTh = 'การเสียเลือดอย่างรวดเร็วจากการฉีกขาดของหลอดเลือดใหญ่ในช่องอก/ช่องท้อง (Massive Vascular Exsanguination)';
+  } else if (hasSeveredLimb) {
+    primaryCauseTh =
+      'ภาวะช็อกจากการเสียเลือดแดงใหญ่เฉียบพลันเนื่องจากอวัยวะรยางค์ถูกตัดขาดสมบูรณ์ (Traumatic Limb Amputation Hemorrhage)';
   } else if (hasBilateralLungs) {
     primaryCauseTh = 'ภาวะปอดแฟบทั้งสองข้างและเลือดคั่งในช่องอก (Bilateral Pneumohemothorax) ทำให้ขาดอากาศหายใจเฉียบพลัน';
   } else if (bloodLossPct >= 40) {
@@ -1276,6 +1379,7 @@ export function analyzeCumulativeTrauma(
         damagedVesselsTh,
         damagedBonesTh,
         boneTraumaMarks,
+        severedZonesTh,
         antemortemWoundCount,
         agonalOrPostmortemWoundCount,
         firstFatalWoundIndex,
@@ -1418,6 +1522,14 @@ export function renderCumulativeTraumaHTML(report: CumulativeTraumaReport): stri
         )}</div>`
       : '';
 
+  const severedHtml =
+    p.severedZonesTh && p.severedZonesTh.length > 0
+      ? `<div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:rgba(220,38,38,0.18);border:1px solid rgba(248,113,113,0.52);font-size:11.5px;color:#fecaca;line-height:1.45;">` +
+        `<strong style="color:#fca5a5;">⚠️ ตรวจพบการตัดขาดอวัยวะสมบูรณ์ (Dismemberment):</strong> ${escapeHtml(
+          p.severedZonesTh.join(' • ')
+        )}</div>`
+      : '';
+
   return (
     `<section class="cta-report-card" style="font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#f1f5f9;border:1px solid ${palette.border};border-radius:10px;padding:12px;max-width:100%;box-sizing:border-box;">` +
     // Header & Severity Badge
@@ -1429,6 +1541,7 @@ export function renderCumulativeTraumaHTML(report: CumulativeTraumaReport): stri
     `<span style="padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;color:${palette.accent};background:${palette.badgeBg};border:1px solid ${palette.border};white-space:nowrap;">` +
     `${escapeHtml(forensic.severityLabelTh)} · รอด ${forensic.survivalProbabilityPct}%</span>` +
     `</div>` +
+    severedHtml +
     // Blood Loss Bar
     `<div style="margin-bottom:10px;padding:8px 10px;background:rgba(15,23,42,0.85);border-radius:8px;border:1px solid rgba(148,163,184,0.15);">` +
     `<div style="display:flex;justify-content:space-between;font-size:11px;color:#cbd5e1;margin-bottom:4px;">` +
