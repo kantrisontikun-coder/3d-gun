@@ -156,6 +156,7 @@ export interface SeverExecutionResult {
   readonly cutPlanePoint: Vector3;
   readonly cutPlaneNormal: Vector3;
   readonly clippedOrgans: boolean;
+  readonly hiddenOrganMeshes: readonly AbstractMesh[];
   readonly affectedMeshCount: number;
 }
 
@@ -163,25 +164,31 @@ export interface SeverExecutionResult {
 // Biomechanical & Physics Constants
 // ============================================================================
 
-export const MIN_SEVER_COVERAGE_RATIO = 0.72;
+export const MIN_SEVER_COVERAGE_RATIO = 0.50;
 export const DEFAULT_GRAVITY_MPS2 = -9.81;
+export const MAX_SWING_FORCE_N = 1500;
 
 const MAX_PHYSICS_DT = 0.05;
-const FLOOR_RESTITUTION = 0.18;
+const FLOOR_RESTITUTION = 0.10;
 const PLANE_SPLIT_EPSILON = 1e-5;
 const REFERENCE_CHARACTER_HEIGHT_M = 1.62;
 const CROSS_SECTION_TEX_SIZE = 256;
 
-const DEFAULT_MIN_EDGE_ALIGN_COS = 0.78; // ~38.7 deg max pitch deviation
-const MACHETE_MIN_EDGE_ALIGN_COS = 0.84; // ~32.8 deg strict edge alignment for machete
-const MIN_TORSO_LEG_PLANE_ALIGN = 0.45;
-const MIN_ARM_PLANE_ALIGN = 0.50;
+const DEFAULT_MIN_EDGE_ALIGN_COS = 0.74; // ~42 deg max pitch deviation
+const MACHETE_MIN_EDGE_ALIGN_COS = 0.78; // ~38.7 deg edge alignment for machete
+const CHEF_KNIFE_MIN_EDGE_ALIGN_COS = 0.82; // ~34.9 deg strict alignment for light chef knife
+const MIN_TORSO_LEG_PLANE_ALIGN = 0.38;
+const MIN_ARM_PLANE_ALIGN = 0.42;
 
-interface WeaponForceThresholds {
+export interface WeaponSeverThresholds {
   readonly limbN: number | null;
   readonly neckN: number | null;
   readonly torsoN: number | null;
   readonly minEdgeAlignCos: number;
+  readonly maxPitchDeg: number;
+}
+
+interface WeaponForceThresholds extends WeaponSeverThresholds {
   readonly disallowReasonEn: string;
   readonly disallowReasonTh: string;
 }
@@ -192,6 +199,7 @@ const WEAPON_THRESHOLDS: Readonly<Record<SeverWeaponId, WeaponForceThresholds>> 
     neckN: null,
     torsoN: null,
     minEdgeAlignCos: 1.0,
+    maxPitchDeg: 0,
     disallowReasonEn: 'Utility box cutter blade is far too thin and short to sever bone or dismember.',
     disallowReasonTh: 'ใบมีดคัตเตอร์บางและสั้นเกินกว่าจะตัดผ่านกระดูกหรือตัดขาดอวัยวะได้',
   },
@@ -200,6 +208,7 @@ const WEAPON_THRESHOLDS: Readonly<Record<SeverWeaponId, WeaponForceThresholds>> 
     neckN: null,
     torsoN: null,
     minEdgeAlignCos: 1.0,
+    maxPitchDeg: 0,
     disallowReasonEn: 'Folding pocket knife lacks mass and blade length for dismemberment.',
     disallowReasonTh: 'มีดพับมีน้ำหนักและขนาดใบมีดน้อยเกินกว่าจะตัดขาดแขนขาหรือลำตัวได้',
   },
@@ -208,22 +217,25 @@ const WEAPON_THRESHOLDS: Readonly<Record<SeverWeaponId, WeaponForceThresholds>> 
     neckN: null,
     torsoN: null,
     minEdgeAlignCos: 1.0,
+    maxPitchDeg: 0,
     disallowReasonEn: 'Cylindrical ice pick has no cutting edge and cannot sever limbs or torso.',
     disallowReasonTh: 'เหล็กแหลมไม่มีคมตัดด้านข้าง จึงไม่สามารถตัดขาดอวัยวะได้',
   },
   chef_knife: {
-    limbN: null,
+    limbN: 1250,
     neckN: null,
     torsoN: null,
-    minEdgeAlignCos: 1.0,
-    disallowReasonEn: 'Chef knife blade is too light and thin to cleanly sever cortical long bones or spine.',
-    disallowReasonTh: 'มีดทำครัวมีน้ำหนักเบาและใบมีดบางเกินกว่าจะตัดผ่านกระดูกแขนขาหรือกระดูกสันหลังได้',
+    minEdgeAlignCos: CHEF_KNIFE_MIN_EDGE_ALIGN_COS,
+    maxPitchDeg: 34,
+    disallowReasonEn: 'Chef knife can only sever limbs at extreme force (>= 1250 N) and can never bisect a full torso.',
+    disallowReasonTh: 'มีดทำครัวสามารถตัดแขน-ขาได้เฉพาะแรงเหวี่ยงสูงสุด (≥ 1250 นิวตัน) และไม่สามารถตัดลำตัวขาดได้',
   },
   dagger: {
     limbN: null,
     neckN: null,
     torsoN: null,
     minEdgeAlignCos: 1.0,
+    maxPitchDeg: 0,
     disallowReasonEn: 'Narrow thrusting dagger lacks chopping momentum for dismemberment.',
     disallowReasonTh: 'มีดสั้นปลายแหลมออกแบบมาเพื่อการแทง ไม่มีโมเมนตัมพอสำหรับการตัดขาดอวัยวะ',
   },
@@ -232,42 +244,58 @@ const WEAPON_THRESHOLDS: Readonly<Record<SeverWeaponId, WeaponForceThresholds>> 
     neckN: null,
     torsoN: null,
     minEdgeAlignCos: 1.0,
+    maxPitchDeg: 0,
     disallowReasonEn: 'Tactical combat knife lacks sufficient blade mass for single-pass dismemberment.',
     disallowReasonTh: 'มีดต่อสู้มีน้ำหนักและช่วงฟันไม่เพียงพอสำหรับการตัดขาดกระดูกในครั้งเดียว',
   },
   machete: {
-    limbN: 780,
-    neckN: 860,
-    torsoN: 1150,
+    limbN: 580,
+    neckN: 580,
+    torsoN: 900,
     minEdgeAlignCos: MACHETE_MIN_EDGE_ALIGN_COS,
-    disallowReasonEn: 'Machete requires high swing force and sharp edge alignment to sever bone.',
-    disallowReasonTh: 'มีดพร้าต้องใช้แรงฟันสูงและแนวคมตรงเพื่อตัดผ่านกระดูกให้ขาด',
+    maxPitchDeg: 38,
+    disallowReasonEn: 'Machete requires sufficient swing force and sharp edge alignment to sever bone.',
+    disallowReasonTh: 'มีดพร้าต้องใช้แรงฟันและแนวคมที่เหมาะสมเพื่อตัดผ่านกระดูกให้ขาด',
   },
   meat_cleaver: {
-    limbN: 720,
-    neckN: 800,
-    torsoN: 1150,
+    limbN: 550,
+    neckN: 550,
+    torsoN: 850,
     minEdgeAlignCos: DEFAULT_MIN_EDGE_ALIGN_COS,
-    disallowReasonEn: 'Meat cleaver requires heavy downward chop momentum to sever cortical bone.',
-    disallowReasonTh: 'มีดปังตอต้องใช้แรงสับสูงมากพอจึงจะตัดผ่านกระดูกให้ขาดได้',
+    maxPitchDeg: 42,
+    disallowReasonEn: 'Meat cleaver requires sufficient downward chop momentum to sever cortical bone.',
+    disallowReasonTh: 'มีดปังตอต้องใช้แรงสับเพียงพอจึงจะตัดผ่านกระดูกให้ขาดได้',
   },
   hatchet: {
-    limbN: 720,
-    neckN: 800,
-    torsoN: 1150,
+    limbN: 550,
+    neckN: 550,
+    torsoN: 850,
     minEdgeAlignCos: DEFAULT_MIN_EDGE_ALIGN_COS,
-    disallowReasonEn: 'Camp hatchet requires high chop momentum to cleave cleanly through bone.',
-    disallowReasonTh: 'ขวานมือต้องใช้แรงสับสูงพอจึงจะผ่าผ่านกระดูกและข้อต่อให้ขาดได้',
+    maxPitchDeg: 42,
+    disallowReasonEn: 'Camp hatchet requires sufficient chop momentum to cleave cleanly through bone.',
+    disallowReasonTh: 'ขวานมือต้องใช้แรงสับเพียงพอจึงจะผ่าผ่านกระดูกและข้อต่อให้ขาดได้',
   },
   katana: {
-    limbN: 680,
-    neckN: 720,
-    torsoN: 950,
+    limbN: 520,
+    neckN: 520,
+    torsoN: 750,
     minEdgeAlignCos: DEFAULT_MIN_EDGE_ALIGN_COS,
+    maxPitchDeg: 42,
     disallowReasonEn: 'Katana requires high-velocity curved draw-cut force to bisect bone cleanly.',
     disallowReasonTh: 'ดาบคาตานะต้องใช้แรงฟันลากความเร็วสูงเพียงพอในการตัดผ่านกระดูกและลำตัว',
   },
 };
+
+export function getWeaponSeverThresholds(weaponId: SeverWeaponId): WeaponSeverThresholds {
+  const spec = WEAPON_THRESHOLDS[weaponId];
+  return {
+    limbN: spec.limbN,
+    neckN: spec.neckN,
+    torsoN: spec.torsoN,
+    minEdgeAlignCos: spec.minEdgeAlignCos,
+    maxPitchDeg: spec.maxPitchDeg,
+  };
+}
 
 const EXPECTED_SECTION_WIDTH_M: Readonly<Record<SeverSubRegion, number>> = {
   upper_arm: 0.095,
@@ -341,6 +369,7 @@ interface ActiveStumpRecord {
   readonly stumpOutwardNormal: Vector3;
   readonly arterialSpurtPoints: ArterialSpurtPoint[];
   readonly stumpCapMesh: Mesh;
+  readonly extraStumpCapMeshes: readonly Mesh[];
   detachedWithParent: boolean;
 }
 
@@ -349,12 +378,15 @@ interface SeveredRigidBodyPart {
   readonly subRegion: SeverSubRegion;
   readonly root: TransformNode;
   readonly meshes: Mesh[];
-  readonly capMesh: Mesh;
+  readonly capMesh: Mesh | null;
   readonly velocity: Vector3;
   readonly angularVelocity: Vector3;
-  readonly localCorners: readonly Vector3[];
-  readonly halfThickness: number;
+  readonly hullPoints: readonly Vector3[];
+  readonly inertiaR2: number;
+  readonly flatRestHeight: number;
+  readonly toppleBiasAxis: Vector3;
   hasHitFloor: boolean;
+  hasBodyImpactBlood: boolean;
   settled: boolean;
   settleTimer: number;
 }
@@ -362,6 +394,11 @@ interface SeveredRigidBodyPart {
 interface ClippedMaterialRecord {
   readonly material: Material;
   readonly previousClipPlane: Plane | null;
+}
+
+interface HiddenOrganSnapshot {
+  readonly mesh: AbstractMesh;
+  readonly wasVisible: boolean;
 }
 
 interface VesselSpec {
@@ -770,6 +807,54 @@ export function evaluateSeverEligibility(params: SeverCheckParams): SeverEligibi
 // ============================================================================
 // Zone Spatial Region & Canonical Sever Normal Helpers
 // ============================================================================
+
+/**
+ * Anatomical torso-core half-width in normalized 1.62m height coordinates.
+ * Cleanly separates the waist/ribcage/pelvis core from A-pose hanging forearms/hands
+ * on both `character.glb` and `lynae.glb` without clipping hip/skirt geometry.
+ */
+function torsoCoreHalfWidth162(y162: number): number {
+  if (y162 >= 1.22) return 0.150;
+  if (y162 >= 1.02) return 0.180;
+  if (y162 >= 0.94) return 0.190;
+  if (y162 >= 0.84) return 0.222;
+  return 0.235;
+}
+
+/**
+ * Returns true if a world-space point belongs to an A-pose hanging arm/forearm/hand/sleeve
+ * outside the anatomical torso core. During `torso_waist` bisection, these vertices stay
+ * 100% attached to the falling upper torso and NEVER get sliced at wrist height.
+ */
+function isPointInTorsoArmEnvelope(point: Vector3, bounds: ModelWorldBounds): boolean {
+  const { minY, height, scale, centerX } = getBoundsMetrics(bounds);
+  const y162 = ((point.y - minY) / height) * REFERENCE_CHARACTER_HEIGHT_M;
+  if (y162 < 0.60) return false;
+  const absX162 = Math.abs((point.x - centerX) / scale);
+  return absX162 > torsoCoreHalfWidth162(y162);
+}
+
+/**
+ * Identifies hair, face, and cranial accessory meshes anatomically anchored solely to the head.
+ * During `torso_waist` or `neck_head` severing, these fall intact with the upper body/head
+ * instead of being sliced in half and leaving floating hair tips behind the back.
+ */
+function isHeadOrHairMesh(mesh: AbstractMesh): boolean {
+  const meta = mesh.metadata as { surfaceType?: string; layerCategory?: string } | null;
+  if (meta?.surfaceType === 'hair' || meta?.layerCategory === 'hair' || meta?.layerCategory === 'face') {
+    return true;
+  }
+  const combined = `${mesh.name} ${mesh.material?.name ?? ''}`.toLowerCase();
+  return (
+    combined.includes('hair') ||
+    combined.includes('bang') ||
+    combined.includes('earring') ||
+    combined.includes('face') ||
+    combined.includes('facial') ||
+    combined.includes('eye') ||
+    combined.includes('mouth')
+  );
+}
 
 /**
  * Checks whether a world-space triangle centroid lies strictly inside a limb's
@@ -1286,17 +1371,17 @@ function buildCrossSectionMaterial(
 ): PBRMaterial {
   const mat = new PBRMaterial(`dismember_cap_mat_${profile}`, scene);
   mat.albedoTexture = texture;
-  mat.albedoColor = new Color3(1.0, 0.96, 0.96);
+  mat.albedoColor = new Color3(0.92, 0.85, 0.85);
   mat.metallic = 0.0;
-  mat.roughness = 0.24;
+  mat.roughness = 0.30;
   mat.clearCoat.isEnabled = true;
-  mat.clearCoat.intensity = 0.92;
-  mat.clearCoat.roughness = 0.10;
-  // Subtle deep-red emissive ensures cross-sections NEVER render black under shadows or dark themes
+  mat.clearCoat.intensity = 0.32;
+  mat.clearCoat.roughness = 0.26;
+  // Subtle dark-red emissive keeps deep anatomical tissue legible in shadows without turning into a glowing pink plate
   mat.emissiveTexture = texture;
-  mat.emissiveColor = new Color3(0.24, 0.04, 0.05);
+  mat.emissiveColor = new Color3(0.14, 0.018, 0.022);
   mat.backFaceCulling = false;
-  mat.environmentIntensity = 1.1;
+  mat.environmentIntensity = 0.65;
   return mat;
 }
 
@@ -1368,14 +1453,55 @@ function pushClipVertex(builder: MeshSideBuilder, v: ClipVertex): number {
   return idx;
 }
 
+function pushTriangleChecked(
+  builder: MeshSideBuilder,
+  a: ClipVertex,
+  b: ClipVertex,
+  c: ClipVertex
+): void {
+  const e1x = b.px - a.px;
+  const e1y = b.py - a.py;
+  const e1z = b.pz - a.pz;
+  const e2x = c.px - a.px;
+  const e2y = c.py - a.py;
+  const e2z = c.pz - a.pz;
+  const cx = e1y * e2z - e1z * e2y;
+  const cy = e1z * e2x - e1x * e2z;
+  const cz = e1x * e2y - e1y * e2x;
+  const areaSq = cx * cx + cy * cy + cz * cz;
+  if (!Number.isFinite(areaSq) || areaSq < 1e-14) return;
+  const i0 = pushClipVertex(builder, a);
+  const i1 = pushClipVertex(builder, b);
+  const i2 = pushClipVertex(builder, c);
+  builder.indices.push(i0, i1, i2);
+}
+
+function appendUniquePolyVertex(poly: ClipVertex[], v: ClipVertex): void {
+  if (poly.length > 0) {
+    const prev = poly[poly.length - 1];
+    const dx = v.px - prev.px;
+    const dy = v.py - prev.py;
+    const dz = v.pz - prev.pz;
+    if (dx * dx + dy * dy + dz * dz < 1e-12) return;
+  }
+  poly.push(v);
+}
+
 function emitPolygonToBuilder(builder: MeshSideBuilder, poly: readonly ClipVertex[]): void {
-  if (poly.length < 3) return;
-  const i0 = pushClipVertex(builder, poly[0]);
-  let prev = pushClipVertex(builder, poly[1]);
-  for (let i = 2; i < poly.length; i++) {
-    const cur = pushClipVertex(builder, poly[i]);
-    builder.indices.push(i0, prev, cur);
-    prev = cur;
+  let len = poly.length;
+  if (len >= 3) {
+    const first = poly[0];
+    const last = poly[len - 1];
+    const dx = last.px - first.px;
+    const dy = last.py - first.py;
+    const dz = last.pz - first.pz;
+    if (dx * dx + dy * dy + dz * dz < 1e-12) {
+      len--;
+    }
+  }
+  if (len < 3) return;
+  for (let i = 2; i < len; i++) {
+    pushTriangleChecked(builder, poly[0], poly[i - 1], poly[i]);
   }
 }
 
@@ -1461,8 +1587,8 @@ function clipTriangleAcrossPlane(
     const aStanding = da <= PLANE_SPLIT_EPSILON;
     const aSevered = da >= -PLANE_SPLIT_EPSILON;
 
-    if (aStanding) standingPoly.push(va);
-    if (aSevered) severedPoly.push(va);
+    if (aStanding) appendUniquePolyVertex(standingPoly, va);
+    if (aSevered) appendUniquePolyVertex(severedPoly, va);
 
     // Record vertices that lie directly on the cut plane
     if (Math.abs(da) <= PLANE_SPLIT_EPSILON) {
@@ -1474,8 +1600,8 @@ function clipTriangleAcrossPlane(
       const denom = da - db;
       const t = Math.abs(denom) > 1e-10 ? clamp01(da / denom) : 0.5;
       const inter = lerpClipVertex(va, vb, t);
-      standingPoly.push(inter);
-      severedPoly.push(inter);
+      appendUniquePolyVertex(standingPoly, inter);
+      appendUniquePolyVertex(severedPoly, inter);
       capBoundaryOut.push(new Vector3(inter.px, inter.py, inter.pz));
     }
   }
@@ -1638,9 +1764,297 @@ function buildWorldClipVertex(
   };
 }
 
+function copyTriangleFromBuilder(
+  src: MeshSideBuilder,
+  triIndex: number,
+  dst: MeshSideBuilder
+): void {
+  const b = triIndex * 3;
+  const i0 = src.indices[b];
+  const i1 = src.indices[b + 1];
+  const i2 = src.indices[b + 2];
+  const triVerts: readonly [number, number, number] = [i0, i1, i2];
+  const outIdx: [number, number, number] = [0, 0, 0];
+
+  for (let k = 0; k < 3; k++) {
+    const vi = triVerts[k];
+    const newVi = dst.vertexCount++;
+    outIdx[k] = newVi;
+    const p3 = vi * 3;
+    dst.positions.push(src.positions[p3], src.positions[p3 + 1], src.positions[p3 + 2]);
+    dst.normals.push(src.normals[p3], src.normals[p3 + 1], src.normals[p3 + 2]);
+    if (dst.uvs && src.uvs) {
+      const u2 = vi * 2;
+      dst.uvs.push(src.uvs[u2], src.uvs[u2 + 1]);
+    }
+    if (dst.uvs2 && src.uvs2) {
+      const u2 = vi * 2;
+      dst.uvs2.push(src.uvs2[u2], src.uvs2[u2 + 1]);
+    }
+    if (dst.colors && src.colors) {
+      const c4 = vi * 4;
+      dst.colors.push(src.colors[c4], src.colors[c4 + 1], src.colors[c4 + 2], src.colors[c4 + 3]);
+    }
+    if (dst.tangents && src.tangents) {
+      const t4 = vi * 4;
+      dst.tangents.push(
+        src.tangents[t4],
+        src.tangents[t4 + 1],
+        src.tangents[t4 + 2],
+        src.tangents[t4 + 3]
+      );
+    }
+  }
+
+  dst.indices.push(outIdx[0], outIdx[1], outIdx[2]);
+}
+
+/**
+ * Connected-component gravity detachment pass on `standingBuilder`.
+ * Groups triangles via quantized 3D spatial vertex welding (2 mm grid, handles UV seams)
+ * and ensures ONLY geometry physically anchored to the standing lower body/pelvis/legs/feet
+ * (or proximal torso for limb cuts) remains standing. Any floating detached hand/forearm/hair
+ * island is transferred to `severedBuilder` or spawned as its own independent falling piece.
+ */
+function reclaimFloatingStandingComponents(
+  standingBuilder: MeshSideBuilder,
+  severedBuilder: MeshSideBuilder,
+  zone: SeverableZoneId,
+  planePoint: Vector3,
+  severedNormal: Vector3,
+  bounds: ModelWorldBounds
+): {
+  readonly standingBuilder: MeshSideBuilder;
+  readonly extraDetachedBuilders: MeshSideBuilder[];
+} {
+  const triCount = Math.floor(standingBuilder.indices.length / 3);
+  if (triCount <= 0) {
+    return { standingBuilder, extraDetachedBuilders: [] };
+  }
+
+  const { minY, height, scale, centerX } = getBoundsMetrics(bounds);
+  const cutY162 = ((planePoint.y - minY) / height) * REFERENCE_CHARACTER_HEIGHT_M;
+  const cutAbsX162 = Math.abs((planePoint.x - centerX) / scale);
+  const invWeld = 1 / Math.max(0.001, 0.0022 * scale);
+
+  const parent = new Int32Array(triCount);
+  for (let t = 0; t < triCount; t++) parent[t] = t;
+
+  const find = (x: number): number => {
+    let r = x;
+    while (parent[r] !== r) r = parent[r];
+    let cur = x;
+    while (parent[cur] !== r) {
+      const nxt = parent[cur];
+      parent[cur] = r;
+      cur = nxt;
+    }
+    return r;
+  };
+
+  const union = (a: number, b: number): void => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+
+  const cellToTri = new Map<string, number>();
+  const pos = standingBuilder.positions;
+  const inds = standingBuilder.indices;
+
+  for (let t = 0; t < triCount; t++) {
+    const b = t * 3;
+    for (let k = 0; k < 3; k++) {
+      const p3 = inds[b + k] * 3;
+      const qx = Math.round(pos[p3] * invWeld);
+      const qy = Math.round(pos[p3 + 1] * invWeld);
+      const qz = Math.round(pos[p3 + 2] * invWeld);
+      const key = `${qx},${qy},${qz}`;
+      const prev = cellToTri.get(key);
+      if (prev === undefined) {
+        cellToTri.set(key, t);
+      } else {
+        union(t, prev);
+      }
+    }
+  }
+
+  interface ComponentInfo {
+    readonly tris: number[];
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+    minZ: number;
+    maxZ: number;
+    minAbsX162: number;
+    maxAbsX162: number;
+    maxSignedDist: number;
+  }
+
+  const comps = new Map<number, ComponentInfo>();
+  const pnx = severedNormal.x;
+  const pny = severedNormal.y;
+  const pnz = severedNormal.z;
+  const ppx = planePoint.x;
+  const ppy = planePoint.y;
+  const ppz = planePoint.z;
+
+  for (let t = 0; t < triCount; t++) {
+    const root = find(t);
+    let comp = comps.get(root);
+    if (!comp) {
+      comp = {
+        tris: [],
+        minX: Infinity,
+        maxX: -Infinity,
+        minY: Infinity,
+        maxY: -Infinity,
+        minZ: Infinity,
+        maxZ: -Infinity,
+        minAbsX162: Infinity,
+        maxAbsX162: 0,
+        maxSignedDist: -Infinity,
+      };
+      comps.set(root, comp);
+    }
+    comp.tris.push(t);
+    const b = t * 3;
+    for (let k = 0; k < 3; k++) {
+      const p3 = inds[b + k] * 3;
+      const x = pos[p3];
+      const y = pos[p3 + 1];
+      const z = pos[p3 + 2];
+      if (x < comp.minX) comp.minX = x;
+      if (x > comp.maxX) comp.maxX = x;
+      if (y < comp.minY) comp.minY = y;
+      if (y > comp.maxY) comp.maxY = y;
+      if (z < comp.minZ) comp.minZ = z;
+      if (z > comp.maxZ) comp.maxZ = z;
+      const absX = Math.abs((x - centerX) / scale);
+      if (absX < comp.minAbsX162) comp.minAbsX162 = absX;
+      if (absX > comp.maxAbsX162) comp.maxAbsX162 = absX;
+      const sd = (x - ppx) * pnx + (y - ppy) * pny + (z - ppz) * pnz;
+      if (sd > comp.maxSignedDist) comp.maxSignedDist = sd;
+    }
+  }
+
+  const unanchoredComps: ComponentInfo[] = [];
+  const anchoredComps: ComponentInfo[] = [];
+
+  for (const comp of comps.values()) {
+    const compMinY162 = ((comp.minY - minY) / height) * REFERENCE_CHARACTER_HEIGHT_M;
+    const compMaxY162 = ((comp.maxY - minY) / height) * REFERENCE_CHARACTER_HEIGHT_M;
+    let isAnchored = true;
+
+    if (zone === 'torso_waist') {
+      // ONLY geometry anchored to lower pelvis/hips/legs/feet stays standing
+      const reachesLowerLegs = compMinY162 < 0.62 && comp.minAbsX162 <= 0.23;
+      const insideLowerPelvisCore =
+        comp.maxAbsX162 <= 0.225 &&
+        compMinY162 < cutY162 - 0.015 &&
+        comp.maxSignedDist <= 0.025 * scale;
+      isAnchored = reachesLowerLegs || insideLowerPelvisCore;
+    } else if (zone === 'neck_head') {
+      const isFloatingHeadPiece = compMinY162 >= cutY162 - 0.01 && comp.maxAbsX162 <= 0.14;
+      isAnchored = !isFloatingHeadPiece;
+    } else if (zone === 'right_arm' || zone === 'left_arm') {
+      const sideSign = zone === 'right_arm' ? 1 : -1;
+      const compCenterX162 = (((comp.minX + comp.maxX) * 0.5) - centerX) / scale;
+      const onCutArmSide = compCenterX162 * sideSign > 0.12;
+      if (onCutArmSide && compMinY162 >= 0.56) {
+        const reachesProximalBody =
+          comp.minAbsX162 < cutAbsX162 - 0.012 || comp.minAbsX162 <= 0.165;
+        isAnchored = reachesProximalBody;
+      }
+    } else if (zone === 'right_leg' || zone === 'left_leg') {
+      const sideSign = zone === 'right_leg' ? 1 : -1;
+      const compCenterX162 = (((comp.minX + comp.maxX) * 0.5) - centerX) / scale;
+      const onCutLegSide = compCenterX162 * sideSign > -0.005;
+      if (onCutLegSide && compMaxY162 < cutY162 + 0.015) {
+        isAnchored = false;
+      }
+    }
+
+    if (isAnchored) anchoredComps.push(comp);
+    else unanchoredComps.push(comp);
+  }
+
+  if (unanchoredComps.length === 0) {
+    return { standingBuilder, extraDetachedBuilders: [] };
+  }
+
+  // Compute primary severed chunk center to decide whether limb islands join severedBuilder or fall independently
+  let sevCx = planePoint.x;
+  let sevCy = planePoint.y;
+  let sevCz = planePoint.z;
+  if (severedBuilder.vertexCount > 0) {
+    let sx = 0;
+    let sy = 0;
+    let sz = 0;
+    for (let i = 0; i < severedBuilder.vertexCount; i++) {
+      const i3 = i * 3;
+      sx += severedBuilder.positions[i3];
+      sy += severedBuilder.positions[i3 + 1];
+      sz += severedBuilder.positions[i3 + 2];
+    }
+    sevCx = sx / severedBuilder.vertexCount;
+    sevCy = sy / severedBuilder.vertexCount;
+    sevCz = sz / severedBuilder.vertexCount;
+  }
+
+  const extraDetachedBuilders: MeshSideBuilder[] = [];
+  const isLimbZone =
+    zone === 'left_arm' || zone === 'right_arm' || zone === 'left_leg' || zone === 'right_leg';
+
+  for (const comp of unanchoredComps) {
+    const cx = (comp.minX + comp.maxX) * 0.5;
+    const cy = (comp.minY + comp.maxY) * 0.5;
+    const cz = (comp.minZ + comp.maxZ) * 0.5;
+    const distToSevered = Math.hypot(cx - sevCx, cy - sevCy, cz - sevCz);
+
+    if (isLimbZone && comp.tris.length >= 6 && distToSevered > 0.14 * scale) {
+      // Truly separate detached distal island -> falls with gravity as its own piece
+      const islandBuilder = createSideBuilder(
+        standingBuilder.uvs !== null,
+        standingBuilder.uvs2 !== null,
+        standingBuilder.colors !== null,
+        standingBuilder.tangents !== null
+      );
+      for (const ti of comp.tris) {
+        copyTriangleFromBuilder(standingBuilder, ti, islandBuilder);
+      }
+      if (islandBuilder.indices.length >= 3) {
+        extraDetachedBuilders.push(islandBuilder);
+      }
+    } else {
+      // Attached to the falling upper body / severed limb (e.g. hanging hands/arms/gloves/hair)
+      for (const ti of comp.tris) {
+        copyTriangleFromBuilder(standingBuilder, ti, severedBuilder);
+      }
+    }
+  }
+
+  // Rebuild compacted standingBuilder strictly from anchored components
+  const cleanStanding = createSideBuilder(
+    standingBuilder.uvs !== null,
+    standingBuilder.uvs2 !== null,
+    standingBuilder.colors !== null,
+    standingBuilder.tangents !== null
+  );
+  for (const comp of anchoredComps) {
+    for (const ti of comp.tris) {
+      copyTriangleFromBuilder(standingBuilder, ti, cleanStanding);
+    }
+  }
+
+  return { standingBuilder: cleanStanding, extraDetachedBuilders };
+}
+
 interface MeshSplitOutput {
   readonly standingBuilder: MeshSideBuilder;
   readonly severedBuilder: MeshSideBuilder;
+  readonly extraDetachedBuilders: readonly MeshSideBuilder[];
   readonly capBoundaryPoints: Vector3[];
   readonly hadAnySeveredTriangles: boolean;
   readonly hadAnyStandingTriangles: boolean;
@@ -1704,7 +2118,7 @@ function splitMeshByZoneAndPlane(
     }
   }
 
-  const standingBuilder = createSideBuilder(
+  let standingBuilder = createSideBuilder(
     Boolean(uvData),
     Boolean(uv2Data),
     Boolean(colorData),
@@ -1752,6 +2166,8 @@ function splitMeshByZoneAndPlane(
   const centroid = new Vector3();
   const isLimbZone =
     zone === 'left_arm' || zone === 'right_arm' || zone === 'left_leg' || zone === 'right_leg';
+  const headOrHairAttached = (zone === 'torso_waist' || zone === 'neck_head') && isHeadOrHairMesh(sourceMesh);
+  const { minY, height, scale, centerX } = getBoundsMetrics(bounds);
 
   for (let t = 0; t < triCount; t++) {
     const base = t * 3;
@@ -1796,20 +2212,39 @@ function splitMeshByZoneAndPlane(
       }
     }
 
-    // Zone-Bounded Triangle Guard: keep non-limb triangles 100% untouched on standing side
-    if (isLimbZone) {
-      centroid.set(
-        (v0.px + v1.px + v2.px) / 3,
-        (v0.py + v1.py + v2.py) / 3,
-        (v0.pz + v1.pz + v2.pz) / 3
-      );
-      if (!isPointInZoneRegion(centroid, zone, bounds, planePoint)) {
-        const b0 = pushClipVertex(standingBuilder, v0);
-        const b1 = pushClipVertex(standingBuilder, v1);
-        const b2 = pushClipVertex(standingBuilder, v2);
-        standingBuilder.indices.push(b0, b1, b2);
+    // Head/Hair meshes fall intact with the upper torso/head (NEVER sliced leaving floating hair tips)
+    if (headOrHairAttached) {
+      pushTriangleChecked(severedBuilder, v0, v1, v2);
+      continue;
+    }
+
+    centroid.set(
+      (v0.px + v1.px + v2.px) / 3,
+      (v0.py + v1.py + v2.py) / 3,
+      (v0.pz + v1.pz + v2.pz) / 3
+    );
+
+    // Torso-Scoped Plane Guard: exclude A-pose hanging outer arms/hands from waist slicing so
+    // they stay 100% attached to the falling upper torso and NEVER float or pollute the waist cap!
+    if (zone === 'torso_waist' && isPointInTorsoArmEnvelope(centroid, bounds)) {
+      pushTriangleChecked(severedBuilder, v0, v1, v2);
+      continue;
+    }
+
+    // Neck-Scoped Plane Guard: keep shoulders & arms untouched on standing torso during decapitation
+    if (zone === 'neck_head') {
+      const cy162 = ((centroid.y - minY) / height) * REFERENCE_CHARACTER_HEIGHT_M;
+      const cabsX162 = Math.abs((centroid.x - centerX) / scale);
+      if (cabsX162 > 0.125 && cy162 < 1.38) {
+        pushTriangleChecked(standingBuilder, v0, v1, v2);
         continue;
       }
+    }
+
+    // Limb Zone-Bounded Triangle Guard: keep non-limb triangles 100% untouched on standing side
+    if (isLimbZone && !isPointInZoneRegion(centroid, zone, bounds, planePoint)) {
+      pushTriangleChecked(standingBuilder, v0, v1, v2);
+      continue;
     }
 
     const d0 = (v0.px - ppx) * pnx + (v0.py - ppy) * pny + (v0.pz - ppz) * pnz;
@@ -1821,18 +2256,12 @@ function splitMeshByZoneAndPlane(
     const s2 = d2 > PLANE_SPLIT_EPSILON ? 1 : d2 < -PLANE_SPLIT_EPSILON ? -1 : 0;
 
     if (s0 <= 0 && s1 <= 0 && s2 <= 0) {
-      const b0 = pushClipVertex(standingBuilder, v0);
-      const b1 = pushClipVertex(standingBuilder, v1);
-      const b2 = pushClipVertex(standingBuilder, v2);
-      standingBuilder.indices.push(b0, b1, b2);
+      pushTriangleChecked(standingBuilder, v0, v1, v2);
       if (s0 === 0) capBoundaryPoints.push(new Vector3(v0.px, v0.py, v0.pz));
       if (s1 === 0) capBoundaryPoints.push(new Vector3(v1.px, v1.py, v1.pz));
       if (s2 === 0) capBoundaryPoints.push(new Vector3(v2.px, v2.py, v2.pz));
     } else if (s0 >= 0 && s1 >= 0 && s2 >= 0) {
-      const b0 = pushClipVertex(severedBuilder, v0);
-      const b1 = pushClipVertex(severedBuilder, v1);
-      const b2 = pushClipVertex(severedBuilder, v2);
-      severedBuilder.indices.push(b0, b1, b2);
+      pushTriangleChecked(severedBuilder, v0, v1, v2);
       if (s0 === 0) capBoundaryPoints.push(new Vector3(v0.px, v0.py, v0.pz));
       if (s1 === 0) capBoundaryPoints.push(new Vector3(v1.px, v1.py, v1.pz));
       if (s2 === 0) capBoundaryPoints.push(new Vector3(v2.px, v2.py, v2.pz));
@@ -1851,11 +2280,27 @@ function splitMeshByZoneAndPlane(
     }
   }
 
+  // Connected-component gravity detachment: guarantee ZERO unanchored floating fragments on standing side
+  let extraDetachedBuilders: MeshSideBuilder[] = [];
+  if (standingBuilder.indices.length >= 3 && (severedBuilder.indices.length >= 3 || zone === 'torso_waist')) {
+    const reclaimed = reclaimFloatingStandingComponents(
+      standingBuilder,
+      severedBuilder,
+      zone,
+      planePoint,
+      severedNormal,
+      bounds
+    );
+    standingBuilder = reclaimed.standingBuilder;
+    extraDetachedBuilders = reclaimed.extraDetachedBuilders;
+  }
+
   return {
     standingBuilder,
     severedBuilder,
+    extraDetachedBuilders,
     capBoundaryPoints,
-    hadAnySeveredTriangles: severedBuilder.indices.length >= 3,
+    hadAnySeveredTriangles: severedBuilder.indices.length >= 3 || extraDetachedBuilders.length > 0,
     hadAnyStandingTriangles: standingBuilder.indices.length >= 3,
   };
 }
@@ -1944,43 +2389,12 @@ function buildMeshFromSideBuilder(
 }
 
 // ============================================================================
-// 2D Convex Hull & Anatomical Cross-Section Cap Mesh Builder
+// Per-Island Spatial Clustering & 3D Organic Anatomical Cross-Section Cap Builder
 // ============================================================================
 
 interface Point2D {
   readonly u: number;
   readonly v: number;
-}
-
-function cross2D(o: Point2D, a: Point2D, b: Point2D): number {
-  return (a.u - o.u) * (b.v - o.v) - (a.v - o.v) * (b.u - o.u);
-}
-
-/** Andrew's monotone chain 2D convex hull (CCW order, O(N log N)). */
-function computeConvexHull2D(points: readonly Point2D[]): Point2D[] {
-  if (points.length <= 3) return [...points];
-
-  const sorted = [...points].sort((a, b) => (a.u !== b.u ? a.u - b.u : a.v - b.v));
-  const lower: Point2D[] = [];
-  for (const p of sorted) {
-    while (lower.length >= 2 && cross2D(lower[lower.length - 2], lower[lower.length - 1], p) <= 1e-10) {
-      lower.pop();
-    }
-    lower.push(p);
-  }
-
-  const upper: Point2D[] = [];
-  for (let i = sorted.length - 1; i >= 0; i--) {
-    const p = sorted[i];
-    while (upper.length >= 2 && cross2D(upper[upper.length - 2], upper[upper.length - 1], p) <= 1e-10) {
-      upper.pop();
-    }
-    upper.push(p);
-  }
-
-  lower.pop();
-  upper.pop();
-  return lower.concat(upper);
 }
 
 interface CapFrame {
@@ -1993,131 +2407,252 @@ interface CapFrame {
   readonly radiusV: number;
 }
 
+const MAX_CAP_RADII_162: Readonly<Record<SeverSubRegion, { readonly maxU: number; readonly maxV: number }>> = {
+  torso_waist: { maxU: 0.145, maxV: 0.105 },
+  neck_head: { maxU: 0.062, maxV: 0.062 },
+  upper_arm: { maxU: 0.056, maxV: 0.056 },
+  forearm: { maxU: 0.046, maxV: 0.046 },
+  thigh: { maxU: 0.088, maxV: 0.088 },
+  shin: { maxU: 0.062, maxV: 0.062 },
+  none: { maxU: 0.10, maxV: 0.08 },
+};
+
 /**
- * Builds an anatomically oriented 2D plane basis `(uAxis, vAxis)` and computes the clean
- * projected hull/ellipse of the cut boundary vertices on the cut plane.
+ * Spatial-grid BFS clustering of cut-plane intersection points with `clusterRadius <= 5 cm`
+ * so separated anatomical contours (e.g. waist vs arm, or two limbs) NEVER merge into one
+ * giant cap bridging across empty air.
  */
-function buildCrossSectionFrame(
-  boundaryPoints: readonly Vector3[],
+function clusterBoundaryPointsByProximity(
+  points: readonly Vector3[],
+  clusterRadius: number
+): Vector3[][] {
+  const n = points.length;
+  if (n === 0) return [];
+
+  const r = Math.max(0.015, clusterRadius);
+  const rSq = r * r;
+  const invCell = 1 / r;
+
+  const grid = new Map<string, number[]>();
+  const keysX = new Int32Array(n);
+  const keysY = new Int32Array(n);
+  const keysZ = new Int32Array(n);
+
+  for (let i = 0; i < n; i++) {
+    const p = points[i];
+    const gx = Math.floor(p.x * invCell);
+    const gy = Math.floor(p.y * invCell);
+    const gz = Math.floor(p.z * invCell);
+    keysX[i] = gx;
+    keysY[i] = gy;
+    keysZ[i] = gz;
+    const key = `${gx},${gy},${gz}`;
+    let bucket = grid.get(key);
+    if (!bucket) {
+      bucket = [];
+      grid.set(key, bucket);
+    }
+    bucket.push(i);
+  }
+
+  const visited = new Uint8Array(n);
+  const clusters: Vector3[][] = [];
+  const queue: number[] = [];
+
+  for (let start = 0; start < n; start++) {
+    if (visited[start]) continue;
+    visited[start] = 1;
+    queue.length = 0;
+    queue.push(start);
+    const cluster: Vector3[] = [];
+
+    for (let head = 0; head < queue.length; head++) {
+      const idx = queue[head];
+      const p = points[idx];
+      cluster.push(p);
+
+      const gx = keysX[idx];
+      const gy = keysY[idx];
+      const gz = keysZ[idx];
+
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            const bucket = grid.get(`${gx + dx},${gy + dy},${gz + dz}`);
+            if (!bucket) continue;
+            for (let b = 0; b < bucket.length; b++) {
+              const cand = bucket[b];
+              if (visited[cand]) continue;
+              const q = points[cand];
+              const ddx = p.x - q.x;
+              const ddy = p.y - q.y;
+              const ddz = p.z - q.z;
+              if (ddx * ddx + ddy * ddy + ddz * ddz <= rSq) {
+                visited[cand] = 1;
+                queue.push(cand);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    clusters.push(cluster);
+  }
+
+  return clusters;
+}
+
+/**
+ * Fits a tight, skin-inset anatomical cross-section contour for a single spatial island
+ * of cut-boundary vertices (32-sector percentile radial contour inset ~1.5 mm inside the skin rim).
+ */
+function buildSingleIslandCapFrame(
+  clusterPoints: readonly Vector3[],
   fallbackCenter: Vector3,
-  severedNormal: Vector3,
+  uAxis: Vector3,
+  vAxis: Vector3,
+  n: Vector3,
   subRegion: SeverSubRegion,
   scale: number
 ): CapFrame {
-  const n = severedNormal.clone().normalize();
-
-  // Align vAxis with anatomical anterior (+Z) projected onto the cut plane so spine sits at -v
-  const anteriorRef = Math.abs(Vector3.Dot(n, Vector3.Forward())) < 0.92 ? Vector3.Forward() : Vector3.Up();
-  const vAxis = anteriorRef.subtract(n.scale(Vector3.Dot(anteriorRef, n))).normalize();
-  const uAxis = Vector3.Cross(vAxis, n).normalize();
-
-  // Filter valid boundary points and reject extreme loose-cloth outliers (>2.6σ from median radius)
-  const validPts: Vector3[] = [];
-  for (const p of boundaryPoints) {
-    if (isFiniteVec3(p)) validPts.push(p);
-  }
+  const maxSpec = MAX_CAP_RADII_162[subRegion];
+  const maxAllowedU = maxSpec.maxU * scale;
+  const maxAllowedV = maxSpec.maxV * scale;
+  const defaultRU = Math.min(maxAllowedU, EXPECTED_SECTION_WIDTH_M[subRegion] * 0.42 * scale);
+  const defaultRV = Math.min(maxAllowedV, defaultRU * 0.84);
+  const skinInsetM = 0.0016 * scale; // ~1.6 mm radial inset so red cap NEVER protrudes past skin rim
 
   let centerWorld = fallbackCenter.clone();
-  let hull2D: Point2D[] = [];
-  let radiusU = EXPECTED_SECTION_WIDTH_M[subRegion] * 0.45 * scale;
-  let radiusV = radiusU * 0.85;
+  let radiusU = defaultRU;
+  let radiusV = defaultRV;
+  const contour: Point2D[] = [];
 
-  if (validPts.length >= 3) {
+  if (clusterPoints.length >= 4) {
+    // Compute robust trimmed centroid of the island on the cut plane
     let sx = 0;
     let sy = 0;
     let sz = 0;
-    for (const p of validPts) {
+    for (const p of clusterPoints) {
       sx += p.x;
       sy += p.y;
       sz += p.z;
     }
-    const meanPt = new Vector3(sx / validPts.length, sy / validPts.length, sz / validPts.length);
+    const meanPt = new Vector3(
+      sx / clusterPoints.length,
+      sy / clusterPoints.length,
+      sz / clusterPoints.length
+    );
 
-    // Project onto cut plane & filter radial outliers
-    const projected: { u: number; v: number; r: number }[] = [];
-    let meanR = 0;
-    for (const p of validPts) {
+    const rawU: number[] = [];
+    const rawV: number[] = [];
+    for (const p of clusterPoints) {
       const dx = p.x - meanPt.x;
       const dy = p.y - meanPt.y;
       const dz = p.z - meanPt.z;
-      const u = dx * uAxis.x + dy * uAxis.y + dz * uAxis.z;
-      const v = dx * vAxis.x + dy * vAxis.y + dz * vAxis.z;
+      rawU.push(dx * uAxis.x + dy * uAxis.y + dz * uAxis.z);
+      rawV.push(dx * vAxis.x + dy * vAxis.y + dz * vAxis.z);
+    }
+
+    // Center using bounding midpoint of robust 10th..90th percentile along u and v
+    const sortedU = [...rawU].sort((a, b) => a - b);
+    const sortedV = [...rawV].sort((a, b) => a - b);
+    const loIdx = Math.floor(sortedU.length * 0.08);
+    const hiIdx = Math.min(sortedU.length - 1, Math.floor(sortedU.length * 0.92));
+    const cu = (sortedU[loIdx] + sortedU[hiIdx]) * 0.5;
+    const cv = (sortedV[loIdx] + sortedV[hiIdx]) * 0.5;
+
+    // Snap centerWorld strictly onto the mathematical cut plane
+    const planeCenter = meanPt.add(uAxis.scale(cu)).add(vAxis.scale(cv));
+    const offPlane = Vector3.Dot(planeCenter.subtract(fallbackCenter), n);
+    centerWorld = planeCenter.subtract(n.scale(offPlane));
+
+    // Bin boundary points into 32 angular sectors around (cu, cv) to hug concave & oval anatomy tightly
+    const SECTORS = 32;
+    const sectorRadii: number[][] = Array.from({ length: SECTORS }, () => []);
+    for (let i = 0; i < rawU.length; i++) {
+      const u = rawU[i] - cu;
+      const v = rawV[i] - cv;
       const r = Math.hypot(u, v);
-      projected.push({ u, v, r });
-      meanR += r;
+      if (r < 0.002 * scale) continue;
+      // Reject loose outer-cloth outliers beyond 1.12x anatomical cap envelope along direction
+      const ang = Math.atan2(v, u);
+      const maxDirR = Math.hypot(Math.cos(ang) * maxAllowedU, Math.sin(ang) * maxAllowedV);
+      if (r > maxDirR * 1.15) continue;
+      const normAng = ang < 0 ? ang + Math.PI * 2 : ang;
+      const bin = Math.min(SECTORS - 1, Math.floor((normAng / (Math.PI * 2)) * SECTORS));
+      sectorRadii[bin].push(Math.min(r, maxDirR));
     }
-    meanR /= projected.length;
 
-    let varR = 0;
-    for (const pr of projected) {
-      const dr = pr.r - meanR;
-      varR += dr * dr;
+    const binR = new Float32Array(SECTORS);
+    const populated = new Uint8Array(SECTORS);
+    let popCount = 0;
+    let avgR = 0;
+
+    for (let s = 0; s < SECTORS; s++) {
+      const list = sectorRadii[s];
+      if (list.length === 0) continue;
+      list.sort((a, b) => a - b);
+      // 82nd percentile hugs the true dermis contour tightly without protruding past folds
+      const pIdx = Math.min(list.length - 1, Math.floor(list.length * 0.82));
+      binR[s] = list[pIdx];
+      populated[s] = 1;
+      popCount++;
+      avgR += binR[s];
     }
-    const stdR = Math.sqrt(varR / projected.length);
-    const maxAllowedR = Math.max(meanR + 2.4 * stdR, EXPECTED_SECTION_WIDTH_M[subRegion] * 0.85 * scale);
 
-    const filtered: Point2D[] = [];
-    for (const pr of projected) {
-      if (pr.r <= maxAllowedR) filtered.push({ u: pr.u, v: pr.v });
-    }
-    const usePts = filtered.length >= 3 ? filtered : projected.map((p) => ({ u: p.u, v: p.v }));
-
-    const rawHull = computeConvexHull2D(usePts);
-    if (rawHull.length >= 3) {
-      // Compute polygon centroid in 2D and recenter
-      let areaSum = 0;
-      let cu = 0;
-      let cv = 0;
-      for (let i = 0; i < rawHull.length; i++) {
-        const a = rawHull[i];
-        const b = rawHull[(i + 1) % rawHull.length];
-        const cr = a.u * b.v - b.u * a.v;
-        areaSum += cr;
-        cu += (a.u + b.u) * cr;
-        cv += (a.v + b.v) * cr;
+    if (popCount >= 4) {
+      avgR /= popCount;
+      // Smoothly interpolate any empty angular sectors from nearest populated neighbors
+      for (let s = 0; s < SECTORS; s++) {
+        if (populated[s]) continue;
+        let prevDist = 1;
+        while (prevDist < SECTORS && !populated[(s - prevDist + SECTORS) % SECTORS]) prevDist++;
+        let nextDist = 1;
+        while (nextDist < SECTORS && !populated[(s + nextDist) % SECTORS]) nextDist++;
+        const rPrev = binR[(s - prevDist + SECTORS) % SECTORS] || avgR;
+        const rNext = binR[(s + nextDist) % SECTORS] || avgR;
+        const w = prevDist / Math.max(1, prevDist + nextDist);
+        binR[s] = rPrev * (1 - w) + rNext * w;
       }
-      if (Math.abs(areaSum) > 1e-8) {
-        cu /= 3 * areaSum;
-        cv /= 3 * areaSum;
-      } else {
-        cu = 0;
-        cv = 0;
-      }
 
-      // Snap centerWorld strictly onto the mathematical cut plane
-      const planeCenter = meanPt
-        .add(uAxis.scale(cu))
-        .add(vAxis.scale(cv));
-      const offPlane = Vector3.Dot(planeCenter.subtract(fallbackCenter), n);
-      centerWorld = planeCenter.subtract(n.scale(offPlane));
-
-      let maxU = 0.01;
-      let maxV = 0.01;
-      const centeredHull: Point2D[] = [];
-      for (const h of rawHull) {
-        const hu = h.u - cu;
-        const hv = h.v - cv;
-        maxU = Math.max(maxU, Math.abs(hu));
-        maxV = Math.max(maxV, Math.abs(hv));
-        centeredHull.push({ u: hu, v: hv });
+      // 1-pass circular smoothing + 1.6 mm inward skin-rim inset + anatomical clamp
+      let maxU = 0.008 * scale;
+      let maxV = 0.008 * scale;
+      for (let s = 0; s < SECTORS; s++) {
+        const prevR = binR[(s - 1 + SECTORS) % SECTORS];
+        const curR = binR[s];
+        const nextR = binR[(s + 1) % SECTORS];
+        const smoothR = prevR * 0.22 + curR * 0.56 + nextR * 0.22;
+        const ang = ((s + 0.5) / SECTORS) * Math.PI * 2;
+        const cosA = Math.cos(ang);
+        const sinA = Math.sin(ang);
+        const maxDirR = Math.hypot(cosA * maxAllowedU, sinA * maxAllowedV);
+        const clampedR = Math.min(smoothR, maxDirR);
+        // Inset ~1.6 mm inside the outer dermis contour so the cap sits neatly inside the skin rim
+        const insetR = Math.max(clampedR * 0.55, clampedR - skinInsetM);
+        const pu = cosA * insetR;
+        const pv = sinA * insetR;
+        maxU = Math.max(maxU, Math.abs(pu));
+        maxV = Math.max(maxV, Math.abs(pv));
+        contour.push({ u: pu, v: pv });
       }
       radiusU = maxU;
       radiusV = maxV;
-
-      // Subdivide long hull edges slightly for smooth contour UV mapping (target ~24-36 perimeter vertices)
-      hull2D = resampleClosedContour(centeredHull, 28);
     }
   }
 
-  // Fallback anatomical ellipse if mesh had < 3 direct cut boundary points
-  if (hull2D.length < 3) {
-    const segs = 24;
-    const pts: Point2D[] = [];
+  // Fallback compact anatomical ellipse if cluster had sparse points
+  if (contour.length < 3) {
+    const segs = 28;
+    const insetRU = Math.max(0.01 * scale, radiusU - skinInsetM);
+    const insetRV = Math.max(0.01 * scale, radiusV - skinInsetM);
     for (let i = 0; i < segs; i++) {
       const ang = (i / segs) * Math.PI * 2;
-      pts.push({ u: Math.cos(ang) * radiusU, v: Math.sin(ang) * radiusV });
+      contour.push({ u: Math.cos(ang) * insetRU, v: Math.sin(ang) * insetRV });
     }
-    hull2D = pts;
+    radiusU = insetRU;
+    radiusV = insetRV;
   }
 
   return {
@@ -2125,47 +2660,125 @@ function buildCrossSectionFrame(
     uAxis,
     vAxis,
     normal: n,
-    hull2D,
+    hull2D: contour,
     radiusU,
     radiusV,
   };
 }
 
-function resampleClosedContour(hull: readonly Point2D[], targetCount: number): Point2D[] {
-  const n = hull.length;
-  if (n >= targetCount || n < 3) return [...hull];
+/**
+ * Clusters cut-boundary points by spatial proximity (`<= 4.8 cm` in model scale) and builds
+ * one compact, tightly-fitted `CapFrame` per valid distinct anatomical cross-section island.
+ * NEVER bridges empty air across separated body parts.
+ */
+function buildCrossSectionFramesPerIsland(
+  boundaryPoints: readonly Vector3[],
+  fallbackCenter: Vector3,
+  severedNormal: Vector3,
+  zone: SeverableZoneId,
+  subRegion: SeverSubRegion,
+  scale: number,
+  bounds: ModelWorldBounds
+): CapFrame[] {
+  const n = severedNormal.clone().normalize();
+  // Align vAxis with anatomical anterior (+Z) projected onto the cut plane so spine sits at -v
+  const anteriorRef = Math.abs(Vector3.Dot(n, Vector3.Forward())) < 0.92 ? Vector3.Forward() : Vector3.Up();
+  const vAxis = anteriorRef.subtract(n.scale(Vector3.Dot(anteriorRef, n))).normalize();
+  const uAxis = Vector3.Cross(vAxis, n).normalize();
 
-  const cumLen: number[] = [0];
-  let total = 0;
-  for (let i = 0; i < n; i++) {
-    const a = hull[i];
-    const b = hull[(i + 1) % n];
-    total += Math.hypot(b.u - a.u, b.v - a.v);
-    cumLen.push(total);
+  const { centerX } = getBoundsMetrics(bounds);
+  const validPts: Vector3[] = [];
+  for (const p of boundaryPoints) {
+    if (!isFiniteVec3(p)) continue;
+    // Extra safety guard for torso_waist: never let outer arm/hand points enter cap clustering
+    if (zone === 'torso_waist' && Math.abs((p.x - centerX) / scale) > 0.21) continue;
+    if (zone === 'neck_head' && Math.abs((p.x - centerX) / scale) > 0.12) continue;
+    validPts.push(p);
   }
-  if (total < 1e-6) return [...hull];
 
-  const out: Point2D[] = [];
-  let segIdx = 0;
-  for (let k = 0; k < targetCount; k++) {
-    const targetDist = (k / targetCount) * total;
-    while (segIdx < n - 1 && cumLen[segIdx + 1] < targetDist) segIdx++;
-    const segStart = cumLen[segIdx];
-    const segLen = Math.max(1e-8, cumLen[segIdx + 1] - segStart);
-    const t = clamp01((targetDist - segStart) / segLen);
-    const a = hull[segIdx];
-    const b = hull[(segIdx + 1) % n];
-    out.push({
-      u: a.u + (b.u - a.u) * t,
-      v: a.v + (b.v - a.v) * t,
-    });
+  if (validPts.length < 4) {
+    return [buildSingleIslandCapFrame(validPts, fallbackCenter, uAxis, vAxis, n, subRegion, scale)];
   }
-  return out;
+
+  // Spatial proximity clustering strictly <= 5 cm (4.8 cm) in model scale
+  const clusterRadius = 0.048 * scale;
+  const rawClusters = clusterBoundaryPointsByProximity(validPts, clusterRadius);
+
+  interface ScoredCluster {
+    readonly points: Vector3[];
+    readonly centroid: Vector3;
+    readonly distToAnchor: number;
+    readonly span: number;
+  }
+
+  const scored: ScoredCluster[] = [];
+  for (const pts of rawClusters) {
+    if (pts.length < 4) continue;
+    let sx = 0;
+    let sy = 0;
+    let sz = 0;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const p of pts) {
+      sx += p.x;
+      sy += p.y;
+      sz += p.z;
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
+      if (p.z < minZ) minZ = p.z;
+      if (p.z > maxZ) maxZ = p.z;
+    }
+    const span = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ);
+    if (span < 0.014 * scale) continue; // ignore microscopic stray noise clusters
+
+    const centroid = new Vector3(sx / pts.length, sy / pts.length, sz / pts.length);
+    const distToAnchor = Vector3.Distance(centroid, fallbackCenter);
+    scored.push({ points: pts, centroid, distToAnchor, span });
+  }
+
+  if (scored.length === 0) {
+    return [buildSingleIslandCapFrame(validPts, fallbackCenter, uAxis, vAxis, n, subRegion, scale)];
+  }
+
+  // Sort by closeness to cut anchor (preferring substantial anatomical islands)
+  scored.sort((a, b) => {
+    const scoreA = a.distToAnchor - Math.min(0.06 * scale, a.points.length * 0.0005 * scale);
+    const scoreB = b.distToAnchor - Math.min(0.06 * scale, b.points.length * 0.0005 * scale);
+    return scoreA - scoreB;
+  });
+
+  // For torso_waist and neck_head, strictly cap ONLY the single primary anatomical core cross-section!
+  if (zone === 'torso_waist' || zone === 'neck_head') {
+    return [
+      buildSingleIslandCapFrame(scored[0].points, fallbackCenter, uAxis, vAxis, n, subRegion, scale),
+    ];
+  }
+
+  // For limb cuts, build compact caps for up to 2 distinct valid cross-section clusters (never bridging air)
+  const frames: CapFrame[] = [];
+  const primary = scored[0];
+  frames.push(buildSingleIslandCapFrame(primary.points, fallbackCenter, uAxis, vAxis, n, subRegion, scale));
+
+  for (let i = 1; i < scored.length && frames.length < 2; i++) {
+    const c = scored[i];
+    if (c.points.length >= 10 && c.span >= 0.025 * scale && c.distToAnchor <= 0.16 * scale) {
+      frames.push(buildSingleIslandCapFrame(c.points, c.centroid, uAxis, vAxis, n, subRegion, scale));
+    }
+  }
+
+  return frames;
 }
 
 /**
- * Builds a 2-ring radial cross-section stump cap mesh whose outer skin/fat rim maps
- * seamlessly onto the exact 2D projected boundary hull of the severed limb or torso.
+ * Builds a 3D organic-relief cross-section stump cap mesh with 3 concentric surface rings
+ * plus a tucked inner bevel collar skirt so it exhibits subtle anatomical flesh thickness
+ * and NEVER looks like a razor-flat glossy pancake or protrudes past the outer skin rim.
  */
 function buildCrossSectionCapMesh(
   name: string,
@@ -2180,22 +2793,27 @@ function buildCrossSectionCapMesh(
   const capMesh = new Mesh(name, scene);
   const hull = frame.hull2D;
   const ringCount = hull.length;
-  const outNormal = frame.normal.scale(outwardNormalSign);
+  const isTorso = zone === 'torso_waist';
 
-  // Subtle 0.4 mm inward recess + 0.6 mm center muscle fullness prevents Z-fighting with cut edge
-  const rimShift = outwardNormalSign * -0.0004;
-  const midShift = outwardNormalSign * 0.0006;
-  const centerShift = outwardNormalSign * 0.0010;
-
-  const totalVerts = 1 + ringCount * 2;
+  // Ring layout: 0 = center, 1..N = inner fascia ring, 1+N..2N = outer fat shoulder,
+  // 1+2N..3N = inset dermis rim, 1+3N..4N = tucked inner collar skirt (gives realistic 3D thickness)
+  const totalVerts = 1 + ringCount * 4;
   const positions = new Float32Array(totalVerts * 3);
   const normals = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
 
   const invRU = 1 / Math.max(0.005, frame.radiusU);
   const invRV = 1 / Math.max(0.005, frame.radiusV);
+  const avgScale = Math.max(0.025, (frame.radiusU + frame.radiusV) * 0.5);
+  const reliefScale = Math.min(0.0032, avgScale * 0.035);
 
-  const writeVertex = (idx: number, uCoord: number, vCoord: number, nShift: number, uvRadiusScale: number) => {
+  const writeVertex = (
+    idx: number,
+    uCoord: number,
+    vCoord: number,
+    nShift: number,
+    uvRadiusScale: number
+  ) => {
     const wx =
       frame.centerWorld.x +
       frame.uAxis.x * uCoord +
@@ -2218,30 +2836,12 @@ function buildCrossSectionCapMesh(
       positions[i3] = wx * m[0] + wy * m[4] + wz * m[8] + m[12];
       positions[i3 + 1] = wx * m[1] + wy * m[5] + wz * m[9] + m[13];
       positions[i3 + 2] = wx * m[2] + wy * m[6] + wz * m[10] + m[14];
-
-      let nx = outNormal.x * m[0] + outNormal.y * m[4] + outNormal.z * m[8];
-      let ny = outNormal.x * m[1] + outNormal.y * m[5] + outNormal.z * m[9];
-      let nz = outNormal.x * m[2] + outNormal.y * m[6] + outNormal.z * m[10];
-      const nl = Math.sqrt(nx * nx + ny * ny + nz * nz);
-      if (nl > 1e-6) {
-        const inv = 1 / nl;
-        nx *= inv;
-        ny *= inv;
-        nz *= inv;
-      }
-      normals[i3] = nx;
-      normals[i3 + 1] = ny;
-      normals[i3 + 2] = nz;
     } else {
       positions[i3] = wx - worldOffset.x;
       positions[i3 + 1] = wy - worldOffset.y;
       positions[i3 + 2] = wz - worldOffset.z;
-      normals[i3] = outNormal.x;
-      normals[i3 + 1] = outNormal.y;
-      normals[i3 + 2] = outNormal.z;
     }
 
-    // Map contour directly onto unit circle UV (0.5 ± 0.48) so skin rim hugs the exact silhouette
     const ang = Math.atan2(vCoord * invRV, uCoord * invRU);
     const uvU = 0.5 + Math.cos(ang) * 0.485 * uvRadiusScale;
     const uvV = 0.5 + Math.sin(ang) * 0.485 * uvRadiusScale;
@@ -2249,38 +2849,68 @@ function buildCrossSectionCapMesh(
     uvs[idx * 2 + 1] = clamp01(uvV);
   };
 
-  // Vertex 0: center
+  // Vertex 0: center (subtle concave visceral core on torso, subtle domed muscle core on limbs)
+  const centerShift = outwardNormalSign * (isTorso ? -reliefScale * 0.55 : reliefScale * 0.85);
   writeVertex(0, 0, 0, centerShift, 0);
   uvs[0] = 0.5;
   uvs[1] = 0.5;
 
-  // Inner muscle ring (indices 1..ringCount) and outer skin rim ring (indices 1+ringCount..2*ringCount)
   for (let i = 0; i < ringCount; i++) {
     const p = hull[i];
-    writeVertex(1 + i, p.u * 0.80, p.v * 0.80, midShift, 0.80);
-    // Slight 1.015x contour expansion seals tiny micro-slivers at the outer dermis edge
-    writeVertex(1 + ringCount + i, p.u * 1.015, p.v * 1.015, rimShift, 1.0);
+    const theta = (i / ringCount) * Math.PI * 2;
+    // Deterministic subtle organic muscle-fascia relief (plus posterior vertebral ridge on torso)
+    const muscleWave = Math.sin(theta * 5.0 + 0.6) * 0.45 + Math.cos(theta * 3.0 - 0.4) * 0.35;
+    const spineBump = isTorso && p.v < 0 ? Math.max(0, -p.v * invRV - 0.25) * 0.9 : 0;
+
+    const ring1Shift = outwardNormalSign * (reliefScale * (0.45 + 0.32 * muscleWave + spineBump));
+    const ring2Shift = outwardNormalSign * (reliefScale * (0.20 + 0.16 * muscleWave));
+    const rimShift = outwardNormalSign * (-0.0005);
+    const skirtShift = outwardNormalSign * (-Math.min(0.0045, avgScale * 0.06));
+
+    // Ring 1: inner muscle/viscera relief ring (48% radius)
+    writeVertex(1 + i, p.u * 0.48, p.v * 0.48, ring1Shift, 0.48);
+    // Ring 2: outer muscle/fat fascia shoulder (82% radius)
+    writeVertex(1 + ringCount + i, p.u * 0.82, p.v * 0.82, ring2Shift, 0.82);
+    // Ring 3: tight skin-inset outer rim (100% of already-inset contour)
+    writeVertex(1 + ringCount * 2 + i, p.u, p.v, rimShift, 0.98);
+    // Ring 4: tucked inner collar skirt recessed inside the cut body wall (no thin floating saucer edge)
+    writeVertex(1 + ringCount * 3 + i, p.u * 0.95, p.v * 0.95, skirtShift, 1.0);
   }
 
-  // Triangulate inner fan + outer rim band with consistent outward winding
   const indices: number[] = [];
+  const pushQuad = (a0: number, b0: number, a1: number, b1: number) => {
+    if (outwardNormalSign > 0) {
+      indices.push(a0, a1, b1);
+      indices.push(a0, b1, b0);
+    } else {
+      indices.push(a0, b1, a1);
+      indices.push(a0, b0, b1);
+    }
+  };
+
   for (let i = 0; i < ringCount; i++) {
     const next = (i + 1) % ringCount;
-    const innerA = 1 + i;
-    const innerB = 1 + next;
-    const outerA = 1 + ringCount + i;
-    const outerB = 1 + ringCount + next;
+    const r1A = 1 + i;
+    const r1B = 1 + next;
+    const r2A = 1 + ringCount + i;
+    const r2B = 1 + ringCount + next;
+    const r3A = 1 + ringCount * 2 + i;
+    const r3B = 1 + ringCount * 2 + next;
+    const r4A = 1 + ringCount * 3 + i;
+    const r4B = 1 + ringCount * 3 + next;
 
     if (outwardNormalSign > 0) {
-      indices.push(0, innerA, innerB);
-      indices.push(innerA, outerA, outerB);
-      indices.push(innerA, outerB, innerB);
+      indices.push(0, r1A, r1B);
     } else {
-      indices.push(0, innerB, innerA);
-      indices.push(innerA, outerB, outerA);
-      indices.push(innerA, innerB, outerB);
+      indices.push(0, r1B, r1A);
     }
+    pushQuad(r1A, r1B, r2A, r2B);
+    pushQuad(r2A, r2B, r3A, r3B);
+    pushQuad(r3A, r3B, r4A, r4B);
   }
+
+  // Compute smooth organic lighting normals directly from the 3D sculpted relief geometry
+  VertexData.ComputeNormals(positions, indices, normals);
 
   const vd = new VertexData();
   vd.positions = positions;
@@ -2299,6 +2929,213 @@ function buildCrossSectionCapMesh(
   };
   capMesh.refreshBoundingInfo(false, false);
   return capMesh;
+}
+
+// ============================================================================
+// Rigid-Body True Center-of-Mass & Convex Hull Contact Sampler
+// ============================================================================
+
+const HULL_SUPPORT_DIRECTIONS: readonly (readonly [number, number, number])[] = [
+  [0, 1, 0],             // Crown of head / top
+  [0, -1, 0],            // Cut stump bottom
+  [1, 0, 0],             // Right hand / extremity
+  [-1, 0, 0],            // Left hand / extremity
+  [0, 0, 1],             // Anterior chest / nose
+  [0, 0, -1],            // Posterior upper back
+  [0, 0.71, 0.71],       // Anterior forehead / upper chest
+  [0, 0.71, -0.71],      // Posterior occiput / back of head
+  [0, -0.71, 0.71],      // Anterior cut waist rim
+  [0, -0.71, -0.71],     // Posterior cut lumbar rim
+  [0.71, 0.71, 0],       // Right shoulder / deltoid
+  [-0.71, 0.71, 0],      // Left shoulder / deltoid
+  [0.71, -0.71, 0],      // Right lower hand / elbow
+  [-0.71, -0.71, 0],     // Left lower hand / elbow
+  [0.58, 0.58, 0.58],    // Right anterior shoulder/head corner
+  [-0.58, 0.58, 0.58],   // Left anterior shoulder/head corner
+  [0.58, 0.58, -0.58],   // Right posterior shoulder/head corner
+  [-0.58, 0.58, -0.58],  // Left posterior shoulder/head corner
+  [0.58, -0.58, 0.58],   // Right anterior lower waist / hand
+  [-0.58, -0.58, 0.58],  // Left anterior lower waist / hand
+  [0.58, -0.58, -0.58],  // Right posterior lower waist / hand
+  [-0.58, -0.58, -0.58], // Left posterior lower waist / hand
+];
+
+function computeAreaWeightedCOM(builders: readonly MeshSideBuilder[]): Vector3 | null {
+  let areaSum = 0;
+  let cx = 0;
+  let cy = 0;
+  let cz = 0;
+  let fallbackX = 0;
+  let fallbackY = 0;
+  let fallbackZ = 0;
+  let vertCount = 0;
+
+  for (let b = 0; b < builders.length; b++) {
+    const pos = builders[b].positions;
+    const inds = builders[b].indices;
+    const triCount = Math.floor(inds.length / 3);
+    for (let t = 0; t < triCount; t++) {
+      const i0 = inds[t * 3] * 3;
+      const i1 = inds[t * 3 + 1] * 3;
+      const i2 = inds[t * 3 + 2] * 3;
+      const x0 = pos[i0];
+      const y0 = pos[i0 + 1];
+      const z0 = pos[i0 + 2];
+      const x1 = pos[i1];
+      const y1 = pos[i1 + 1];
+      const z1 = pos[i1 + 2];
+      const x2 = pos[i2];
+      const y2 = pos[i2 + 1];
+      const z2 = pos[i2 + 2];
+
+      const e1x = x1 - x0;
+      const e1y = y1 - y0;
+      const e1z = z1 - z0;
+      const e2x = x2 - x0;
+      const e2y = y2 - y0;
+      const e2z = z2 - z0;
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+      const area = 0.5 * Math.sqrt(nx * nx + ny * ny + nz * nz);
+      if (area > 1e-9 && Number.isFinite(area)) {
+        cx += ((x0 + x1 + x2) / 3) * area;
+        cy += ((y0 + y1 + y2) / 3) * area;
+        cz += ((z0 + z1 + z2) / 3) * area;
+        areaSum += area;
+      }
+    }
+    const vc = builders[b].vertexCount;
+    for (let i = 0; i < vc; i++) {
+      const i3 = i * 3;
+      fallbackX += pos[i3];
+      fallbackY += pos[i3 + 1];
+      fallbackZ += pos[i3 + 2];
+    }
+    vertCount += vc;
+  }
+
+  if (areaSum > 1e-7) {
+    return new Vector3(cx / areaSum, cy / areaSum, cz / areaSum);
+  }
+  if (vertCount >= 3) {
+    return new Vector3(fallbackX / vertCount, fallbackY / vertCount, fallbackZ / vertCount);
+  }
+  return null;
+}
+
+/**
+ * Samples 8–12 actual extremal convex boundary points from baked world-space vertices
+ * relative to `comWorld` (head, shoulders, elbows/hands, chest, back, cut rim), avoiding
+ * empty-air AABB ghost corners that cause floating/balancing artifacts.
+ */
+function sampleBakedConvexHullPoints(
+  builders: readonly MeshSideBuilder[],
+  comWorld: Vector3,
+  worldScale: number
+): {
+  readonly hullPoints: Vector3[];
+  readonly inertiaR2: number;
+  readonly flatRestHeight: number;
+} {
+  const dirCount = HULL_SUPPORT_DIRECTIONS.length;
+  const bestDot = new Float64Array(dirCount);
+  const bestX = new Float64Array(dirCount);
+  const bestY = new Float64Array(dirCount);
+  const bestZ = new Float64Array(dirCount);
+  bestDot.fill(-Infinity);
+
+  let minLX = Infinity;
+  let maxLX = -Infinity;
+  let minLY = Infinity;
+  let maxLY = -Infinity;
+  let minLZ = Infinity;
+  let maxLZ = -Infinity;
+
+  const comX = comWorld.x;
+  const comY = comWorld.y;
+  const comZ = comWorld.z;
+
+  for (let b = 0; b < builders.length; b++) {
+    const pos = builders[b].positions;
+    const vc = builders[b].vertexCount;
+    for (let i = 0; i < vc; i++) {
+      const i3 = i * 3;
+      const lx = pos[i3] - comX;
+      const ly = pos[i3 + 1] - comY;
+      const lz = pos[i3 + 2] - comZ;
+      if (lx < minLX) minLX = lx;
+      if (lx > maxLX) maxLX = lx;
+      if (ly < minLY) minLY = ly;
+      if (ly > maxLY) maxLY = ly;
+      if (lz < minLZ) minLZ = lz;
+      if (lz > maxLZ) maxLZ = lz;
+
+      for (let d = 0; d < dirCount; d++) {
+        const dir = HULL_SUPPORT_DIRECTIONS[d];
+        const dot = lx * dir[0] + ly * dir[1] + lz * dir[2];
+        if (dot > bestDot[d]) {
+          bestDot[d] = dot;
+          bestX[d] = lx;
+          bestY[d] = ly;
+          bestZ[d] = lz;
+        }
+      }
+    }
+  }
+
+  const dedupDistSq = (0.022 * worldScale) * (0.022 * worldScale);
+  const hullPoints: Vector3[] = [];
+  for (let d = 0; d < dirCount; d++) {
+    if (!Number.isFinite(bestDot[d])) continue;
+    const px = bestX[d];
+    const py = bestY[d];
+    const pz = bestZ[d];
+    let dup = false;
+    for (let k = 0; k < hullPoints.length; k++) {
+      const ex = hullPoints[k];
+      const dx = ex.x - px;
+      const dy = ex.y - py;
+      const dz = ex.z - pz;
+      if (dx * dx + dy * dy + dz * dz < dedupDistSq) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      hullPoints.push(new Vector3(px, py, pz));
+    }
+  }
+
+  // Fallback compact 6-point octahedron if mesh was degenerate
+  if (hullPoints.length < 4) {
+    const r = 0.045 * worldScale;
+    hullPoints.push(
+      new Vector3(r, 0, 0),
+      new Vector3(-r, 0, 0),
+      new Vector3(0, r, 0),
+      new Vector3(0, -r, 0),
+      new Vector3(0, 0, r),
+      new Vector3(0, 0, -r)
+    );
+  }
+
+  let r2Sum = 0;
+  for (let i = 0; i < hullPoints.length; i++) {
+    r2Sum += hullPoints[i].lengthSquared();
+  }
+  const avgR2 = r2Sum / hullPoints.length;
+  const inertiaR2 = Math.max(
+    0.005 * worldScale * worldScale,
+    Math.min(0.14 * worldScale * worldScale, avgR2 * 0.62)
+  );
+
+  const halfX = Number.isFinite(minLX) ? Math.max(0.02, (maxLX - minLX) * 0.5) : 0.05 * worldScale;
+  const halfY = Number.isFinite(minLY) ? Math.max(0.02, (maxLY - minLY) * 0.5) : 0.05 * worldScale;
+  const halfZ = Number.isFinite(minLZ) ? Math.max(0.02, (maxLZ - minLZ) * 0.5) : 0.05 * worldScale;
+  const flatRestHeight = Math.max(0.025 * worldScale, Math.min(halfX, halfY, halfZ));
+
+  return { hullPoints, inertiaR2, flatRestHeight };
 }
 
 // ============================================================================
@@ -2329,6 +3166,7 @@ export class DismembermentController {
   private readonly activeStumps: ActiveStumpRecord[] = [];
   private readonly severedParts: SeveredRigidBodyPart[] = [];
   private readonly clippedOrganMaterials = new Map<Material, ClippedMaterialRecord>();
+  private readonly hiddenOrganSnapshots = new Map<AbstractMesh, HiddenOrganSnapshot>();
   private severCounter = 0;
   private disposed = false;
 
@@ -2530,38 +3368,23 @@ export class DismembermentController {
       return null;
     }
 
-    // Compute world-space center of mass (COM) and tight bounds across ALL severed vertices
-    let sumX = 0;
-    let sumY = 0;
-    let sumZ = 0;
-    let totalSeveredVerts = 0;
-
+    // Collect primary severed builders for true area-weighted center of mass & baked hull sampling
+    const primarySeveredBuilders: MeshSideBuilder[] = [];
     for (const item of pendingSplits) {
-      const pos = item.split.severedBuilder.positions;
-      const vCount = item.split.severedBuilder.vertexCount;
-      for (let i = 0; i < vCount; i++) {
-        const i3 = i * 3;
-        sumX += pos[i3];
-        sumY += pos[i3 + 1];
-        sumZ += pos[i3 + 2];
+      if (item.split.severedBuilder.indices.length >= 3) {
+        primarySeveredBuilders.push(item.split.severedBuilder);
       }
-      totalSeveredVerts += vCount;
     }
 
-    if (totalSeveredVerts < 3) {
+    const comWorld = computeAreaWeightedCOM(primarySeveredBuilders);
+    if (!comWorld) {
       return null;
     }
-
-    const comWorld = new Vector3(
-      sumX / totalSeveredVerts,
-      sumY / totalSeveredVerts,
-      sumZ / totalSeveredVerts
-    );
 
     this.severCounter++;
     const severTag = `sever_${this.severCounter}_${zone}`;
 
-    // Create the rigid-body TransformNode centered strictly at COM in world space
+    // Create the rigid-body TransformNode centered strictly at true COM in world space
     const severedRoot = new TransformNode(`${severTag}_root`, this.scene);
     severedRoot.parent = this.dismembermentRoot;
     severedRoot.position.copyFrom(comWorld);
@@ -2569,12 +3392,7 @@ export class DismembermentController {
 
     const newSeveredMeshes: Mesh[] = [];
     const replacedStandingMeshes = new Set<Mesh>();
-    let minLX = Infinity;
-    let minLY = Infinity;
-    let minLZ = Infinity;
-    let maxLX = -Infinity;
-    let maxLY = -Infinity;
-    let maxLZ = -Infinity;
+    const pendingExtraIslands: { readonly builder: MeshSideBuilder; readonly sourceOriginal: AbstractMesh }[] = [];
 
     for (let idx = 0; idx < pendingSplits.length; idx++) {
       const { candidate, split } = pendingSplits[idx];
@@ -2623,31 +3441,30 @@ export class DismembermentController {
         this.standingSplitEntries.push({ mesh: standingMesh, sourceOriginal });
       }
 
-      // Build detached falling mesh centered around comWorld (strictly non-pickable)
-      const severedMesh = buildMeshFromSideBuilder(
-        `${severTag}_detached_${idx}`,
-        split.severedBuilder,
-        this.scene,
-        sourceOriginal,
-        { offset: comWorld }
-      );
-      severedMesh.parent = severedRoot;
-      severedMesh.isPickable = false;
-      severedMesh.metadata = {
-        isDismembermentVisual: true,
-        isSeveredPart: true,
-        severZone: zone,
-      };
-      newSeveredMeshes.push(severedMesh);
+      // Build detached falling mesh centered around true COM (strictly non-pickable)
+      if (split.severedBuilder.indices.length >= 3) {
+        const severedMesh = buildMeshFromSideBuilder(
+          `${severTag}_detached_${idx}`,
+          split.severedBuilder,
+          this.scene,
+          sourceOriginal,
+          { offset: comWorld }
+        );
+        severedMesh.parent = severedRoot;
+        severedMesh.isPickable = false;
+        severedMesh.metadata = {
+          isDismembermentVisual: true,
+          isSeveredPart: true,
+          severZone: zone,
+        };
+        newSeveredMeshes.push(severedMesh);
+      }
 
-      // Accumulate local OBB bounds around COM
-      const bb = severedMesh.getBoundingInfo().boundingBox;
-      minLX = Math.min(minLX, bb.minimum.x);
-      minLY = Math.min(minLY, bb.minimum.y);
-      minLZ = Math.min(minLZ, bb.minimum.z);
-      maxLX = Math.max(maxLX, bb.maximum.x);
-      maxLY = Math.max(maxLY, bb.maximum.y);
-      maxLZ = Math.max(maxLZ, bb.maximum.z);
+      for (const extraBuilder of split.extraDetachedBuilders) {
+        if (extraBuilder.indices.length >= 3) {
+          pendingExtraIslands.push({ builder: extraBuilder, sourceOriginal });
+        }
+      }
     }
 
     // Dispose superseded intermediate standing split meshes from previous cuts
@@ -2671,80 +3488,111 @@ export class DismembermentController {
       const severedRootInv = severedRoot.getWorldMatrix().clone();
       severedRootInv.invert();
 
+      const migrateCapToSeveredRoot = (cap: Mesh) => {
+        if (cap.isDisposed()) return;
+        cap.computeWorldMatrix(true);
+        const worldMat = cap.getWorldMatrix().clone();
+        const localMat = worldMat.multiply(severedRootInv);
+        const pos = new Vector3();
+        const rot = new Quaternion();
+        const scl = new Vector3();
+        localMat.decompose(scl, rot, pos);
+        cap.parent = severedRoot;
+        cap.position.copyFrom(pos);
+        cap.rotationQuaternion = rot;
+        cap.scaling.copyFrom(scl);
+        cap.isPickable = false;
+        newSeveredMeshes.push(cap);
+      };
+
       for (const prevStump of this.activeStumps) {
-        if (prevStump.detachedWithParent || prevStump.stumpCapMesh.isDisposed()) continue;
+        if (prevStump.detachedWithParent) continue;
+        const isArmStumpOnTorsoCut =
+          zone === 'torso_waist' && (prevStump.zone === 'left_arm' || prevStump.zone === 'right_arm');
         const signedD = Vector3.Dot(
           prevStump.stumpWorldPosition.subtract(params.planePoint),
           severedNormal
         );
-        if (signedD > PLANE_SPLIT_EPSILON) {
+        if (isArmStumpOnTorsoCut || signedD > PLANE_SPLIT_EPSILON) {
           prevStump.detachedWithParent = true;
-          const cap = prevStump.stumpCapMesh;
-          cap.computeWorldMatrix(true);
-          const worldMat = cap.getWorldMatrix().clone();
-          const localMat = worldMat.multiply(severedRootInv);
-          const pos = new Vector3();
-          const rot = new Quaternion();
-          const scl = new Vector3();
-          localMat.decompose(scl, rot, pos);
-          cap.parent = severedRoot;
-          cap.position.copyFrom(pos);
-          cap.rotationQuaternion = rot;
-          cap.scaling.copyFrom(scl);
-          newSeveredMeshes.push(cap);
+          migrateCapToSeveredRoot(prevStump.stumpCapMesh);
+          for (const extraCap of prevStump.extraStumpCapMeshes) {
+            migrateCapToSeveredRoot(extraCap);
+          }
         }
       }
     }
 
-    // Build realistic procedural cross-section stump caps on BOTH standing stump AND severed piece
+    // Build per-island tight anatomical stump caps (NEVER bridging empty air!)
     const capProfile = getCrossSectionProfile(zone, subRegion);
     const assets = getCrossSectionAssets(this.scene);
     const capMaterial = assets.materials[capProfile];
 
-    const capBoundarySource = coreBoundaryPoints.length >= 3 ? coreBoundaryPoints : allBoundaryPoints;
-    const capFrame = buildCrossSectionFrame(
+    const capBoundarySource = coreBoundaryPoints.length >= 4 ? coreBoundaryPoints : allBoundaryPoints;
+    const capFrames = buildCrossSectionFramesPerIsland(
       capBoundarySource,
       params.planePoint,
       severedNormal,
-      subRegion,
-      scale
-    );
-
-    const standingCapMesh = buildCrossSectionCapMesh(
-      `${severTag}_stump_cap`,
-      capFrame,
-      1,
-      capMaterial,
-      this.scene,
-      Vector3.Zero(),
       zone,
-      rigWorldInv
+      subRegion,
+      scale,
+      bounds
     );
-    if (this.subjectRig && !this.subjectRig.isDisposed()) {
-      standingCapMesh.parent = this.subjectRig;
-    } else {
-      standingCapMesh.parent = this.dismembermentRoot;
+    const capFrame = capFrames[0];
+
+    const standingCapMeshes: Mesh[] = [];
+    const severedCapMeshes: Mesh[] = [];
+
+    for (let fIdx = 0; fIdx < capFrames.length; fIdx++) {
+      const frame = capFrames[fIdx];
+      const suffix = fIdx === 0 ? '' : `_island_${fIdx}`;
+
+      const sCap = buildCrossSectionCapMesh(
+        `${severTag}_stump_cap${suffix}`,
+        frame,
+        1,
+        capMaterial,
+        this.scene,
+        Vector3.Zero(),
+        zone,
+        rigWorldInv
+      );
+      if (this.subjectRig && !this.subjectRig.isDisposed()) {
+        sCap.parent = this.subjectRig;
+      } else {
+        sCap.parent = this.dismembermentRoot;
+      }
+      sCap.isPickable = false;
+      standingCapMeshes.push(sCap);
+
+      const dCap = buildCrossSectionCapMesh(
+        `${severTag}_severed_cap${suffix}`,
+        frame,
+        -1,
+        capMaterial,
+        this.scene,
+        comWorld,
+        zone
+      );
+      dCap.parent = severedRoot;
+      dCap.isPickable = false;
+      severedCapMeshes.push(dCap);
+      newSeveredMeshes.push(dCap);
     }
 
-    const severedCapMesh = buildCrossSectionCapMesh(
-      `${severTag}_severed_cap`,
-      capFrame,
-      -1,
-      capMaterial,
-      this.scene,
-      comWorld,
-      zone
-    );
-    severedCapMesh.parent = severedRoot;
-    newSeveredMeshes.push(severedCapMesh);
+    const standingCapMesh = standingCapMeshes[0];
+    const severedCapMesh = severedCapMeshes[0];
 
-    // Apply internal organ clipping for torso_waist bisection (cleanly cleared on reset())
+    // Hide severed upper internal organs & clip straddling organs cleanly on torso_waist / neck_head
     let clippedOrgans = false;
-    if (zone === 'torso_waist' && organsRig) {
-      clippedOrgans = this.applyOrganClipPlane(organsRig, capFrame.centerWorld, severedNormal);
+    let hiddenOrganMeshes: AbstractMesh[] = [];
+    if ((zone === 'torso_waist' || zone === 'neck_head') && organsRig) {
+      const organRes = this.applyOrganSevering(organsRig, capFrame.centerWorld, severedNormal);
+      clippedOrgans = organRes.clippedAny;
+      hiddenOrganMeshes = organRes.hiddenMeshes;
     }
 
-    // Compute exact world-space arterial spurt points on the standing stump cross-section
+    // Compute exact world-space arterial spurt points on the primary standing stump cross-section
     const arterialSpurtPoints = this.computeArterialSpurtPoints(zone, subRegion, capFrame);
 
     // Register severed zone and active stump record
@@ -2756,38 +3604,19 @@ export class DismembermentController {
       stumpOutwardNormal: severedNormal.clone(),
       arterialSpurtPoints,
       stumpCapMesh: standingCapMesh,
+      extraStumpCapMeshes: standingCapMeshes.slice(1),
       detachedWithParent: false,
     });
 
-    // Compute local OBB corners & halfThickness for realistic floor collision + resting tilt
-    if (!Number.isFinite(minLX)) {
-      const r = Math.max(0.04, Math.max(capFrame.radiusU, capFrame.radiusV));
-      minLX = -r;
-      minLY = -r;
-      minLZ = -r;
-      maxLX = r;
-      maxLY = r;
-      maxLZ = r;
-    }
+    // Sample 8–12 real convex boundary points from actual baked vertices (no empty-air AABB corners!)
+    const { hullPoints, inertiaR2, flatRestHeight } = sampleBakedConvexHullPoints(
+      primarySeveredBuilders,
+      comWorld,
+      this.worldScale
+    );
 
-    const localCorners: Vector3[] = [
-      new Vector3(minLX, minLY, minLZ),
-      new Vector3(maxLX, minLY, minLZ),
-      new Vector3(minLX, maxLY, minLZ),
-      new Vector3(maxLX, maxLY, minLZ),
-      new Vector3(minLX, minLY, maxLZ),
-      new Vector3(maxLX, minLY, maxLZ),
-      new Vector3(minLX, maxLY, maxLZ),
-      new Vector3(maxLX, maxLY, maxLZ),
-    ];
-
-    const halfX = Math.max(0.015, (maxLX - minLX) * 0.5);
-    const halfY = Math.max(0.015, (maxLY - minLY) * 0.5);
-    const halfZ = Math.max(0.015, (maxLZ - minLZ) * 0.5);
-    const halfThickness = Math.max(0.02 * this.worldScale, Math.min(halfX, halfY, halfZ));
-
-    // Compute realistic initial separation impulse & angular spin
-    const { velocity, angularVelocity } = this.computeInitialImpulse(
+    // Compute realistic initial shear separation impulse, angular spin, and topple bias
+    const { velocity, angularVelocity, toppleBiasAxis } = this.computeInitialImpulse(
       zone,
       params.slashDirection,
       severedNormal,
@@ -2802,12 +3631,65 @@ export class DismembermentController {
       capMesh: severedCapMesh,
       velocity,
       angularVelocity,
-      localCorners,
-      halfThickness,
+      hullPoints,
+      inertiaR2,
+      flatRestHeight,
+      toppleBiasAxis,
       hasHitFloor: false,
+      hasBodyImpactBlood: false,
       settled: false,
       settleTimer: 0,
     });
+
+    // Spawn independent gravity-driven falling bodies for any isolated detached limb islands
+    for (let eIdx = 0; eIdx < pendingExtraIslands.length; eIdx++) {
+      const extra = pendingExtraIslands[eIdx];
+      const extraCom = computeAreaWeightedCOM([extra.builder]);
+      if (!extraCom) continue;
+
+      const extraRoot = new TransformNode(`${severTag}_island_${eIdx}_root`, this.scene);
+      extraRoot.parent = this.dismembermentRoot;
+      extraRoot.position.copyFrom(extraCom);
+      extraRoot.rotationQuaternion = Quaternion.Identity();
+
+      const extraMesh = buildMeshFromSideBuilder(
+        `${severTag}_island_${eIdx}_mesh`,
+        extra.builder,
+        this.scene,
+        extra.sourceOriginal,
+        { offset: extraCom }
+      );
+      extraMesh.parent = extraRoot;
+      extraMesh.isPickable = false;
+      extraMesh.metadata = {
+        isDismembermentVisual: true,
+        isSeveredPart: true,
+        severZone: zone,
+      };
+
+      const extraHull = sampleBakedConvexHullPoints([extra.builder], extraCom, this.worldScale);
+      const extraVel = velocity.scale(0.65);
+      extraVel.y = Math.min(extraVel.y, 0.1 * this.worldScale);
+      const extraAng = angularVelocity.scale(0.85);
+
+      this.severedParts.push({
+        zone,
+        subRegion,
+        root: extraRoot,
+        meshes: [extraMesh],
+        capMesh: null,
+        velocity: extraVel,
+        angularVelocity: extraAng,
+        hullPoints: extraHull.hullPoints,
+        inertiaR2: extraHull.inertiaR2,
+        flatRestHeight: extraHull.flatRestHeight,
+        toppleBiasAxis: toppleBiasAxis.clone(),
+        hasHitFloor: false,
+        hasBodyImpactBlood: true,
+        settled: false,
+        settleTimer: 0,
+      });
+    }
 
     return {
       eligibility,
@@ -2823,13 +3705,15 @@ export class DismembermentController {
       cutPlanePoint: capFrame.centerWorld.clone(),
       cutPlaneNormal: severedNormal.clone(),
       clippedOrgans,
+      hiddenOrganMeshes,
       affectedMeshCount: pendingSplits.length,
     };
   }
 
   /**
-   * Advances rigid-body falling physics for all active severed parts.
-   * Clamps `dt <= 0.05` and performs ZERO per-frame heap allocations during steady simulation.
+   * Advances multi-point rigid-body falling, floor collision, toppling, and settling physics
+   * for all active severed parts. Clamps `dt <= 0.05`, sub-steps when needed, and performs
+   * ZERO per-frame heap allocations during steady 60fps simulation.
    */
   update(dt: number): void {
     if (this.disposed || this.severedParts.length === 0) return;
@@ -2837,131 +3721,211 @@ export class DismembermentController {
     const clampedDt = Math.max(0, Math.min(MAX_PHYSICS_DT, Number.isFinite(dt) ? dt : 0));
     if (clampedDt <= 1e-6) return;
 
-    const gravityAcc = DEFAULT_GRAVITY_MPS2 * this.worldScale;
-    const floorY = this.floorY;
-    const minBounceSpeed = 0.30 * this.worldScale;
-    const hitCallbackThreshold = 0.22 * this.worldScale;
-    const settleLinSpeedSq = (0.035 * this.worldScale) * (0.035 * this.worldScale);
-    const settleAngSpeedSq = 0.12 * 0.12;
+    const subSteps = clampedDt > 0.022 ? 2 : 1;
+    const subDt = clampedDt / subSteps;
+
+    const gravityMag = Math.abs(DEFAULT_GRAVITY_MPS2) * this.worldScale;
+    const gravityAcc = -gravityMag;
+    const floorY = this.floorY + 0.004 * this.worldScale;
+    const minBounceSpeed = 0.34 * this.worldScale;
+    const hitCallbackThreshold = 0.24 * this.worldScale;
+    const bodyImpactThreshold = 0.68 * this.worldScale;
+    const settleLinSpeedSq = (0.032 * this.worldScale) * (0.032 * this.worldScale);
+    const settleAngSpeedSq = 0.10 * 0.10;
+    const maxAngSpeed = 14.0;
+    const maxAngSpeedSq = maxAngSpeed * maxAngSpeed;
+    const contactSlop = 0.004 * this.worldScale;
 
     for (let i = 0; i < this.severedParts.length; i++) {
       const part = this.severedParts[i];
       if (part.settled || part.root.isDisposed()) continue;
 
-      // 1. Gravity integration
-      part.velocity.y += gravityAcc * clampedDt;
-
-      // Subtle air drag
-      const airDrag = Math.exp(-0.35 * clampedDt);
-      part.velocity.x *= airDrag;
-      part.velocity.z *= airDrag;
-
-      // 2. Linear position integration
-      part.root.position.x += part.velocity.x * clampedDt;
-      part.root.position.y += part.velocity.y * clampedDt;
-      part.root.position.z += part.velocity.z * clampedDt;
-
-      // 3. Angular velocity integration onto rotationQuaternion (zero allocations)
       const q = part.root.rotationQuaternion ?? (part.root.rotationQuaternion = Quaternion.Identity());
-      const wx = part.angularVelocity.x;
-      const wy = part.angularVelocity.y;
-      const wz = part.angularVelocity.z;
-      const halfDt = 0.5 * clampedDt;
+      const hull = part.hullPoints;
+      const hullLen = hull.length;
+      const invInertiaR2 = 1 / Math.max(0.004, part.inertiaR2);
 
-      // dq = 0.5 * dt * (wx, wy, wz, 0) * q
-      this.tmpSpinDelta.set(
-        halfDt * (wx * q.w + wy * q.z - wz * q.y),
-        halfDt * (wy * q.w + wz * q.x - wx * q.z),
-        halfDt * (wz * q.w + wx * q.y - wy * q.x),
-        halfDt * (-wx * q.x - wy * q.y - wz * q.z)
-      );
-      q.x += this.tmpSpinDelta.x;
-      q.y += this.tmpSpinDelta.y;
-      q.z += this.tmpSpinDelta.z;
-      q.w += this.tmpSpinDelta.w;
-      q.normalize();
+      for (let step = 0; step < subSteps; step++) {
+        // 1. Gravity & light air drag
+        part.velocity.y += gravityAcc * subDt;
+        const airDrag = Math.exp(-0.26 * subDt);
+        part.velocity.x *= airDrag;
+        part.velocity.z *= airDrag;
 
-      // 4. Rotated 8-corner OBB floor collision (combined with halfThickness safety floor)
-      let lowestY = Infinity;
-      let contactX = part.root.position.x;
-      let contactZ = part.root.position.z;
-      const px = part.root.position.x;
-      const py = part.root.position.y;
-      const pz = part.root.position.z;
+        // 2. Linear position integration
+        part.root.position.x += part.velocity.x * subDt;
+        part.root.position.y += part.velocity.y * subDt;
+        part.root.position.z += part.velocity.z * subDt;
 
-      for (let c = 0; c < part.localCorners.length; c++) {
-        part.localCorners[c].rotateByQuaternionToRef(q, this.tmpCorner);
-        const wyCorner = py + this.tmpCorner.y;
-        if (wyCorner < lowestY) {
-          lowestY = wyCorner;
-          contactX = px + this.tmpCorner.x;
-          contactZ = pz + this.tmpCorner.z;
-        }
-      }
+        // 3. Angular velocity integration onto rotationQuaternion (zero allocations)
+        const wx = part.angularVelocity.x;
+        const wy = part.angularVelocity.y;
+        const wz = part.angularVelocity.z;
+        const halfDt = 0.5 * subDt;
 
-      const comMinFloorY = floorY + part.halfThickness * 0.55;
-      const penetration = Math.max(floorY - lowestY, comMinFloorY - part.root.position.y);
+        this.tmpSpinDelta.set(
+          halfDt * (wx * q.w + wy * q.z - wz * q.y),
+          halfDt * (wy * q.w + wz * q.x - wx * q.z),
+          halfDt * (wz * q.w + wx * q.y - wy * q.x),
+          halfDt * (-wx * q.x - wy * q.y - wz * q.z)
+        );
+        q.x += this.tmpSpinDelta.x;
+        q.y += this.tmpSpinDelta.y;
+        q.z += this.tmpSpinDelta.z;
+        q.w += this.tmpSpinDelta.w;
+        q.normalize();
 
-      if (penetration > 0) {
-        part.root.position.y += penetration;
+        // 4. Multi-point hull floor collision evaluation against ALL sampled convex boundary vertices
+        const px = part.root.position.x;
+        const py = part.root.position.y;
+        const pz = part.root.position.z;
 
-        const impactDownSpeed = -part.velocity.y;
-        if (!part.hasHitFloor && impactDownSpeed >= hitCallbackThreshold) {
-          part.hasHitFloor = true;
-          if (this.onSeveredPartHitFloor) {
-            this.tmpContactWorld.set(contactX, floorY, contactZ);
-            this.onSeveredPartHitFloor(this.tmpContactWorld.clone(), part.zone);
+        let maxPen = 0;
+        let contactCount = 0;
+        let sumRx = 0;
+        let sumRz = 0;
+        let deepestRx = 0;
+        let deepestRz = 0;
+        let deepestDownSpeed = 0;
+
+        for (let c = 0; c < hullLen; c++) {
+          hull[c].rotateByQuaternionToRef(q, this.tmpCorner);
+          const wyPt = py + this.tmpCorner.y;
+          const pen = floorY - wyPt;
+          if (pen > -contactSlop) {
+            contactCount++;
+            sumRx += this.tmpCorner.x;
+            sumRz += this.tmpCorner.z;
+            if (pen > maxPen) {
+              maxPen = pen;
+              deepestRx = this.tmpCorner.x;
+              deepestRz = this.tmpCorner.z;
+              // Point vertical velocity: (v + w x r).y = vy + (wz * rx - wx * rz)
+              const ptVy =
+                part.velocity.y +
+                (part.angularVelocity.z * this.tmpCorner.x - part.angularVelocity.x * this.tmpCorner.z);
+              deepestDownSpeed = -ptVy;
+            }
           }
         }
 
-        // Damped realistic bounce
-        if (impactDownSpeed > minBounceSpeed) {
-          part.velocity.y = impactDownSpeed * FLOOR_RESTITUTION;
-          part.velocity.x *= 0.62;
-          part.velocity.z *= 0.62;
-          part.angularVelocity.scaleInPlace(0.72);
-        } else {
-          part.velocity.y = 0;
-        }
+        if (contactCount > 0) {
+          // Hard positional projection: NO hull point ever sinks below floorY
+          if (maxPen > 0) {
+            part.root.position.y += maxPen;
+          }
 
-        // Ground contact sliding & spin friction
-        const slideFriction = Math.exp(-9.0 * clampedDt);
-        part.velocity.x *= slideFriction;
-        part.velocity.z *= slideFriction;
+          // Trigger floor blood splatter + expanding floor pool on impact
+          const hitWorldX = px + deepestRx;
+          const hitWorldZ = pz + deepestRz;
+          if (!part.hasHitFloor && deepestDownSpeed >= hitCallbackThreshold) {
+            part.hasHitFloor = true;
+            const hitDistFromComXZ = Math.hypot(deepestRx, deepestRz);
+            // If a peripheral hand/arm tip hit first far from torso COM, allow 1 body-slam pool when torso impacts
+            if (part.zone !== 'torso_waist' || hitDistFromComXZ <= 0.22 * this.worldScale) {
+              part.hasBodyImpactBlood = true;
+            }
+            if (this.onSeveredPartHitFloor) {
+              this.tmpContactWorld.set(hitWorldX, floorY, hitWorldZ);
+              this.onSeveredPartHitFloor(this.tmpContactWorld.clone(), part.zone);
+            }
+          } else if (
+            part.hasHitFloor &&
+            !part.hasBodyImpactBlood &&
+            deepestDownSpeed >= bodyImpactThreshold &&
+            Math.hypot(deepestRx, deepestRz) <= 0.24 * this.worldScale
+          ) {
+            part.hasBodyImpactBlood = true;
+            if (this.onSeveredPartHitFloor) {
+              this.tmpContactWorld.set(px, floorY, pz);
+              this.onSeveredPartHitFloor(this.tmpContactWorld.clone(), part.zone);
+            }
+          }
 
-        const spinFriction = Math.exp(-6.2 * clampedDt);
-        part.angularVelocity.scaleInPlace(spinFriction);
+          // Multi-point rigid-body normal impulse & corrective angular torque distribution
+          const invContacts = 1 / contactCount;
+          for (let c = 0; c < hullLen; c++) {
+            hull[c].rotateByQuaternionToRef(q, this.tmpCorner);
+            const wyPt = part.root.position.y + this.tmpCorner.y;
+            if (floorY - wyPt <= -contactSlop) continue;
 
-        // Realistic gravitational toppling torque so upright severed pieces tilt flat onto the floor
-        const rx = contactX - part.root.position.x;
-        const rz = contactZ - part.root.position.z;
-        const leverSq = rx * rx + rz * rz;
-        if (leverSq > 1e-5) {
-          // Torque tau = (-r) x F_normal_up = (-rz * F, 0, rx * F) tips COM down toward resting flat side
-          const toppleGain = 14.0 * this.worldScale * clampedDt;
-          this.tmpTorque.set(-rz * toppleGain, 0, rx * toppleGain);
-          part.angularVelocity.addInPlace(this.tmpTorque);
-        }
+            const rx = this.tmpCorner.x;
+            const rz = this.tmpCorner.z;
+            const ptVy =
+              part.velocity.y + (part.angularVelocity.z * rx - part.angularVelocity.x * rz);
 
-        // Check resting settle state
-        const linSpeedSq =
-          part.velocity.x * part.velocity.x +
-          part.velocity.y * part.velocity.y +
-          part.velocity.z * part.velocity.z;
-        const angSpeedSq = part.angularVelocity.lengthSquared();
+            if (ptVy < 0) {
+              const e = -ptVy > minBounceSpeed ? FLOOR_RESTITUTION : 0.0;
+              const leverSq = rx * rx + rz * rz;
+              const denom = 1.0 + leverSq * invInertiaR2;
+              const jn = ((-(1.0 + e) * ptVy) / denom) * invContacts;
 
-        if (linSpeedSq < settleLinSpeedSq && angSpeedSq < settleAngSpeedSq) {
-          part.settleTimer += clampedDt;
-          if (part.settleTimer >= 0.25) {
-            part.velocity.set(0, 0, 0);
-            part.angularVelocity.set(0, 0, 0);
-            part.settled = true;
+              part.velocity.y += jn;
+              // Exact Babylon-verified rigid-body floor reaction torque: r x (0, jn, 0) = (-rz*jn, 0, +rx*jn)
+              part.angularVelocity.x += -rz * jn * invInertiaR2;
+              part.angularVelocity.z += rx * jn * invInertiaR2;
+            }
+          }
+
+          if (part.velocity.y < 0) {
+            part.velocity.y = 0;
+          }
+
+          // Continuous gravitational toppling torque from average support point so upright bodies
+          // topple naturally flat onto back/side/chest instead of balancing on a narrow stump
+          const avgRx = sumRx * invContacts;
+          const avgRz = sumRz * invContacts;
+          const supportOffsetSq = avgRx * avgRx + avgRz * avgRz;
+          const comAboveFloor = part.root.position.y - floorY;
+
+          if (supportOffsetSq > 1e-5) {
+            const toppleImpulse = gravityMag * subDt * invInertiaR2;
+            this.tmpTorque.set(-avgRz * toppleImpulse, 0, avgRx * toppleImpulse);
+            part.angularVelocity.addInPlace(this.tmpTorque);
+          } else if (contactCount <= 2 && comAboveFloor > part.flatRestHeight * 1.32) {
+            // Break unstable dead-center vertical balance gently along slash tilt axis
+            const nudge = 2.6 * subDt;
+            part.angularVelocity.x += part.toppleBiasAxis.x * nudge;
+            part.angularVelocity.z += part.toppleBiasAxis.z * nudge;
+          }
+
+          // Realistic damped ground sliding friction & rotational rolling resistance
+          const slideRate = contactCount >= 3 ? 11.5 : 8.5;
+          const slideFriction = Math.exp(-slideRate * subDt);
+          part.velocity.x *= slideFriction;
+          part.velocity.z *= slideFriction;
+
+          const spinRate = contactCount >= 3 ? 9.5 : 5.4;
+          const spinFriction = Math.exp(-spinRate * subDt);
+          part.angularVelocity.scaleInPlace(spinFriction);
+
+          // Safety clamp against extreme corner-impulse angular spikes
+          const angSqAfter = part.angularVelocity.lengthSquared();
+          if (angSqAfter > maxAngSpeedSq) {
+            part.angularVelocity.scaleInPlace(maxAngSpeed / Math.sqrt(angSqAfter));
+          }
+
+          // Settle detection: only freeze once flat/supported and motion has decayed naturally
+          const linSpeedSq =
+            part.velocity.x * part.velocity.x +
+            part.velocity.y * part.velocity.y +
+            part.velocity.z * part.velocity.z;
+          const isStableSupport = contactCount >= 3 || comAboveFloor <= part.flatRestHeight * 1.45;
+
+          if (isStableSupport && linSpeedSq < settleLinSpeedSq && angSqAfter < settleAngSpeedSq) {
+            part.settleTimer += subDt;
+            if (part.settleTimer >= 0.28) {
+              part.velocity.set(0, 0, 0);
+              part.angularVelocity.set(0, 0, 0);
+              part.settled = true;
+              break;
+            }
+          } else {
+            part.settleTimer = 0;
           }
         } else {
           part.settleTimer = 0;
         }
-      } else {
-        part.settleTimer = 0;
       }
     }
   }
@@ -3035,11 +3999,20 @@ export class DismembermentController {
    * - Restores every original `.glb` character mesh's exact visibility & pickability.
    */
   reset(): void {
-    // 1. Restore organ clip planes cleanly
+    // 1. Restore organ clip planes & mark materials dirty so shader defines recompile cleanly
     for (const rec of this.clippedOrganMaterials.values()) {
       rec.material.clipPlane = rec.previousClipPlane;
+      rec.material.markAsDirty(Material.MiscDirtyFlag);
     }
     this.clippedOrganMaterials.clear();
+
+    // 1b. Restore visibility of all hidden upper/severed organ meshes 100%
+    for (const snap of this.hiddenOrganSnapshots.values()) {
+      if (!snap.mesh.isDisposed()) {
+        snap.mesh.isVisible = snap.wasVisible;
+      }
+    }
+    this.hiddenOrganSnapshots.clear();
 
     // 2. Dispose all severed parts & detached meshes (detach cached/original materials first!)
     for (const part of this.severedParts) {
@@ -3049,7 +4022,7 @@ export class DismembermentController {
           m.dispose(false, false);
         }
       }
-      if (!part.capMesh.isDisposed()) {
+      if (part.capMesh && !part.capMesh.isDisposed()) {
         part.capMesh.material = null;
         part.capMesh.dispose(false, false);
       }
@@ -3059,11 +4032,17 @@ export class DismembermentController {
     }
     this.severedParts.length = 0;
 
-    // 3. Dispose all standing stump caps
+    // 3. Dispose all standing stump caps (primary + any per-island secondary caps)
     for (const stump of this.activeStumps) {
       if (!stump.stumpCapMesh.isDisposed()) {
         stump.stumpCapMesh.material = null;
         stump.stumpCapMesh.dispose(false, false);
+      }
+      for (const extraCap of stump.extraStumpCapMeshes) {
+        if (!extraCap.isDisposed()) {
+          extraCap.material = null;
+          extraCap.dispose(false, false);
+        }
       }
     }
     this.activeStumps.length = 0;
@@ -3135,6 +4114,22 @@ export class DismembermentController {
     const minW = bb.minimumWorld;
     const maxW = bb.maximumWorld;
 
+    const { minY, height, scale, centerX } = getBoundsMetrics(bounds);
+    const minY162 = ((minW.y - minY) / height) * REFERENCE_CHARACTER_HEIGHT_M;
+    const maxY162 = ((maxW.y - minY) / height) * REFERENCE_CHARACTER_HEIGHT_M;
+    const minRelX162 = (minW.x - centerX) / scale;
+    const maxRelX162 = (maxW.x - centerX) / scale;
+
+    // On torso_waist or neck_head, NEVER skip head/hair meshes or hanging arm/hand/glove meshes
+    // even if their AABB lies below planePoint.y — they must fall intact with the upper body!
+    if (zone === 'torso_waist') {
+      if (isHeadOrHairMesh(mesh)) return true;
+      const maxAbsX162 = Math.max(Math.abs(minRelX162), Math.abs(maxRelX162));
+      if (maxY162 >= 0.60 && maxAbsX162 > 0.175) return true;
+    } else if (zone === 'neck_head') {
+      if (isHeadOrHairMesh(mesh)) return true;
+    }
+
     // Maximum signed distance of the 8 world AABB corners along severedNormal
     const px = severedNormal.x >= 0 ? maxW.x : minW.x;
     const py = severedNormal.y >= 0 ? maxW.y : minW.y;
@@ -3152,12 +4147,6 @@ export class DismembermentController {
       return true;
     }
 
-    const { minY, height, scale, centerX } = getBoundsMetrics(bounds);
-    const minY162 = ((minW.y - minY) / height) * REFERENCE_CHARACTER_HEIGHT_M;
-    const maxY162 = ((maxW.y - minY) / height) * REFERENCE_CHARACTER_HEIGHT_M;
-    const minRelX162 = (minW.x - centerX) / scale;
-    const maxRelX162 = (maxW.x - centerX) / scale;
-
     if (zone === 'right_arm') {
       return maxY162 >= 0.58 && minY162 <= 1.46 && maxRelX162 >= 0.10;
     }
@@ -3171,33 +4160,88 @@ export class DismembermentController {
   }
 
   /**
-   * Clips `organBuilder.ts` organ materials along the waist bisection plane.
-   * Babylon.js discards fragments with `dot(worldPos, clipPlane) > 0`, so passing
-   * `Plane.FromPositionAndNormal(planePoint, severedNormal)` cleanly clips the upper
-   * detached half and preserves the lower standing viscera up to the waist cut plane.
+   * Inspects EVERY procedural organ mesh from `organBuilder.ts` on `torso_waist` or `neck_head`:
+   * - Any organ lying on the severed/upper side of the cut plane is cleanly hidden so ZERO organs float in mid-air.
+   * - Any organ straddling the cut plane receives an oriented Babylon.js `clipPlane` discarding the severed half cleanly.
+   * - All hidden visibility states & clipPlanes are restored 100% on `reset()`.
    */
-  private applyOrganClipPlane(
+  private applyOrganSevering(
     organsRig: BuiltOrgansRig,
     planePoint: Vector3,
     severedNormal: Vector3
-  ): boolean {
-    const clipPlane = Plane.FromPositionAndNormal(planePoint, severedNormal);
-    let applied = false;
+  ): { readonly clippedAny: boolean; readonly hiddenMeshes: AbstractMesh[] } {
+    organsRig.organRoot.computeWorldMatrix(true);
+
+    // Inset clip plane 1 mm inside the standing stump so clipped viscera never poke through the stump cap
+    const insetPlanePoint = planePoint.subtract(severedNormal.scale(0.001));
+    // Babylon.js discards fragments with dot(worldPos, clipPlane) > 0
+    const clipPlane = Plane.FromPositionAndNormal(insetPlanePoint, severedNormal);
+
+    let clippedAny = false;
+    const hiddenMeshes: AbstractMesh[] = [];
+    const nx = severedNormal.x;
+    const ny = severedNormal.y;
+    const nz = severedNormal.z;
+    const px = planePoint.x;
+    const py = planePoint.y;
+    const pz = planePoint.z;
 
     for (const organMesh of organsRig.allOrganMeshes) {
-      if (!organMesh || organMesh.isDisposed() || !organMesh.material) continue;
-      const mat = organMesh.material;
-      if (!this.clippedOrganMaterials.has(mat)) {
-        this.clippedOrganMaterials.set(mat, {
-          material: mat,
-          previousClipPlane: mat.clipPlane ?? null,
-        });
+      if (!organMesh || organMesh.isDisposed()) continue;
+
+      organMesh.computeWorldMatrix(true);
+      organMesh.refreshBoundingInfo(false, false);
+      const bb = organMesh.getBoundingInfo().boundingBox;
+      const minW = bb.minimumWorld;
+      const maxW = bb.maximumWorld;
+      const centerW = bb.centerWorld;
+
+      const minCornerX = nx >= 0 ? minW.x : maxW.x;
+      const minCornerY = ny >= 0 ? minW.y : maxW.y;
+      const minCornerZ = nz >= 0 ? minW.z : maxW.z;
+      const minSignedDist =
+        (minCornerX - px) * nx + (minCornerY - py) * ny + (minCornerZ - pz) * nz;
+
+      const maxCornerX = nx >= 0 ? maxW.x : minW.x;
+      const maxCornerY = ny >= 0 ? maxW.y : minW.y;
+      const maxCornerZ = nz >= 0 ? maxW.z : minW.z;
+      const maxSignedDist =
+        (maxCornerX - px) * nx + (maxCornerY - py) * ny + (maxCornerZ - pz) * nz;
+
+      const centerSignedDist =
+        (centerW.x - px) * nx + (centerW.y - py) * ny + (centerW.z - pz) * nz;
+
+      const isFullyOrMostlySevered =
+        minSignedDist >= -0.004 || (centerSignedDist > 0.004 && minSignedDist > -0.028);
+
+      if (isFullyOrMostlySevered) {
+        if (!this.hiddenOrganSnapshots.has(organMesh)) {
+          this.hiddenOrganSnapshots.set(organMesh, {
+            mesh: organMesh,
+            wasVisible: organMesh.isVisible,
+          });
+        }
+        organMesh.isVisible = false;
+        hiddenMeshes.push(organMesh);
+        clippedAny = true;
       }
-      mat.clipPlane = clipPlane;
-      applied = true;
+
+      // Apply clipPlane to any straddling or upper organ material (harmless to lower-only organs where fClipDistance < 0)
+      if (maxSignedDist > 0.001 && organMesh.material) {
+        const mat = organMesh.material;
+        if (!this.clippedOrganMaterials.has(mat)) {
+          this.clippedOrganMaterials.set(mat, {
+            material: mat,
+            previousClipPlane: mat.clipPlane ?? null,
+          });
+        }
+        mat.clipPlane = clipPlane;
+        mat.markAsDirty(Material.MiscDirtyFlag);
+        clippedAny = true;
+      }
     }
 
-    return applied;
+    return { clippedAny, hiddenMeshes };
   }
 
   private computeArterialSpurtPoints(
@@ -3237,7 +4281,11 @@ export class DismembermentController {
     slashDirection: Vector3,
     severedNormal: Vector3,
     swingForceN: number
-  ): { readonly velocity: Vector3; readonly angularVelocity: Vector3 } {
+  ): {
+    readonly velocity: Vector3;
+    readonly angularVelocity: Vector3;
+    readonly toppleBiasAxis: Vector3;
+  } {
     const slashUnit =
       isFiniteVec3(slashDirection) && slashDirection.lengthSquared() > 1e-6
         ? slashDirection.clone().normalize()
@@ -3245,41 +4293,49 @@ export class DismembermentController {
           ? Vector3.Cross(Vector3.Up(), severedNormal).normalize()
           : Vector3.Right();
 
-    const forceFactor = Math.max(0.7, Math.min(1.8, (Number.isFinite(swingForceN) ? swingForceN : 800) / 850));
+    // Project slash onto the cut plane for realistic clean shear sliding off the stump
+    const shearDir = slashUnit.subtract(severedNormal.scale(Vector3.Dot(slashUnit, severedNormal)));
+    if (shearDir.lengthSquared() > 1e-5) {
+      shearDir.normalize();
+    } else {
+      shearDir.copyFrom(slashUnit);
+    }
 
-    // Biomechanical mass scaling: heavier torso separates slower and tumbles heavier than an arm or head
-    let sweepSpeed = 1.25;
-    let recoilSpeed = 0.42;
-    let liftSpeed = 0.24;
-    let spinMag = 3.4;
+    const forceFactor = Math.max(0.7, Math.min(1.65, (Number.isFinite(swingForceN) ? swingForceN : 900) / 900));
+
+    // Biomechanical mass scaling: torso slides cleanly off waist stump and tilts/topples heavily
+    let shearSpeed = 1.15;
+    let recoilSpeed = 0.28;
+    let liftSpeed = 0.14;
+    let spinMag = 3.1;
 
     if (zone === 'torso_waist') {
-      sweepSpeed = 0.72;
-      recoilSpeed = 0.28;
-      liftSpeed = 0.08;
-      spinMag = 1.65;
+      shearSpeed = 0.92;
+      recoilSpeed = 0.12;
+      liftSpeed = 0.04;
+      spinMag = 2.15;
     } else if (zone === 'neck_head') {
-      sweepSpeed = 1.45;
-      recoilSpeed = 0.48;
-      liftSpeed = 0.36;
-      spinMag = 4.6;
+      shearSpeed = 1.38;
+      recoilSpeed = 0.36;
+      liftSpeed = 0.22;
+      spinMag = 4.2;
     } else if (zone === 'left_leg' || zone === 'right_leg') {
-      sweepSpeed = 0.88;
-      recoilSpeed = 0.30;
-      liftSpeed = 0.14;
-      spinMag = 2.2;
+      shearSpeed = 0.86;
+      recoilSpeed = 0.24;
+      liftSpeed = 0.08;
+      spinMag = 2.1;
     }
 
     const scale = this.worldScale;
-    const velocity = slashUnit
-      .scale(sweepSpeed * forceFactor * scale)
+    const velocity = shearDir
+      .scale(shearSpeed * forceFactor * scale)
       .add(severedNormal.scale(recoilSpeed * forceFactor * scale));
     velocity.y += liftSpeed * forceFactor * scale;
 
-    // Spin axis perpendicular to both severedNormal and slash travel direction
-    let spinAxis = Vector3.Cross(severedNormal, slashUnit);
+    // Spin axis tips the severed upper torso/limb cleanly in the slash direction so it topples naturally
+    let spinAxis = Vector3.Cross(severedNormal, shearDir);
     if (spinAxis.lengthSquared() < 1e-4) {
-      spinAxis = Vector3.Cross(Vector3.Up(), slashUnit);
+      spinAxis = Vector3.Cross(Vector3.Up(), shearDir);
     }
     if (spinAxis.lengthSquared() < 1e-4) {
       spinAxis = Vector3.Right();
@@ -3287,7 +4343,20 @@ export class DismembermentController {
       spinAxis.normalize();
     }
 
+    // Subtle secondary pitch/roll asymmetry ensures torso topples naturally onto back/side/chest
+    const toppleBiasAxis = new Vector3(spinAxis.x, 0, spinAxis.z);
+    if (toppleBiasAxis.lengthSquared() < 1e-4) {
+      toppleBiasAxis.set(1, 0, 0.35).normalize();
+    } else {
+      toppleBiasAxis.normalize();
+    }
+
     const angularVelocity = spinAxis.scale(spinMag * forceFactor);
-    return { velocity, angularVelocity };
+    if (zone === 'torso_waist') {
+      // Slight backward/forward tumble bias so upper torso never falls dead-vertical onto flat stump
+      angularVelocity.x += (angularVelocity.x >= 0 ? 0.45 : -0.45);
+    }
+
+    return { velocity, angularVelocity, toppleBiasAxis };
   }
 }

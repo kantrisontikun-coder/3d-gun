@@ -624,7 +624,7 @@ export function simulateSlash(input: SlashSimulationInput): SlashSimulationResul
     return !meta.isSlashVisual && !meta.isStabVisual && Boolean(meta.isCharacterBody);
   };
 
-  const clampedForceN = Math.max(60, Math.min(1200, Number.isFinite(swingForceN) ? swingForceN : 320));
+  const clampedForceN = Math.max(60, Math.min(1500, Number.isFinite(swingForceN) ? swingForceN : 900));
   const forceFactor = clampedForceN / 320;
   const actualDepthCm: number[] = [];
   const bottomPoints: Vector3[] = [];

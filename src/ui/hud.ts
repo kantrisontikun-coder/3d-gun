@@ -517,9 +517,9 @@ export class BallisticsHudController {
             <div class="stab-slider-cell">
               <div class="stab-slider-hdr">
                 <label for="slider-slash-force">แรงเหวี่ยงฟัน</label>
-                <span id="val-slash-force" class="slider-num">320 นิวตัน</span>
+                <span id="val-slash-force" class="slider-num">900 นิวตัน</span>
               </div>
-              <input id="slider-slash-force" type="range" min="80" max="1200" step="10" value="320" />
+              <input id="slider-slash-force" type="range" min="80" max="1500" step="10" value="900" />
             </div>
             <div class="stab-slider-cell">
               <div class="stab-slider-hdr">
@@ -530,7 +530,7 @@ export class BallisticsHudController {
             </div>
           </div>
 
-          <div id="slash-sever-hint" class="slash-sever-hint hidden" role="status" aria-live="polite">⚡ แรงฟันถึงเกณฑ์ตัดขาดได้</div>
+          <div id="slash-sever-hint" class="slash-sever-hint hidden" role="status" aria-live="polite">⚡ แรงฟันถึงเกณฑ์ตัดขาดได้ (900 / 1500 นิวตัน)</div>
 
           <div class="stab-actions-row">
             <button type="button" id="btn-slash-draw" class="btn btn-xs slash-draw-btn" title="ลากนิ้วข้ามร่างกายเพื่อวาดแนวฟัน">✏️ วาดเส้นฟัน</button>
@@ -1500,6 +1500,10 @@ export class BallisticsHudController {
     }
     this.slashDismemberBtn.classList.toggle('active', state.dismembermentEnabled);
     this.slashDismemberBtn.textContent = state.dismembermentEnabled ? 'ตัดขาด: เปิด' : 'ตัดขาด: ปิด';
+    if (Number(this.slashForceSlider.value) !== state.swingForceN) {
+      this.slashForceSlider.value = String(state.swingForceN);
+    }
+    this.slashForceValEl.textContent = `${state.swingForceN} นิวตัน`;
     const showHint = Boolean(state.canSeverWithCurrentSettings && state.severHintTh);
     this.slashSeverHintEl.classList.toggle('hidden', !showHint);
     if (state.severHintTh) {

@@ -618,6 +618,9 @@ export class OrganPhysicsController {
   private rightCollapseSmooth = 0;
   private disposed = false;
 
+  private readonly suspendedMeshes = new Set<AbstractMesh>();
+  private upperThoraxSevered = false;
+
   // Pre-allocated scratch math objects (zero GC allocations during update/impulses)
   private readonly tmpWorldCentroid = new Vector3();
   private readonly tmpDir = new Vector3();
@@ -1197,8 +1200,8 @@ export class OrganPhysicsController {
         ? evaluateCardiacSystoleCurve((this.heartPhase01 + 0.89) % 1) * hypovolemiaPulseDamp
         : 0;
 
-    // Respiratory cycle wave (0 = end expiration, 1 = peak inspiration)
-    const breathWave = rr > 0 ? evaluateRespirationCurve(this.breathPhase01) : 0;
+    // Respiratory cycle wave (0 = end expiration, 1 = peak inspiration); halted when upper thorax is severed
+    const breathWave = !this.upperThoraxSevered && rr > 0 ? evaluateRespirationCurve(this.breathPhase01) : 0;
 
     // Sub-step spring integration when dt > 0.025s for rock-solid unconditional stability
     const subSteps = clampedDt > 0.025 ? 2 : 1;
@@ -1207,13 +1210,14 @@ export class OrganPhysicsController {
     for (let i = 0; i < this.entries.length; i++) {
       const entry = this.entries[i];
       if (entry.mesh.isDisposed()) continue;
+      if (!entry.mesh.isVisible || this.suspendedMeshes.has(entry.mesh)) continue;
 
       this.stepOrganSpring(entry, subDt, subSteps);
       this.applyCombinedTransform(
         entry,
-        cardiacSystole,
-        cardiacTwistRad,
-        arterialPulse,
+        this.upperThoraxSevered ? 0 : cardiacSystole,
+        this.upperThoraxSevered ? 0 : cardiacTwistRad,
+        this.upperThoraxSevered ? 0 : arterialPulse,
         breathWave
       );
     }
@@ -1503,11 +1507,38 @@ export class OrganPhysicsController {
   }
 
   /**
+   * Suspends physiological motion & spring updates for severed/hidden upper organs
+   * so severed viscera never drift upward or bob in mid-air after torso/neck dismemberment.
+   */
+  public suspendOrgans(meshes: readonly AbstractMesh[], pauseUpperThoraxDrift = false): void {
+    if (this.disposed) return;
+    if (pauseUpperThoraxDrift) {
+      this.upperThoraxSevered = true;
+    }
+    for (let i = 0; i < meshes.length; i++) {
+      this.suspendedMeshes.add(meshes[i]);
+    }
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      if (!this.suspendedMeshes.has(entry.mesh)) continue;
+      entry.disp.set(0, 0, 0);
+      entry.vel.set(0, 0, 0);
+      entry.rotDisp.set(0, 0, 0);
+      entry.rotVel.set(0, 0, 0);
+      entry.strainDisp.set(0, 0, 0);
+      entry.strainVel.set(0, 0, 0);
+    }
+  }
+
+  /**
    * Resets all physiological state, phase accumulators, and soft-body spring velocities,
    * restoring every tracked organ mesh to its exact initial rest transform.
    */
   public reset(): void {
     if (this.disposed) return;
+
+    this.suspendedMeshes.clear();
+    this.upperThoraxSevered = false;
 
     this.state.bloodLossMl = 0;
     this.state.bloodLossPct = null;
