@@ -88,9 +88,9 @@ export function alignNodeToBladeBasis(
   Quaternion.FromRotationMatrixToRef(rotMat, node.rotationQuaternion);
 }
 
-function tagNonPickable(mesh: AbstractMesh): void {
+function tagNonPickable(mesh: AbstractMesh, isWoundDecal = false): void {
   mesh.isPickable = false;
-  mesh.metadata = { isStabVisual: true };
+  mesh.metadata = isWoundDecal ? { isStabVisual: true, isWoundDecal: true } : { isStabVisual: true };
 }
 
 /**
@@ -119,10 +119,10 @@ export function getCachedWoundDecalTexture(
   // Optional subtle oval/ring guard contusion bruise when full blade embeds with guard impact
   if (spec.hiltBruise && !spec.isExit) {
     const bruiseGrad = ctx.createRadialGradient(cx, cy, size * 0.16, cx, cy, size * 0.46);
-    bruiseGrad.addColorStop(0, 'rgba(92, 24, 58, 0.0)');
-    bruiseGrad.addColorStop(0.55, 'rgba(110, 28, 64, 0.34)');
-    bruiseGrad.addColorStop(0.78, 'rgba(72, 20, 52, 0.44)');
-    bruiseGrad.addColorStop(1, 'rgba(60, 18, 45, 0.0)');
+    bruiseGrad.addColorStop(0, 'rgba(112, 24, 54, 0.0)');
+    bruiseGrad.addColorStop(0.55, 'rgba(124, 28, 60, 0.34)');
+    bruiseGrad.addColorStop(0.78, 'rgba(86, 20, 48, 0.42)');
+    bruiseGrad.addColorStop(1, 'rgba(72, 16, 40, 0.0)');
     ctx.save();
     ctx.translate(cx, cy);
     ctx.scale(1.0, 0.72);
@@ -133,13 +133,13 @@ export function getCachedWoundDecalTexture(
     ctx.restore();
   }
 
-  // Rich wet dark-crimson hemorrhagic halo (wider & slightly more ragged on exit wounds)
+  // Rich wet crimson hemorrhagic halo (#960C14–#B80F1A, never dark oil)
   const haloRadius = spec.isExit ? size * 0.44 : size * 0.39;
   const haloGrad = ctx.createRadialGradient(cx, cy, 4, cx, cy, haloRadius);
-  haloGrad.addColorStop(0, 'rgba(136, 8, 16, 0.92)');
-  haloGrad.addColorStop(0.42, 'rgba(148, 12, 22, 0.62)');
-  haloGrad.addColorStop(0.75, 'rgba(108, 8, 16, 0.28)');
-  haloGrad.addColorStop(1, 'rgba(92, 6, 12, 0.0)');
+  haloGrad.addColorStop(0, 'rgba(184, 15, 26, 0.96)');
+  haloGrad.addColorStop(0.42, 'rgba(164, 13, 23, 0.72)');
+  haloGrad.addColorStop(0.75, 'rgba(132, 10, 18, 0.34)');
+  haloGrad.addColorStop(1, 'rgba(122, 9, 16, 0.0)');
   ctx.save();
   ctx.translate(cx, cy);
   ctx.scale(1, spec.edgeType === 'round' ? 0.9 : spec.isExit ? 0.68 : 0.56);
@@ -149,9 +149,9 @@ export function getCachedWoundDecalTexture(
   ctx.fill();
   ctx.restore();
 
-  // Exit wound radiating blood smear droplets around everted margin
+  // Exit wound radiating crimson blood smear droplets around everted margin
   if (spec.isExit) {
-    ctx.fillStyle = 'rgba(116, 6, 14, 0.72)';
+    ctx.fillStyle = 'rgba(162, 12, 22, 0.84)';
     for (let i = 0; i < 8; i++) {
       const ang = (i / 8) * Math.PI * 2 + 0.35;
       const dist = size * (0.24 + (i % 3) * 0.055);
@@ -164,19 +164,19 @@ export function getCachedWoundDecalTexture(
   }
 
   if (spec.edgeType === 'round') {
-    // Pinpoint circular puncture with wet crimson rim & dark abrasion collar
-    ctx.fillStyle = 'rgba(128, 12, 20, 0.92)';
+    // Pinpoint circular puncture with rich glossy crimson rim & deep wet crimson core
+    ctx.fillStyle = 'rgba(180, 16, 26, 0.96)';
     ctx.beginPath();
     ctx.arc(cx, cy, size * (spec.isExit ? 0.17 : 0.145), 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = 'rgba(22, 2, 6, 0.98)';
+    ctx.fillStyle = 'rgba(84, 6, 12, 0.98)';
     ctx.beginPath();
     ctx.arc(cx, cy, size * (spec.isExit ? 0.10 : 0.085), 0, Math.PI * 2);
     ctx.fill();
 
     // Radiating micro-splits on skin entry/exit
-    ctx.strokeStyle = 'rgba(58, 4, 10, 0.9)';
+    ctx.strokeStyle = 'rgba(122, 9, 16, 0.92)';
     ctx.lineWidth = 2.4;
     for (let i = 0; i < 4; i++) {
       const a = (i * Math.PI) / 2 + 0.4;
@@ -190,7 +190,7 @@ export function getCachedWoundDecalTexture(
     const halfLen = size * 0.39;
     const halfGap = size * (spec.isExit ? 0.088 : 0.07);
 
-    ctx.fillStyle = 'rgba(146, 10, 20, 0.92)';
+    ctx.fillStyle = 'rgba(186, 16, 27, 0.96)';
     ctx.beginPath();
     ctx.moveTo(cx - halfLen - 6, cy);
     ctx.quadraticCurveTo(cx, cy - halfGap * 1.65, cx + halfLen + 6, cy);
@@ -198,7 +198,7 @@ export function getCachedWoundDecalTexture(
     ctx.closePath();
     ctx.fill();
 
-    ctx.fillStyle = 'rgba(20, 2, 6, 0.98)';
+    ctx.fillStyle = 'rgba(82, 6, 12, 0.98)';
     ctx.beginPath();
     ctx.moveTo(cx - halfLen, cy);
     ctx.quadraticCurveTo(cx, cy - halfGap, cx + halfLen, cy);
@@ -206,9 +206,9 @@ export function getCachedWoundDecalTexture(
     ctx.closePath();
     ctx.fill();
 
-    // Subtle glossy wet tissue highlight along upper slit lip
-    ctx.strokeStyle = 'rgba(255, 170, 178, 0.32)';
-    ctx.lineWidth = 2.0;
+    // Crisp glossy wet specular highlight along upper slit lip
+    ctx.strokeStyle = 'rgba(255, 185, 192, 0.48)';
+    ctx.lineWidth = 2.2;
     ctx.beginPath();
     ctx.moveTo(cx - halfLen * 0.65, cy - halfGap * 0.72);
     ctx.quadraticCurveTo(cx, cy - halfGap * 1.25, cx + halfLen * 0.65, cy - halfGap * 0.72);
@@ -219,8 +219,8 @@ export function getCachedWoundDecalTexture(
     const halfGap = size * (spec.isExit ? 0.095 : 0.076);
     const bluntHalf = size * (spec.isExit ? 0.048 : 0.038);
 
-    // Outer wet vital dermal margin
-    ctx.fillStyle = 'rgba(148, 12, 22, 0.92)';
+    // Outer wet vital crimson dermal margin
+    ctx.fillStyle = 'rgba(186, 16, 27, 0.96)';
     ctx.beginPath();
     ctx.moveTo(cx + halfLen + 7, cy);
     ctx.quadraticCurveTo(cx + halfLen * 0.12, cy - halfGap * 1.65, cx - halfLen, cy - bluntHalf * 1.8);
@@ -229,8 +229,8 @@ export function getCachedWoundDecalTexture(
     ctx.closePath();
     ctx.fill();
 
-    // Inner dark wound cavity
-    ctx.fillStyle = 'rgba(20, 2, 6, 0.98)';
+    // Inner deep wet crimson wound cavity (never pitch black)
+    ctx.fillStyle = 'rgba(82, 6, 12, 0.98)';
     ctx.beginPath();
     ctx.moveTo(cx + halfLen, cy);
     ctx.quadraticCurveTo(cx + halfLen * 0.1, cy - halfGap, cx - halfLen + 4, cy - bluntHalf);
@@ -244,8 +244,8 @@ export function getCachedWoundDecalTexture(
     ctx.fill();
 
     // Wet specular tissue rim highlight
-    ctx.strokeStyle = 'rgba(255, 175, 182, 0.30)';
-    ctx.lineWidth = 2.0;
+    ctx.strokeStyle = 'rgba(255, 188, 194, 0.46)';
+    ctx.lineWidth = 2.2;
     ctx.beginPath();
     ctx.moveTo(cx + halfLen * 0.72, cy - halfGap * 0.45);
     ctx.quadraticCurveTo(cx, cy - halfGap * 1.25, cx - halfLen * 0.65, cy - bluntHalf * 1.15);
@@ -253,7 +253,7 @@ export function getCachedWoundDecalTexture(
 
     // Serrated spine: draw abraded/scalloped drag marks near the blunt (-X) corner
     if (spec.edgeType === 'serrated') {
-      ctx.fillStyle = 'rgba(130, 18, 26, 0.9)';
+      ctx.fillStyle = 'rgba(164, 18, 28, 0.94)';
       for (let i = 0; i < 6; i++) {
         const sx = cx - halfLen - 3 - (i % 2) * 5;
         const sy = cy - bluntHalf * 2.2 + i * (bluntHalf * 0.88);
@@ -261,7 +261,7 @@ export function getCachedWoundDecalTexture(
         ctx.arc(sx, sy, 3.4, 0, Math.PI * 2);
         ctx.fill();
       }
-      ctx.strokeStyle = 'rgba(72, 8, 14, 0.9)';
+      ctx.strokeStyle = 'rgba(122, 10, 18, 0.92)';
       ctx.lineWidth = 2.1;
       for (let i = -2; i <= 2; i++) {
         ctx.beginPath();
@@ -343,19 +343,27 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
     isExit ? 0.022 : 0.018,
     slitWidthCm * CM_TO_WORLD * (hiltBruise && !isExit ? 2.25 : isExit ? 1.85 : 1.7)
   );
-  const decalSize = new Vector3(baseExtentWorld, baseExtentWorld, 0.065);
+  // Tight 2.4 cm projection depth prevents decals from bleeding onto opposite or adjacent limbs
+  const decalSize = new Vector3(baseExtentWorld, baseExtentWorld, 0.024);
 
   let decal: Mesh | null = null;
-  const tryProject = (cullBackFaces: boolean): Mesh | null => {
+  const tryProjectFrontOnly = (): Mesh | null => {
     try {
       const m = MeshBuilder.CreateDecal(name, sourceMesh, {
         position: position.clone(),
         normal: norm,
         size: decalSize,
         angle,
-        cullBackFaces,
+        cullBackFaces: true,
       });
       if (m.getTotalVertices() === 0) {
+        m.dispose(false, true);
+        return null;
+      }
+      m.computeWorldMatrix(true);
+      m.refreshBoundingInfo(true, true);
+      const centerDist = Vector3.Distance(m.getBoundingInfo().boundingBox.centerWorld, position);
+      if (!Number.isFinite(centerDist) || centerDist > Math.max(0.02, baseExtentWorld * 0.75)) {
         m.dispose(false, true);
         return null;
       }
@@ -365,12 +373,12 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
     }
   };
 
-  decal = tryProject(true) ?? tryProject(false);
+  decal = tryProjectFrontOnly();
 
-  // Tangent-aligned surface plane fallback guarantees exit/entry wounds render even across mesh seams
+  // Tangent-aligned surface plane fallback guarantees entry/exit wounds stay strictly at exact skin point
   if (!decal) {
     const plane = MeshBuilder.CreatePlane(name, { size: baseExtentWorld }, scene);
-    plane.position.copyFrom(position.add(norm.scale(0.0026)));
+    plane.position.copyFrom(position.add(norm.scale(0.0024)));
     const projectedX = basis.widthAxis.subtract(norm.scale(Vector3.Dot(basis.widthAxis, norm)));
     const xAxis =
       projectedX.lengthSquared() > 1e-6
@@ -389,16 +397,20 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
   const cachedTex = getCachedWoundDecalTexture(scene, { edgeType, hiltBruise, isExit });
   const mat = new StandardMaterial(`mat_${name}`, scene);
   mat.diffuseTexture = cachedTex;
-  mat.emissiveTexture = cachedTex;
+  mat.diffuseTexture.hasAlpha = true;
   mat.useAlphaFromDiffuseTexture = true;
+  mat.diffuseColor = new Color3(1.0, 1.0, 1.0);
+  mat.emissiveColor = new Color3(0.16, 0.01, 0.015);
+  mat.specularColor = new Color3(0.68, 0.28, 0.30);
+  mat.specularPower = 64;
   mat.backFaceCulling = false;
-  mat.disableLighting = true;
+  mat.disableLighting = false;
   mat.zOffset = zOffset;
   mat.metadata = { usesCachedTexture: true };
 
   decal.material = mat;
   decal.renderingGroupId = 0;
-  tagNonPickable(decal);
+  tagNonPickable(decal, true);
   return decal;
 }
 

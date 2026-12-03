@@ -434,11 +434,11 @@ function getBloodMaskPixels(): Uint8Array {
       const tipPooling = clamp(1 - u * 1.4, 0, 1);
       const meniscusRim = 1 - smoothstep(0.0, 0.075, distInside);
 
-      // Deep wet dark-crimson core with slightly brighter translucent ruby rim along the meniscus
-      const r = clamp(72 + 44 * mottle + 42 * meniscusRim - 16 * tipPooling, 52, 162);
-      const g = clamp(4 + 5 * mottle + 8 * meniscusRim, 2, 18);
-      const b = clamp(7 + 7 * mottle + 10 * meniscusRim, 4, 24);
-      const alpha = edgeMask * (0.86 + 0.12 * tipPooling - 0.14 * meniscusRim * (1 - mottle));
+      // Rich wet crimson core (#8A0B13–#B80F1A) with vivid oxygenated ruby meniscus rim
+      const r = clamp(152 + 42 * mottle + 34 * meniscusRim - 12 * tipPooling, 134, 224);
+      const g = clamp(12 + 7 * mottle + 10 * meniscusRim, 9, 30);
+      const b = clamp(18 + 9 * mottle + 12 * meniscusRim, 13, 38);
+      const alpha = edgeMask * (0.88 + 0.10 * tipPooling - 0.14 * meniscusRim * (1 - mottle));
 
       data[idx] = Math.round(r);
       data[idx + 1] = Math.round(g);
@@ -2601,12 +2601,12 @@ function ensureBloodCoatMaterial(state: WeaponInstanceState): {
   mat.albedoTexture = tex;
   mat.useAlphaFromAlbedoTexture = true;
   mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-  mat.metallic = 0.06;
-  mat.roughness = 0.09;
-  mat.emissiveColor = new Color3(0.065, 0.004, 0.007);
+  mat.metallic = 0.0;
+  mat.roughness = 0.16;
+  mat.emissiveColor = new Color3(0.16, 0.01, 0.015);
   mat.clearCoat.isEnabled = true;
-  mat.clearCoat.intensity = 1.0;
-  mat.clearCoat.roughness = 0.04;
+  mat.clearCoat.intensity = 0.9;
+  mat.clearCoat.roughness = 0.08;
   if (!state.scene.environmentTexture) {
     mat.reflectionTexture = getStudioReflectionFallback(state.scene);
   }
@@ -2780,9 +2780,10 @@ export function setWeaponBloodStain(
   // - u = depth aligns directly with the organic wavy wet edge mask around texU = 0.50
   // - depth = 1.0 shifts entire blade [0..0.40] below the mask minimum (0.422) for 100% coverage
   tex.uOffset = 0.61 - depth * 0.61;
-  mat.alpha = 0.25 + 0.75 * alpha;
-  mat.clearCoat.intensity = 0.45 + 0.55 * alpha;
-  mat.emissiveColor.set(0.065 * alpha, 0.004 * alpha, 0.007 * alpha);
+  mat.alpha = 0.30 + 0.70 * alpha;
+  mat.clearCoat.intensity = 0.55 + 0.35 * alpha;
+  mat.clearCoat.roughness = 0.08;
+  mat.emissiveColor.set(0.16 * alpha, 0.01 * alpha, 0.015 * alpha);
 
   state.bloodMesh.isPickable = false;
   state.bloodMesh.isVisible = true;

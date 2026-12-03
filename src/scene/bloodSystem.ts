@@ -2,11 +2,14 @@ import {
   Color3,
   Color4,
   DynamicTexture,
+  Matrix,
   Mesh,
   MeshBuilder,
   ParticleSystem,
   PBRMaterial,
+  PickingInfo,
   Quaternion,
+  Ray,
   Scene,
   StandardMaterial,
   TransformNode,
@@ -20,6 +23,7 @@ import type {
   SurfaceType,
   VitalsSnapshot,
 } from '../types';
+import { isFiniteVector3, isOuterBodySkinMesh } from './stabEngine';
 
 const ARTERIAL_ORGANS = new Set<OrganId>(['heart', 'aorta']);
 const ARTERIAL_ZONES = new Set<AnatomicalZoneId>([
@@ -36,6 +40,18 @@ export const MAX_ACTIVE_BLEEDING_PARTICLE_SYSTEMS = 6;
 export const MAX_TOTAL_BLEEDING_PARTICLES = 750;
 const STAB_TAMPONADE_RATE_MULT = 0.25;
 const STAB_WITHDRAWAL_SURGE_DURATION_SEC = 2.5;
+
+/** Surface-hugging blood trail tracing constants (model scale: 1.0 = 1m = 100cm) */
+const STREAK_SURFACE_EPSILON = 0.0022;
+const STREAK_PROBE_OFFSET = 0.018;
+const STREAK_MAX_JUMP_WORLD = 0.035; // 3.5 cm max probe snap distance
+const STREAK_FLOOR_STOP_Y = 0.025; // Stop cleanly right above ankles/floor
+const GRAVITY_DOWN = new Vector3(0, -1, 0);
+
+/** Vivid crimson particle tint palette paired with pure-white droplet alpha texture */
+const PARTICLE_CRIMSON_1 = new Color4(0.82, 0.06, 0.09, 0.95);
+const PARTICLE_CRIMSON_2 = new Color4(0.55, 0.03, 0.05, 0.90);
+const PARTICLE_CRIMSON_DEAD = new Color4(0.32, 0.015, 0.025, 0.0);
 
 export interface StabBloodInput {
   readonly woundId: string;
@@ -92,6 +108,28 @@ interface PendingSpatterBurst {
   fired: boolean;
 }
 
+interface SkinStreakRibbon {
+  readonly mesh: Mesh;
+  readonly segmentCount: number;
+  readonly indicesPerSeg: number;
+  readonly startProgress: number;
+  readonly endProgress: number;
+}
+
+interface OverhangDropOff {
+  readonly pointLocal: Vector3;
+  readonly normalLocal: Vector3;
+  readonly triggerProgress: number;
+  dripTimerSec: number;
+}
+
+interface TracedSurfacePath {
+  readonly points: Vector3[];
+  readonly normals: Vector3[];
+  readonly overhangPoint: Vector3 | null;
+  readonly overhangNormal: Vector3 | null;
+}
+
 interface WoundBloodSite {
   woundId: string;
   sourceMode: 'firearm' | 'stab' | 'slash';
@@ -99,13 +137,13 @@ interface WoundBloodSite {
   appearAtU: number; // 0.35 for firearm entry impact, 0.85 for firearm exit rupture, 0 for stab/slash
   root: TransformNode;
   meshes: Mesh[];
-  worldOriginLocal: Vector3; // local to subjectRig
+  worldOriginLocal: Vector3; // local to bodyBloodRoot / subjectRig
   normalLocal: Vector3;
   isArterial: boolean;
   isExit: boolean;
   surfaceType: SurfaceType;
-  skinRivuletMesh: Mesh | null;
-  skinRivuletMaxLen: number;
+  streakRibbons: SkinStreakRibbon[];
+  overhangDropOffs: OverhangDropOff[];
   clothStainMesh: Mesh | null;
   clothBaseScale: number;
   clothMaxScale: number;
@@ -133,16 +171,52 @@ interface ManagedParticleEntry {
   isArterial: boolean;
 }
 
+function hashSeed(str: string, salt: number): number {
+  let h = (2166136261 ^ salt) >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return (h % 10000) / 1000;
+}
+
+/**
+ * Interleaves DOUBLESIDE ribbon indices per segment so setting `subMeshes[0].indexCount`
+ * reveals front & back faces smoothly segment-by-segment with zero per-frame raycasts.
+ */
+function interleaveDoubleSideRibbonIndices(mesh: Mesh, segmentCount: number): number {
+  const raw = mesh.getIndices();
+  if (!raw || segmentCount <= 0) return 6;
+  const expected = segmentCount * 12;
+  if (raw.length === expected) {
+    const half = segmentCount * 6;
+    const out = new Uint32Array(expected);
+    for (let s = 0; s < segmentCount; s++) {
+      for (let k = 0; k < 6; k++) {
+        out[s * 12 + k] = raw[s * 6 + k];
+        out[s * 12 + 6 + k] = raw[half + s * 6 + k];
+      }
+    }
+    mesh.setIndices(out);
+    return 12;
+  }
+  return 6;
+}
+
+/**
+ * Pure-white soft-edged droplet alpha DynamicTexture (64x64 <= 256x256, cached once).
+ * Pure white RGB ensures ParticleSystem color1/color2 tinting NEVER double-darkens droplets.
+ */
 function createBloodDropletTexture(scene: Scene): DynamicTexture {
   const tex = new DynamicTexture('tex_blood_droplet_shared', { width: 64, height: 64 }, scene, true);
   tex.hasAlpha = true;
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   ctx.clearRect(0, 0, 64, 64);
-  const g = ctx.createRadialGradient(26, 24, 3, 32, 32, 29);
-  g.addColorStop(0.0, 'rgba(255, 76, 80, 1.0)');
-  g.addColorStop(0.35, 'rgba(196, 12, 20, 0.98)');
-  g.addColorStop(0.76, 'rgba(104, 4, 10, 0.86)');
-  g.addColorStop(1.0, 'rgba(58, 0, 4, 0.0)');
+  const g = ctx.createRadialGradient(28, 26, 3, 32, 32, 29);
+  g.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+  g.addColorStop(0.45, 'rgba(255, 255, 255, 0.96)');
+  g.addColorStop(0.78, 'rgba(255, 255, 255, 0.62)');
+  g.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
   ctx.fillStyle = g;
   ctx.beginPath();
   ctx.arc(32, 32, 29, 0, Math.PI * 2);
@@ -151,91 +225,65 @@ function createBloodDropletTexture(scene: Scene): DynamicTexture {
   return tex;
 }
 
-function createSkinRivuletTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('tex_blood_rivulet', { width: 128, height: 256 }, scene, true);
+/**
+ * Pure-white feathered ribbon alpha mask (64x128 <= 256x256, cached once) for surface-hugging
+ * skin blood streak ribbons. Pure white RGB guarantees zero double-darkening with PBR albedoColor.
+ */
+function createBloodStreakMaskTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('tex_blood_streak_mask', { width: 64, height: 128 }, scene, true);
   tex.hasAlpha = true;
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.clearRect(0, 0, 128, 256);
+  ctx.clearRect(0, 0, 64, 128);
 
-  // Thick pooling source crown at top of wound + rich sinuous primary dark-crimson gravity stream
-  const crownGrad = ctx.createRadialGradient(64, 16, 4, 64, 22, 36);
-  crownGrad.addColorStop(0.0, 'rgba(62, 3, 8, 0.98)');
-  crownGrad.addColorStop(0.65, 'rgba(116, 7, 14, 0.88)');
-  crownGrad.addColorStop(1.0, 'rgba(116, 7, 14, 0.0)');
-  ctx.fillStyle = crownGrad;
-  ctx.beginPath();
-  ctx.ellipse(64, 18, 36, 20, 0, 0, Math.PI * 2);
-  ctx.fill();
+  // Across ribbon width (U: 0..1 -> x: 0..64): opaque glossy core with smooth feathered edges
+  const gradX = ctx.createLinearGradient(0, 0, 64, 0);
+  gradX.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
+  gradX.addColorStop(0.16, 'rgba(255, 255, 255, 0.84)');
+  gradX.addColorStop(0.35, 'rgba(255, 255, 255, 0.98)');
+  gradX.addColorStop(0.65, 'rgba(255, 255, 255, 0.98)');
+  gradX.addColorStop(0.84, 'rgba(255, 255, 255, 0.84)');
+  gradX.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = gradX;
+  ctx.fillRect(0, 0, 64, 128);
 
-  const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0.0, 'rgba(72, 3, 9, 0.98)');
-  grad.addColorStop(0.42, 'rgba(118, 7, 14, 0.96)');
-  grad.addColorStop(0.84, 'rgba(148, 10, 18, 0.96)');
-  grad.addColorStop(1.0, 'rgba(98, 6, 12, 0.0)');
-
-  ctx.fillStyle = grad;
-  ctx.beginPath();
-  ctx.moveTo(46, 6);
-  ctx.bezierCurveTo(38, 66, 52, 128, 44, 192);
-  ctx.bezierCurveTo(40, 228, 50, 250, 64, 250);
-  ctx.bezierCurveTo(78, 250, 88, 228, 82, 192);
-  ctx.bezierCurveTo(74, 128, 86, 66, 80, 6);
-  ctx.closePath();
-  ctx.fill();
-
-  // Branching right satellite trickle with glossy bead head
-  ctx.fillStyle = 'rgba(108, 6, 13, 0.88)';
-  ctx.beginPath();
-  ctx.moveTo(82, 14);
-  ctx.bezierCurveTo(96, 60, 88, 114, 96, 174);
-  ctx.bezierCurveTo(99, 192, 92, 202, 87, 194);
-  ctx.bezierCurveTo(81, 182, 83, 126, 76, 30);
-  ctx.closePath();
-  ctx.fill();
-
-  // Branching left finer trickle
-  ctx.fillStyle = 'rgba(98, 5, 11, 0.82)';
-  ctx.beginPath();
-  ctx.moveTo(45, 18);
-  ctx.bezierCurveTo(32, 62, 39, 106, 33, 152);
-  ctx.arc(36, 156, 5.5, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Glossy wet specular ridge highlight down main stream
-  ctx.strokeStyle = 'rgba(255, 195, 200, 0.36)';
-  ctx.lineWidth = 3.5;
-  ctx.beginPath();
-  ctx.moveTo(58, 16);
-  ctx.bezierCurveTo(53, 82, 62, 152, 58, 230);
-  ctx.stroke();
+  // Softly round off the start (top) and tip (bottom) caps so the ribbon blends seamlessly on skin
+  ctx.globalCompositeOperation = 'destination-in';
+  const gradY = ctx.createLinearGradient(0, 0, 0, 128);
+  gradY.addColorStop(0.0, 'rgba(255, 255, 255, 0.55)');
+  gradY.addColorStop(0.04, 'rgba(255, 255, 255, 1.0)');
+  gradY.addColorStop(0.95, 'rgba(255, 255, 255, 1.0)');
+  gradY.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = gradY;
+  ctx.fillRect(0, 0, 64, 128);
+  ctx.globalCompositeOperation = 'source-over';
 
   tex.update();
   return tex;
 }
 
+/** Rich soaked crimson cloth-wicking texture (256x256, cached once) */
 function createClothWickingTexture(scene: Scene): DynamicTexture {
   const tex = new DynamicTexture('tex_cloth_wicking', { width: 256, height: 256 }, scene, true);
   tex.hasAlpha = true;
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   ctx.clearRect(0, 0, 256, 256);
 
-  // Irregular organic wicking lobes soaked into fabric weave
   const cx = 128;
   const cy = 128;
   const lobes = [
     { dx: 0, dy: 0, rx: 98, ry: 92, a: 0.96 },
-    { dx: 18, dy: 12, rx: 82, ry: 70, a: 0.82 },
-    { dx: -22, dy: 16, rx: 78, ry: 74, a: 0.80 },
-    { dx: 6, dy: -22, rx: 72, ry: 64, a: 0.76 },
-    { dx: -10, dy: 28, rx: 68, ry: 78, a: 0.82 },
+    { dx: 18, dy: 12, rx: 82, ry: 70, a: 0.84 },
+    { dx: -22, dy: 16, rx: 78, ry: 74, a: 0.82 },
+    { dx: 6, dy: -22, rx: 72, ry: 64, a: 0.78 },
+    { dx: -10, dy: 28, rx: 68, ry: 78, a: 0.84 },
   ];
 
   for (const l of lobes) {
     const g = ctx.createRadialGradient(cx + l.dx, cy + l.dy, 10, cx + l.dx, cy + l.dy, l.rx);
-    g.addColorStop(0.0, `rgba(58, 3, 8, ${l.a})`);
-    g.addColorStop(0.58, `rgba(92, 6, 13, ${l.a * 0.9})`);
-    g.addColorStop(0.84, `rgba(122, 12, 20, ${l.a * 0.52})`);
-    g.addColorStop(1.0, 'rgba(122, 12, 20, 0.0)');
+    g.addColorStop(0.0, `rgba(148, 12, 20, ${l.a})`);
+    g.addColorStop(0.56, `rgba(168, 16, 26, ${l.a * 0.92})`);
+    g.addColorStop(0.84, `rgba(184, 22, 32, ${l.a * 0.56})`);
+    g.addColorStop(1.0, 'rgba(150, 12, 20, 0.0)');
     ctx.fillStyle = g;
     ctx.beginPath();
     ctx.ellipse(cx + l.dx, cy + l.dy, l.rx, l.ry, 0.35, 0, Math.PI * 2);
@@ -243,7 +291,7 @@ function createClothWickingTexture(scene: Scene): DynamicTexture {
   }
 
   // Subtle fabric weave fiber grain
-  ctx.strokeStyle = 'rgba(28, 2, 5, 0.24)';
+  ctx.strokeStyle = 'rgba(92, 8, 14, 0.22)';
   ctx.lineWidth = 1;
   for (let i = 28; i < 228; i += 6) {
     ctx.beginPath();
@@ -263,10 +311,10 @@ function createHematomaTexture(scene: Scene): DynamicTexture {
   ctx.clearRect(0, 0, 256, 256);
 
   const g = ctx.createRadialGradient(128, 128, 16, 128, 128, 118);
-  g.addColorStop(0.0, 'rgba(42, 10, 34, 0.72)');
-  g.addColorStop(0.45, 'rgba(66, 18, 52, 0.56)');
-  g.addColorStop(0.75, 'rgba(84, 32, 62, 0.26)');
-  g.addColorStop(1.0, 'rgba(84, 32, 62, 0.0)');
+  g.addColorStop(0.0, 'rgba(72, 16, 48, 0.68)');
+  g.addColorStop(0.45, 'rgba(92, 24, 62, 0.52)');
+  g.addColorStop(0.75, 'rgba(104, 34, 70, 0.24)');
+  g.addColorStop(1.0, 'rgba(96, 28, 64, 0.0)');
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 256, 256);
 
@@ -277,8 +325,8 @@ function createHematomaTexture(scene: Scene): DynamicTexture {
     const bx = 128 + Math.cos(ang) * r;
     const by = 128 + Math.sin(ang) * r;
     const bg = ctx.createRadialGradient(bx, by, 2, bx, by, 26);
-    bg.addColorStop(0, 'rgba(52, 12, 46, 0.36)');
-    bg.addColorStop(1, 'rgba(52, 12, 46, 0)');
+    bg.addColorStop(0, 'rgba(78, 18, 56, 0.34)');
+    bg.addColorStop(1, 'rgba(78, 18, 56, 0)');
     ctx.fillStyle = bg;
     ctx.beginPath();
     ctx.arc(bx, by, 26, 0, Math.PI * 2);
@@ -289,13 +337,16 @@ function createHematomaTexture(scene: Scene): DynamicTexture {
   return tex;
 }
 
+/**
+ * Organic multi-lobe Ground Blood Pool alpha/luminance mask (256x256, cached once).
+ * Pure-white/near-white RGB guarantees zero double-darkening when tinted by PBR albedoColor.
+ */
 function createBloodPoolTexture(scene: Scene): DynamicTexture {
   const tex = new DynamicTexture('tex_ground_blood_pool', { width: 256, height: 256 }, scene, true);
   tex.hasAlpha = true;
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   ctx.clearRect(0, 0, 256, 256);
 
-  // Thick organic multi-lobe glossy blood puddle (256x256 mobile-safe resolution)
   const cx = 128;
   const cy = 128;
   ctx.save();
@@ -315,27 +366,18 @@ function createBloodPoolTexture(scene: Scene): DynamicTexture {
   }
   ctx.closePath();
 
+  // Gentle center-to-meniscus depth gradient in high-value neutral white so PBR crimson pigment stays rich & true
   const g = ctx.createRadialGradient(cx - 10, cy - 8, 8, cx, cy, 120);
-  g.addColorStop(0.0, 'rgba(42, 2, 5, 1.0)');
-  g.addColorStop(0.45, 'rgba(84, 4, 10, 0.99)');
-  g.addColorStop(0.78, 'rgba(126, 8, 15, 0.96)');
-  g.addColorStop(0.93, 'rgba(116, 7, 14, 0.72)');
-  g.addColorStop(1.0, 'rgba(92, 5, 10, 0.0)');
+  g.addColorStop(0.0, 'rgba(218, 212, 212, 1.0)');
+  g.addColorStop(0.50, 'rgba(238, 232, 232, 0.99)');
+  g.addColorStop(0.82, 'rgba(255, 248, 248, 0.96)');
+  g.addColorStop(0.94, 'rgba(255, 244, 244, 0.76)');
+  g.addColorStop(1.0, 'rgba(255, 240, 240, 0.0)');
   ctx.fillStyle = g;
   ctx.fill();
 
-  // Subtle wet specular sheen crescent across pool surface
-  const sheen = ctx.createRadialGradient(cx - 28, cy - 26, 4, cx - 22, cy - 22, 62);
-  sheen.addColorStop(0.0, 'rgba(255, 165, 175, 0.22)');
-  sheen.addColorStop(0.6, 'rgba(215, 65, 78, 0.08)');
-  sheen.addColorStop(1.0, 'rgba(200, 40, 50, 0.0)');
-  ctx.fillStyle = sheen;
-  ctx.beginPath();
-  ctx.ellipse(cx - 24, cy - 22, 54, 34, -0.45, 0, Math.PI * 2);
-  ctx.fill();
-
   // Dense satellite spatter droplets around main pool
-  const splatters = [
+  const splatters: readonly [number, number, number][] = [
     [228, 110, 5.5],
     [236, 124, 3.6],
     [30, 158, 5.0],
@@ -347,7 +389,7 @@ function createBloodPoolTexture(scene: Scene): DynamicTexture {
     [40, 88, 4.2],
     [146, 232, 4.0],
   ];
-  ctx.fillStyle = 'rgba(104, 6, 13, 0.92)';
+  ctx.fillStyle = 'rgba(246, 240, 240, 0.92)';
   for (const [sx, sy, sr] of splatters) {
     ctx.beginPath();
     ctx.ellipse(sx, sy, sr, sr * 0.76, sx * 0.02, 0, Math.PI * 2);
@@ -361,15 +403,16 @@ function createBloodPoolTexture(scene: Scene): DynamicTexture {
 
 /**
  * Forensic 3D Blood Simulation System:
+ * - Rich wet glossy dielectric crimson blood in all lighting (metallic = 0.0, clearCoat sheen, subtle red emissive)
+ * - Pre-computed surface-hugging skin contour blood trails (ZERO per-frame raycasts during animation)
+ *   flowing smoothly along chest, bust overhang, abdomen, waist, hips, and down to the legs
  * - Back-spatter (entry mist) & Forward-spatter (exit cone)
- * - Arterial HR-pulsed Spurting (bright oxygenated red) vs Venous thick dark glossy Oozing
- * - Entry & Exit perforation blood spray + gravity streaks for long blades
+ * - Arterial HR-pulsed Spurting (bright oxygenated crimson) vs Venous glossy deep crimson Oozing
  * - Stab Tamponade (25% bleed while embedded) + 2.5s bleeding surge on withdrawal
- * - Skin gravity drips vs Cloth radial wicking (via character surfaceTypes)
- * - World-anchored glossy Ground Blood Pool (y = 0.002) driven by live ATLS bloodLossMl
+ * - World-anchored glossy crimson Ground Blood Pool (y = 0.002) driven by live ATLS bloodLossMl
  *
  * Mobile GPU Safety:
- * - All meshes have isPickable = false
+ * - All meshes have isPickable = false & metadata.isBloodVisual = true
  * - Max 6 active bleeding ParticleSystems & <= 750 total particles across all modes
  * - All cached procedural textures <= 256x256 and NEVER disposed on clearAll()
  */
@@ -382,9 +425,14 @@ export class BloodSimulationSystem {
 
   // Shared materials & textures (created once, <= 256x256, NEVER disposed on shot clear)
   private readonly dropletTex: DynamicTexture;
+  private readonly streakMaskTex: DynamicTexture;
+  private readonly clothTex: DynamicTexture;
+  private readonly hematomaTex: DynamicTexture;
+  private readonly poolTex: DynamicTexture;
   private readonly matArterialDrop: PBRMaterial;
   private readonly matVenousDrop: PBRMaterial;
-  private readonly matSkinRivulet: PBRMaterial;
+  private readonly matSkinStreak: PBRMaterial;
+  private readonly matSkinStreakArterial: PBRMaterial;
   private readonly matClothStain: StandardMaterial;
   private readonly matHematoma: StandardMaterial;
   private readonly matBloodPool: PBRMaterial;
@@ -415,7 +463,7 @@ export class BloodSimulationSystem {
     this.getSurfaceType = getSurfaceType;
     this.onSurgeBloodLossMl = onSurgeBloodLossMl;
 
-    // Body-attached blood (skin drips, cloth wicking, hematomas) moves with subjectRig recoil
+    // Body-attached blood (skin trails, cloth wicking, hematomas) moves with subjectRig recoil
     this.bodyBloodRoot = new TransformNode('blood_body_attached_root', scene);
     this.bodyBloodRoot.parent = subjectRig;
 
@@ -423,77 +471,95 @@ export class BloodSimulationSystem {
     this.worldBloodRoot = new TransformNode('blood_world_root', scene);
 
     this.dropletTex = createBloodDropletTexture(scene);
+    this.streakMaskTex = createBloodStreakMaskTexture(scene);
+    this.clothTex = createClothWickingTexture(scene);
+    this.hematomaTex = createHematomaTexture(scene);
+    this.poolTex = createBloodPoolTexture(scene);
 
-    // 1. Bright oxygenated arterial blood droplet material (glossy wet scarlet)
+    // 1. Bright oxygenated arterial blood droplet material (#B80F1A, dielectric wet sheen)
     this.matArterialDrop = new PBRMaterial('mat_blood_arterial', scene);
-    this.matArterialDrop.albedoColor = new Color3(0.84, 0.025, 0.045);
-    this.matArterialDrop.emissiveColor = new Color3(0.20, 0.012, 0.016);
-    this.matArterialDrop.metallic = 0.05;
-    this.matArterialDrop.roughness = 0.08;
+    this.matArterialDrop.albedoColor = new Color3(0.72, 0.06, 0.10);
+    this.matArterialDrop.emissiveColor = new Color3(0.18, 0.012, 0.018);
+    this.matArterialDrop.metallic = 0.0;
+    this.matArterialDrop.roughness = 0.15;
     this.matArterialDrop.clearCoat.isEnabled = true;
-    this.matArterialDrop.clearCoat.intensity = 1.0;
-    this.matArterialDrop.clearCoat.roughness = 0.04;
+    this.matArterialDrop.clearCoat.intensity = 0.9;
+    this.matArterialDrop.clearCoat.roughness = 0.08;
 
-    // 2. Dark deoxygenated venous blood droplet material (thick glossy dark crimson)
+    // 2. Rich deep wet crimson venous blood droplet material (#8A0A11, dielectric wet sheen)
     this.matVenousDrop = new PBRMaterial('mat_blood_venous', scene);
-    this.matVenousDrop.albedoColor = new Color3(0.28, 0.008, 0.018);
-    this.matVenousDrop.emissiveColor = new Color3(0.05, 0.002, 0.005);
-    this.matVenousDrop.metallic = 0.04;
-    this.matVenousDrop.roughness = 0.10;
+    this.matVenousDrop.albedoColor = new Color3(0.54, 0.04, 0.068);
+    this.matVenousDrop.emissiveColor = new Color3(0.16, 0.01, 0.015);
+    this.matVenousDrop.metallic = 0.0;
+    this.matVenousDrop.roughness = 0.18;
     this.matVenousDrop.clearCoat.isEnabled = true;
-    this.matVenousDrop.clearCoat.intensity = 0.95;
-    this.matVenousDrop.clearCoat.roughness = 0.05;
+    this.matVenousDrop.clearCoat.intensity = 0.9;
+    this.matVenousDrop.clearCoat.roughness = 0.08;
 
-    // 3. Thick glossy skin gravity blood rivulet material
-    const rivuletTex = createSkinRivuletTexture(scene);
-    this.matSkinRivulet = new PBRMaterial('mat_blood_skin_rivulet', scene);
-    this.matSkinRivulet.albedoTexture = rivuletTex;
-    this.matSkinRivulet.useAlphaFromAlbedoTexture = true;
-    this.matSkinRivulet.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matSkinRivulet.albedoColor = new Color3(0.85, 0.05, 0.08);
-    this.matSkinRivulet.emissiveColor = new Color3(0.08, 0.004, 0.008);
-    this.matSkinRivulet.metallic = 0.05;
-    this.matSkinRivulet.roughness = 0.07;
-    this.matSkinRivulet.clearCoat.isEnabled = true;
-    this.matSkinRivulet.clearCoat.intensity = 1.0;
-    this.matSkinRivulet.clearCoat.roughness = 0.04;
-    this.matSkinRivulet.backFaceCulling = false;
-    this.matSkinRivulet.twoSidedLighting = true;
-    this.matSkinRivulet.zOffset = -4.2;
+    // 3a. Rich deep wet crimson skin blood streak ribbon material (#8C0B12, dielectric wet sheen)
+    this.matSkinStreak = new PBRMaterial('mat_blood_skin_streak', scene);
+    this.matSkinStreak.albedoTexture = this.streakMaskTex;
+    this.matSkinStreak.useAlphaFromAlbedoTexture = true;
+    this.matSkinStreak.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    this.matSkinStreak.albedoColor = new Color3(0.55, 0.042, 0.072);
+    this.matSkinStreak.emissiveColor = new Color3(0.16, 0.01, 0.015);
+    this.matSkinStreak.metallic = 0.0;
+    this.matSkinStreak.roughness = 0.16;
+    this.matSkinStreak.clearCoat.isEnabled = true;
+    this.matSkinStreak.clearCoat.intensity = 0.9;
+    this.matSkinStreak.clearCoat.roughness = 0.08;
+    this.matSkinStreak.backFaceCulling = false;
+    this.matSkinStreak.twoSidedLighting = true;
+    this.matSkinStreak.zOffset = -4.2;
 
-    // 4. Matte fabric cloth-wicking stain material
-    const clothTex = createClothWickingTexture(scene);
+    // 3b. Bright oxygenated arterial skin blood streak ribbon material (#B80F1A, dielectric wet sheen)
+    this.matSkinStreakArterial = new PBRMaterial('mat_blood_skin_streak_arterial', scene);
+    this.matSkinStreakArterial.albedoTexture = this.streakMaskTex;
+    this.matSkinStreakArterial.useAlphaFromAlbedoTexture = true;
+    this.matSkinStreakArterial.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    this.matSkinStreakArterial.albedoColor = new Color3(0.72, 0.06, 0.10);
+    this.matSkinStreakArterial.emissiveColor = new Color3(0.18, 0.012, 0.018);
+    this.matSkinStreakArterial.metallic = 0.0;
+    this.matSkinStreakArterial.roughness = 0.14;
+    this.matSkinStreakArterial.clearCoat.isEnabled = true;
+    this.matSkinStreakArterial.clearCoat.intensity = 0.9;
+    this.matSkinStreakArterial.clearCoat.roughness = 0.08;
+    this.matSkinStreakArterial.backFaceCulling = false;
+    this.matSkinStreakArterial.twoSidedLighting = true;
+    this.matSkinStreakArterial.zOffset = -4.2;
+
+    // 4. Crimson soaked fabric cloth-wicking stain material
     this.matClothStain = new StandardMaterial('mat_blood_cloth_wicking', scene);
-    this.matClothStain.diffuseTexture = clothTex;
+    this.matClothStain.diffuseTexture = this.clothTex;
     this.matClothStain.diffuseTexture.hasAlpha = true;
     this.matClothStain.useAlphaFromDiffuseTexture = true;
-    this.matClothStain.specularColor = new Color3(0.06, 0.01, 0.01);
+    this.matClothStain.emissiveColor = new Color3(0.16, 0.01, 0.015);
+    this.matClothStain.specularColor = new Color3(0.24, 0.06, 0.07);
+    this.matClothStain.specularPower = 36;
     this.matClothStain.backFaceCulling = false;
     this.matClothStain.zOffset = -3.8;
 
     // 5. Translucent subcutaneous hematoma (bruising) material
-    const hematomaTex = createHematomaTexture(scene);
     this.matHematoma = new StandardMaterial('mat_blood_hematoma', scene);
-    this.matHematoma.diffuseTexture = hematomaTex;
+    this.matHematoma.diffuseTexture = this.hematomaTex;
     this.matHematoma.diffuseTexture.hasAlpha = true;
     this.matHematoma.useAlphaFromDiffuseTexture = true;
-    this.matHematoma.specularColor = new Color3(0.02, 0.01, 0.02);
+    this.matHematoma.specularColor = new Color3(0.04, 0.02, 0.04);
     this.matHematoma.backFaceCulling = false;
     this.matHematoma.zOffset = -2.4;
 
-    // 6. Thick glossy Ground Blood Pool material (y = 0.002)
-    const poolTex = createBloodPoolTexture(scene);
+    // 6. Rich wet glossy crimson Ground Blood Pool material (y = 0.002, dielectric clearcoat)
     this.matBloodPool = new PBRMaterial('mat_ground_blood_pool', scene);
-    this.matBloodPool.albedoTexture = poolTex;
+    this.matBloodPool.albedoTexture = this.poolTex;
     this.matBloodPool.useAlphaFromAlbedoTexture = true;
     this.matBloodPool.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matBloodPool.albedoColor = new Color3(0.82, 0.04, 0.07);
-    this.matBloodPool.emissiveColor = new Color3(0.06, 0.004, 0.008);
-    this.matBloodPool.metallic = 0.06;
-    this.matBloodPool.roughness = 0.06;
+    this.matBloodPool.albedoColor = new Color3(0.56, 0.042, 0.072);
+    this.matBloodPool.emissiveColor = new Color3(0.16, 0.01, 0.015);
+    this.matBloodPool.metallic = 0.0;
+    this.matBloodPool.roughness = 0.15;
     this.matBloodPool.clearCoat.isEnabled = true;
-    this.matBloodPool.clearCoat.intensity = 1.0;
-    this.matBloodPool.clearCoat.roughness = 0.04;
+    this.matBloodPool.clearCoat.intensity = 0.9;
+    this.matBloodPool.clearCoat.roughness = 0.08;
     this.matBloodPool.zOffset = -1.5;
 
     this.groundPoolMesh = MeshBuilder.CreateDisc(
@@ -505,11 +571,12 @@ export class BloodSimulationSystem {
     this.groundPoolMesh.position.set(0, 0.002, 0.02);
     this.groundPoolMesh.material = this.matBloodPool;
     this.groundPoolMesh.isPickable = false;
+    this.groundPoolMesh.metadata = { isBloodVisual: true };
     this.groundPoolMesh.setEnabled(false);
     this.groundPoolMesh.parent = this.worldBloodRoot;
   }
 
-  /** Returns shared 64x64 cached blood droplet texture (<= 256x256) */
+  /** Returns shared 64x64 pure-white soft-edged droplet alpha texture (<= 256x256) */
   getDropletTexture(): DynamicTexture {
     return this.dropletTex;
   }
@@ -773,9 +840,9 @@ export class BloodSimulationSystem {
    * Stab Mode Blood Integration:
    * - Heavy entry blood spray/drips on puncture (plus exit spray/drips via recordStabExitBlood on perforation)
    * - Vivid oxygenated pulsatile arterial spurts when hitting heart or major vessels
-   * - Dark glossy venous oozing/drips for soft tissue & venous organs
+   * - Glossy crimson venous oozing/drips for soft tissue & venous organs
    * - Tamponade effect (25% bleed rate while blade stays embedded, followed by 2.5s surge on withdrawal)
-   * - Thick glossy skin gravity drip streaks (or cloth wicking) + cumulative floor blood pool contribution
+   * - Long surface-hugging skin contour blood trails flowing down torso/abdomen/legs + floor blood pool
    */
   recordStabBlood(input: StabBloodInput): void {
     const entryNorm = input.entryNormal.clone().normalize();
@@ -796,7 +863,7 @@ export class BloodSimulationSystem {
       0.0052
     );
 
-    // 2. Entry glossy skin drip streak / cloth stain + optional hilt bruise hematoma
+    // 2. Surface-hugging entry blood trails / cloth stain + optional hilt bruise hematoma
     this.createWoundSite({
       woundId: input.woundId,
       sourceMode: 'stab',
@@ -815,7 +882,7 @@ export class BloodSimulationSystem {
       liftSlot: input.zOffsetSlot,
     });
 
-    // 3. Continuous stab wound drip ParticleSystem (Tamponade-modulated: 25% while embedded)
+    // 3. Continuous stab wound drip ParticleSystem (pure-white texture + vivid crimson tinting)
     const dripCap = this.graphicsMode === 'smooth' ? 65 : 105;
     const baseDripRate = 26 + Math.min(34, input.depthCm * 1.8);
     const dripPs = new ParticleSystem(`stab_blood_drips_${input.woundId}`, dripCap, this.scene);
@@ -832,13 +899,9 @@ export class BloodSimulationSystem {
     dripPs.minEmitPower = 0.06;
     dripPs.maxEmitPower = 0.28;
     dripPs.gravity = new Vector3(0, -2.35, 0);
-    dripPs.color1 = input.isArterial
-      ? new Color4(0.92, 0.035, 0.055, 0.98)
-      : new Color4(0.46, 0.012, 0.024, 0.98);
-    dripPs.color2 = input.isArterial
-      ? new Color4(0.66, 0.018, 0.032, 0.94)
-      : new Color4(0.22, 0.004, 0.012, 0.92);
-    dripPs.colorDead = new Color4(0.14, 0.0, 0.008, 0);
+    dripPs.color1 = PARTICLE_CRIMSON_1.clone();
+    dripPs.color2 = PARTICLE_CRIMSON_2.clone();
+    dripPs.colorDead = PARTICLE_CRIMSON_DEAD.clone();
     dripPs.blendMode = ParticleSystem.BLENDMODE_STANDARD;
     dripPs.emitRate = Math.round(
       baseDripRate * (input.isEmbedded ? STAB_TAMPONADE_RATE_MULT : 1.0)
@@ -866,9 +929,9 @@ export class BloodSimulationSystem {
       artPs.minEmitPower = 0.78;
       artPs.maxEmitPower = 1.65;
       artPs.gravity = new Vector3(0, -3.5, 0);
-      artPs.color1 = new Color4(0.98, 0.045, 0.06, 1.0);
-      artPs.color2 = new Color4(0.76, 0.02, 0.035, 0.95);
-      artPs.colorDead = new Color4(0.32, 0.008, 0.018, 0);
+      artPs.color1 = PARTICLE_CRIMSON_1.clone();
+      artPs.color2 = PARTICLE_CRIMSON_2.clone();
+      artPs.colorDead = PARTICLE_CRIMSON_DEAD.clone();
       artPs.blendMode = ParticleSystem.BLENDMODE_STANDARD;
       artPs.emitRate = 0;
       artPs.start();
@@ -902,7 +965,7 @@ export class BloodSimulationSystem {
   /**
    * Perforating Exit Wound Blood (e.g., Katana bursting out the back of the torso):
    * - Outward exit blood spray cone on skin breach
-   * - Thick glossy dark-crimson gravity blood rivulet streaming down the back
+   * - Long surface-hugging glossy crimson blood trail flowing down the back toward the legs
    * - Continuous Tamponade-modulated exit blood drips (managed inside global 6-emitter / 750-particle cap)
    */
   recordStabExitBlood(input: StabExitBloodInput): void {
@@ -922,7 +985,7 @@ export class BloodSimulationSystem {
       0.0056
     );
 
-    // 2. Thick glossy gravity blood streak trickling down back exit wound
+    // 2. Surface-hugging glossy crimson blood trails trickling down back exit wound
     this.createWoundSite({
       woundId: input.woundId,
       sourceMode: 'stab',
@@ -958,11 +1021,9 @@ export class BloodSimulationSystem {
     exitPs.minEmitPower = 0.08;
     exitPs.maxEmitPower = 0.32;
     exitPs.gravity = new Vector3(0, -2.4, 0);
-    exitPs.color1 = input.isArterial
-      ? new Color4(0.94, 0.04, 0.058, 0.98)
-      : new Color4(0.44, 0.01, 0.022, 0.98);
-    exitPs.color2 = new Color4(0.24, 0.005, 0.014, 0.92);
-    exitPs.colorDead = new Color4(0.14, 0.0, 0.008, 0);
+    exitPs.color1 = PARTICLE_CRIMSON_1.clone();
+    exitPs.color2 = PARTICLE_CRIMSON_2.clone();
+    exitPs.colorDead = PARTICLE_CRIMSON_DEAD.clone();
     exitPs.blendMode = ParticleSystem.BLENDMODE_STANDARD;
     exitPs.emitRate = Math.round(
       baseExitDripRate * (input.isEmbedded ? STAB_TAMPONADE_RATE_MULT : 1.0)
@@ -982,7 +1043,7 @@ export class BloodSimulationSystem {
   /**
    * Updates Tamponade state for a committed stab wound.
    * When blade transitions embedded -> withdrawn, triggers an immediate heavy blood gush
-   * from BOTH entry and exit wounds followed by a 2.5s bleeding surge across drips, arterial spurts, skin streaks & floor pool.
+   * from BOTH entry and exit wounds followed by a 2.5s bleeding surge across drips, arterial spurts, skin trails & floor pool.
    */
   setStabEmbedded(woundId: string, isEmbedded: boolean): void {
     for (const site of this.woundSites) {
@@ -1026,7 +1087,7 @@ export class BloodSimulationSystem {
 
   /**
    * Slash Mode Blood Integration:
-   * Creates spatter bursts and thick glossy persistent skin drip streaks along the slash arc,
+   * Creates spatter bursts and long surface-hugging glossy crimson skin drip trails along the slash arc,
    * driving cumulative floor blood pool growth.
    */
   recordSlashBlood(input: SlashBloodInput): void {
@@ -1037,7 +1098,7 @@ export class BloodSimulationSystem {
     const midPt = input.arcPoints[midIdx];
     this.biasPoolCenter(midPt.x, midPt.z);
 
-    // Place 2–3 thick gravity drip streaks along the deepest span of the cut
+    // Place 2–3 skin-hugging gravity drip trails along the deepest span of the cut
     const sampleIndices =
       n >= 10
         ? [Math.floor(n * 0.25), Math.floor(n * 0.5), Math.floor(n * 0.75)]
@@ -1115,6 +1176,316 @@ export class BloodSimulationSystem {
     }
   }
 
+  /**
+   * Computes a fallback inward ray direction toward the local torso or leg axis
+   * so contour tracing follows rounded waist, hip, chest, and thigh curvatures smoothly.
+   */
+  private computeFallbackAxisDir(probeOrigin: Vector3, currentSurface: Vector3): Vector3 | null {
+    // Arms (lateral outside torso above pelvis) rely strictly on -normal
+    if (currentSurface.y > 0.82 && Math.abs(currentSurface.x) > 0.20) {
+      return null;
+    }
+    let axisX = 0;
+    let axisZ = 0.01;
+    if (currentSurface.y <= 0.78) {
+      // Lower body: pull gently toward nearest leg centerline
+      axisX = currentSurface.x >= 0 ? Math.max(0.065, currentSurface.x * 0.72) : Math.min(-0.065, currentSurface.x * 0.72);
+      axisZ = currentSurface.z * 0.25;
+    }
+    const target = new Vector3(axisX, probeOrigin.y, axisZ);
+    const dir = target.subtract(probeOrigin);
+    if (dir.lengthSquared() < 1e-6) return null;
+    return dir.normalize();
+  }
+
+  /**
+   * Picks the nearest valid outer-skin surface point within <= 3.5 cm of `targetPredict`
+   * along a short probe ray, strictly rejecting organs, bones, weapons, decals, and blood.
+   */
+  private pickNearestSkinPoint(
+    probeOrigin: Vector3,
+    rayDir: Vector3,
+    rayLen: number,
+    targetPredict: Vector3,
+    prevY: number
+  ): { point: Vector3; normal: Vector3 | null } | null {
+    const ray = new Ray(probeOrigin, rayDir, rayLen);
+    const hits = this.scene.multiPickWithRay(ray, isOuterBodySkinMesh) ?? [];
+
+    let bestHit: PickingInfo | null = null;
+    let bestDist = Infinity;
+
+    for (const h of hits) {
+      if (!h || !h.hit || !h.pickedMesh || !isFiniteVector3(h.pickedPoint)) continue;
+      if (h.pickedPoint.y > prevY + 0.004) continue; // Never climb upward
+      const snapDist = Vector3.Distance(h.pickedPoint, targetPredict);
+      if (snapDist > STREAK_MAX_JUMP_WORLD) continue;
+      if (snapDist < bestDist) {
+        bestDist = snapDist;
+        bestHit = h;
+      }
+    }
+
+    if (!bestHit || !isFiniteVector3(bestHit.pickedPoint)) {
+      return null;
+    }
+
+    const rawNorm = bestHit.getNormal(true);
+    const validNorm =
+      isFiniteVector3(rawNorm) && rawNorm.lengthSquared() > 1e-6 ? rawNorm.normalize() : null;
+    return {
+      point: bestHit.pickedPoint.clone(),
+      normal: validNorm,
+    };
+  }
+
+  /**
+   * Pre-computes a step-by-step skin-hugging gravity drip path in world space (ZERO per-frame raycasts).
+   * - Follows local gravity tangent on skin with ±8% deterministic organic meander
+   * - Snaps each step strictly to outer skin/body meshes (<= 3.5 cm probe window)
+   * - Terminates smoothly at steep overhangs (e.g. underside of bust/ribcage) and reports exact drop-off point
+   */
+  private traceSurfaceBloodPath(
+    startWorldPos: Vector3,
+    startWorldNormal: Vector3,
+    maxSteps: number,
+    stepDistWorld: number,
+    seed: number,
+    streakZOffset: number
+  ): TracedSurfacePath {
+    const startNorm = startWorldNormal.clone().normalize();
+    const liftDist = STREAK_SURFACE_EPSILON + streakZOffset;
+    const points: Vector3[] = [startWorldPos.add(startNorm.scale(liftDist))];
+    const normals: Vector3[] = [startNorm.clone()];
+
+    let p = startWorldPos.clone();
+    let normal = startNorm.clone();
+    let overhangPoint: Vector3 | null = null;
+    let overhangNormal: Vector3 | null = null;
+
+    for (let step = 1; step <= maxSteps; step++) {
+      if (p.y <= STREAK_FLOOR_STOP_Y) {
+        break;
+      }
+
+      const gDotN = Vector3.Dot(GRAVITY_DOWN, normal);
+      const tangentDown = GRAVITY_DOWN.subtract(normal.scale(gDotN));
+
+      // Steep underside overhang (facing mostly downward, e.g., under bust/chin): terminate cleanly
+      if (gDotN > 0.72 || tangentDown.lengthSquared() < 0.04) {
+        overhangPoint = p.add(normal.scale(liftDist));
+        overhangNormal = normal.clone();
+        break;
+      }
+      tangentDown.normalize();
+
+      // Deterministic ±8% sideways meander for natural organic trickle path
+      const sideRaw = Vector3.Cross(normal, tangentDown);
+      const moveDir = tangentDown.clone();
+      if (sideRaw.lengthSquared() > 1e-6) {
+        sideRaw.normalize();
+        const meander =
+          Math.sin(step * 0.58 + seed * 3.17) * 0.055 +
+          Math.cos(step * 1.14 + seed * 1.93) * 0.025;
+        moveDir.addInPlace(sideRaw.scale(meander)).normalize();
+      }
+
+      const targetPredict = p.add(moveDir.scale(stepDistWorld));
+      const probeOrigin = targetPredict.add(normal.scale(STREAK_PROBE_OFFSET));
+      const inwardDir = normal.scale(-1);
+
+      let hit = this.pickNearestSkinPoint(
+        probeOrigin,
+        inwardDir,
+        STREAK_PROBE_OFFSET + STREAK_MAX_JUMP_WORLD,
+        targetPredict,
+        p.y
+      );
+
+      // Fallback short ray toward local torso/leg axis for tighter curved contours (waist, ribs, thighs)
+      if (!hit) {
+        const axisDir = this.computeFallbackAxisDir(probeOrigin, p);
+        if (axisDir) {
+          hit = this.pickNearestSkinPoint(
+            probeOrigin,
+            axisDir,
+            STREAK_PROBE_OFFSET + STREAK_MAX_JUMP_WORLD + 0.015,
+            targetPredict,
+            p.y
+          );
+        }
+      }
+
+      if (!hit) {
+        // Reached an overhang edge where no skin sits directly below within 3.5 cm
+        overhangPoint = p.add(normal.scale(liftDist));
+        overhangNormal = normal.clone();
+        break;
+      }
+
+      let nextNormal = hit.normal ?? normal.clone();
+      if (Vector3.Dot(nextNormal, normal) < 0) {
+        nextNormal = nextNormal.scale(-1);
+      }
+
+      // Guard against abrupt > 95 deg geometry seam folds by ending cleanly as an overhang
+      if (Vector3.Dot(nextNormal, normal) < -0.1) {
+        overhangPoint = p.add(normal.scale(liftDist));
+        overhangNormal = normal.clone();
+        break;
+      }
+
+      // Gentle normal smoothing keeps the flat ribbon lying flush without harsh triangle kinks
+      const smoothedNormal = normal.scale(0.25).add(nextNormal.scale(0.75));
+      if (smoothedNormal.lengthSquared() > 1e-6) {
+        smoothedNormal.normalize();
+      } else {
+        smoothedNormal.copyFrom(normal);
+      }
+
+      const liftedPoint = hit.point.add(smoothedNormal.scale(liftDist));
+      if (Vector3.Distance(liftedPoint, points[points.length - 1]) < 0.0015) {
+        break;
+      }
+
+      points.push(liftedPoint);
+      normals.push(smoothedNormal);
+      p = hit.point;
+      normal = smoothedNormal;
+    }
+
+    return { points, normals, overhangPoint, overhangNormal };
+  }
+
+  /**
+   * Builds a surface-oriented flat blood ribbon (`MeshBuilder.CreateRibbon`) lying flush
+   * along each pre-computed point's local normal, tapering from a pooled wound crown to
+   * a small glossy teardrop bead tip, ready for zero-raycast `subMeshes[0].indexCount` animation.
+   */
+  private buildSkinStreakRibbon(opts: {
+    name: string;
+    pathWorld: TracedSurfacePath;
+    invBodyWorldMat: Matrix;
+    parent: TransformNode;
+    isArterial: boolean;
+    baseWidthWorld: number;
+    seed: number;
+    startProgress: number;
+    endProgress: number;
+  }): SkinStreakRibbon | null {
+    const n = opts.pathWorld.points.length;
+    if (n < 2) return null;
+
+    const localPts: Vector3[] = [];
+    const localNorms: Vector3[] = [];
+    for (let i = 0; i < n; i++) {
+      localPts.push(Vector3.TransformCoordinates(opts.pathWorld.points[i], opts.invBodyWorldMat));
+      const ln = Vector3.TransformNormal(opts.pathWorld.normals[i], opts.invBodyWorldMat);
+      localNorms.push(ln.lengthSquared() > 1e-6 ? ln.normalize() : new Vector3(0, 0, 1));
+    }
+
+    const leftPath: Vector3[] = [];
+    const rightPath: Vector3[] = [];
+
+    for (let i = 0; i < n; i++) {
+      const u = i / (n - 1);
+      const prev = localPts[Math.max(0, i - 1)];
+      const next = localPts[Math.min(n - 1, i + 1)];
+      const flowDir = next.subtract(prev);
+      if (flowDir.lengthSquared() < 1e-8) {
+        flowDir.set(0, -1, 0);
+      } else {
+        flowDir.normalize();
+      }
+
+      let side = Vector3.Cross(localNorms[i], flowDir);
+      if (side.lengthSquared() < 1e-6) {
+        side = Vector3.Cross(
+          Math.abs(Vector3.Dot(flowDir, Vector3.Right())) > 0.9 ? Vector3.Forward() : Vector3.Right(),
+          flowDir
+        );
+      }
+      side.normalize();
+
+      // Organic width profile: wider near wound crown -> subtle organic taper -> glossy teardrop bead at tip
+      const crownBoost = u < 0.14 ? 1.0 + 0.55 * Math.pow(1 - u / 0.14, 1.5) : 1.0;
+      const bodyTaper = 0.88 - 0.42 * Math.pow(u, 0.72);
+      const organicRipple = 1.0 + 0.14 * Math.sin(u * 18.0 + opts.seed * 4.3);
+      let tipProfile = 1.0;
+      if (u > 0.88) {
+        const tipT = (u - 0.88) / 0.12; // 0..1 at end
+        // Small glossy teardrop swell around tipT = 0.48, then smooth rounded tip
+        tipProfile = tipT < 0.55 ? 1.0 + 0.36 * Math.sin((tipT / 0.55) * Math.PI) : Math.max(0.18, 1.0 - ((tipT - 0.55) / 0.45) * 0.82);
+      }
+
+      const halfWidth = Math.max(
+        0.0014,
+        opts.baseWidthWorld * 0.5 * crownBoost * bodyTaper * organicRipple * tipProfile
+      );
+
+      leftPath.push(localPts[i].add(side.scale(halfWidth)));
+      rightPath.push(localPts[i].subtract(side.scale(halfWidth)));
+    }
+
+    const ribbon = MeshBuilder.CreateRibbon(
+      opts.name,
+      {
+        pathArray: [leftPath, rightPath],
+        sideOrientation: Mesh.DOUBLESIDE,
+      },
+      this.scene
+    );
+    const segmentCount = n - 1;
+    const indicesPerSeg = interleaveDoubleSideRibbonIndices(ribbon, segmentCount);
+
+    ribbon.material = opts.isArterial ? this.matSkinStreakArterial : this.matSkinStreak;
+    ribbon.isPickable = false;
+    ribbon.metadata = { isBloodVisual: true };
+    ribbon.parent = opts.parent;
+    ribbon.renderingGroupId = 0;
+
+    if (ribbon.subMeshes.length > 0) {
+      ribbon.subMeshes[0].indexCount = Math.min(segmentCount, 2) * indicesPerSeg;
+    }
+
+    return {
+      mesh: ribbon,
+      segmentCount,
+      indicesPerSeg,
+      startProgress: opts.startProgress,
+      endProgress: opts.endProgress,
+    };
+  }
+
+  /**
+   * Casts a single vertical gravity drop ray from an overhang edge to check if blood
+   * falls onto lower body skin (e.g. from bust underside onto abdomen/waist/thighs).
+   */
+  private findOverhangLandingPoint(overhangPointWorld: Vector3): { point: Vector3; normal: Vector3 } | null {
+    if (overhangPointWorld.y <= 0.14) return null;
+    const start = overhangPointWorld.add(new Vector3(0, -0.009, 0));
+    const dropRay = new Ray(start, GRAVITY_DOWN, 0.46);
+    const hits = (this.scene.multiPickWithRay(dropRay, isOuterBodySkinMesh) ?? [])
+      .filter(
+        (h): h is PickingInfo =>
+          Boolean(h && h.hit && h.pickedMesh && isFiniteVector3(h.pickedPoint) && h.distance > 0.012)
+      )
+      .sort((a, b) => a.distance - b.distance);
+
+    const first = hits[0];
+    if (!first || !isFiniteVector3(first.pickedPoint)) return null;
+
+    const rawNorm = first.getNormal(true);
+    const norm =
+      isFiniteVector3(rawNorm) && rawNorm.lengthSquared() > 1e-6
+        ? rawNorm.normalize()
+        : new Vector3(0, 0, 1);
+    return {
+      point: first.pickedPoint.clone(),
+      normal: norm,
+    };
+  }
+
   private createWoundSite(opts: {
     woundId: string;
     sourceMode: 'firearm' | 'stab' | 'slash';
@@ -1137,23 +1508,29 @@ export class BloodSimulationSystem {
     root.parent = this.bodyBloodRoot;
     const meshes: Mesh[] = [];
 
-    const n = opts.normal.clone().normalize();
+    this.bodyBloodRoot.computeWorldMatrix(true);
+    const invBodyWorldMat = Matrix.Invert(this.bodyBloodRoot.getWorldMatrix());
+
+    const nWorld = opts.normal.clone().normalize();
     const liftExtra = (opts.liftSlot % 15) * 0.00014;
-    const pos = opts.worldPos.add(n.scale(0.0028 + liftExtra));
+    const posWorld = opts.worldPos.add(nWorld.scale(0.0028 + liftExtra));
 
-    // Align tangent plane facing outward along normal with local -Y pointing downward (gravity)
-    const down = new Vector3(0, -1, 0);
-    let downTangent = down.subtract(n.scale(Vector3.Dot(down, n)));
-    if (downTangent.lengthSquared() < 0.001) {
-      downTangent = new Vector3(0, 0, -1);
+    const posLocal = Vector3.TransformCoordinates(posWorld, invBodyWorldMat);
+    const nLocalRaw = Vector3.TransformNormal(nWorld, invBodyWorldMat);
+    const nLocal = nLocalRaw.lengthSquared() > 1e-6 ? nLocalRaw.normalize() : nWorld.clone();
+
+    // Tangent alignment for flat cloth stain / hematoma decals
+    let downTangentLocal = GRAVITY_DOWN.subtract(nLocal.scale(Vector3.Dot(GRAVITY_DOWN, nLocal)));
+    if (downTangentLocal.lengthSquared() < 0.001) {
+      downTangentLocal = new Vector3(0, 0, -1);
     } else {
-      downTangent.normalize();
+      downTangentLocal.normalize();
     }
-    const upTangent = downTangent.scale(-1);
-    const makeAlignedQuat = (): Quaternion => Quaternion.FromLookDirectionRH(n, upTangent);
+    const upTangentLocal = downTangentLocal.scale(-1);
+    const makeAlignedQuat = (): Quaternion => Quaternion.FromLookDirectionRH(nLocal, upTangentLocal);
 
-    let skinRivuletMesh: Mesh | null = null;
-    let skinRivuletMaxLen = 0.14;
+    const streakRibbons: SkinStreakRibbon[] = [];
+    const overhangDropOffs: OverhangDropOff[] = [];
     let clothStainMesh: Mesh | null = null;
     let clothBaseScale = 0.032;
     let clothMaxScale = 0.135;
@@ -1162,57 +1539,225 @@ export class BloodSimulationSystem {
     let hematomaIntensity = opts.heavyBruising ? 0.85 : 0.42;
 
     if (opts.surfaceType === 'cloth') {
-      // Cloth Wicking Stain: expanding dark matte fabric soak disc
+      // Cloth Wicking Stain: expanding crimson fabric soak disc
       const stain = MeshBuilder.CreatePlane(`${siteId}_cloth_stain`, { size: 1 }, this.scene);
       stain.material = this.matClothStain;
       stain.isPickable = false;
+      stain.metadata = { isBloodVisual: true };
       stain.parent = root;
-      stain.position.copyFrom(pos.add(n.scale(0.0012)));
+      stain.position.copyFrom(posLocal.add(nLocal.scale(0.0012)));
       stain.rotationQuaternion = makeAlignedQuat();
       clothBaseScale = (opts.isExit ? 0.044 : 0.028) * (0.85 + opts.momentumFactor * 0.2);
       clothMaxScale = (opts.isExit ? 0.175 : 0.125) * (0.85 + opts.momentumFactor * 0.25);
       stain.scaling.set(clothBaseScale, clothBaseScale, 1);
       clothStainMesh = stain;
       meshes.push(stain);
-    } else {
-      // Skin Gravity Blood Rivulet: thick glossy vertical blood trickle elongating downward with time
-      const riv = MeshBuilder.CreatePlane(`${siteId}_skin_rivulet`, { width: 1, height: 1 }, this.scene);
-      riv.material = this.matSkinRivulet;
-      riv.isPickable = false;
-      riv.parent = root;
-      riv.rotationQuaternion = makeAlignedQuat();
-      skinRivuletMaxLen =
-        (opts.isExit ? 0.30 : 0.22) * (0.9 + (opts.isArterial ? 0.38 : 0.12));
-      const width = opts.isExit ? 0.044 : opts.sourceMode === 'slash' ? 0.032 : 0.029;
-      riv.scaling.set(width, 0.034, 1);
-      riv.position.copyFrom(pos.add(downTangent.scale(0.017)));
-      riv.metadata = {
-        anchorPos: pos.clone(),
-        downTangent: downTangent.clone(),
-        baseWidth: width,
-      };
-      skinRivuletMesh = riv;
-      meshes.push(riv);
+    }
 
-      // Subcutaneous Hematoma (bluish-purple contusion halo around skin wound)
-      if (opts.sourceMode !== 'slash') {
-        const bru = MeshBuilder.CreatePlane(`${siteId}_hematoma`, { size: 1 }, this.scene);
-        bru.material = this.matHematoma;
-        bru.isPickable = false;
-        bru.parent = root;
-        bru.position.copyFrom(opts.worldPos.add(n.scale(0.0016 + liftExtra)));
-        bru.rotationQuaternion = makeAlignedQuat();
-        hematomaMaxScale =
-          (opts.isExit ? 0.115 : 0.078) * Math.min(1.65, 0.8 + opts.momentumFactor * 0.45);
-        hematomaIntensity = Math.min(
-          1,
-          (opts.heavyBruising ? 0.92 : 0.5) * (0.8 + opts.momentumFactor * 0.22)
+    // Trace pre-computed surface-hugging blood trails along outer skin/body contours (down to the legs!)
+    const seed = hashSeed(
+      `${opts.woundId}_${opts.isExit ? 'exit' : 'entry'}`,
+      Math.round((opts.worldPos.x + opts.worldPos.y + opts.worldPos.z) * 1000)
+    );
+    const isHeavyFlow =
+      opts.isArterial || opts.isExit || opts.sourceMode === 'stab' || opts.sourceMode === 'slash';
+    const primaryMaxSteps =
+      this.graphicsMode === 'smooth'
+        ? isHeavyFlow
+          ? 44
+          : 26
+        : isHeavyFlow
+          ? 68
+          : 40;
+    const primaryStepWorld = isHeavyFlow ? 0.0115 : 0.0105; // ~1.05–1.15 cm per step
+    const primaryWidth = opts.isExit ? 0.0165 : opts.isArterial ? 0.0145 : 0.0125;
+
+    const primaryPath = this.traceSurfaceBloodPath(
+      opts.worldPos,
+      nWorld,
+      primaryMaxSteps,
+      primaryStepWorld,
+      seed,
+      liftExtra
+    );
+
+    // If primary trail stops at an overhang (e.g. bust underside), check for lower skin landing to continue down to legs
+    let continuationPath: TracedSurfacePath | null = null;
+    if (primaryPath.overhangPoint && primaryPath.overhangNormal) {
+      const overhangLocal = Vector3.TransformCoordinates(primaryPath.overhangPoint, invBodyWorldMat);
+      const overhangNormLocal = Vector3.TransformNormal(primaryPath.overhangNormal, invBodyWorldMat);
+      if (overhangNormLocal.lengthSquared() > 1e-6) overhangNormLocal.normalize();
+
+      const landing = this.findOverhangLandingPoint(primaryPath.overhangPoint);
+      if (landing) {
+        const contSteps = this.graphicsMode === 'smooth' ? 34 : 54;
+        continuationPath = this.traceSurfaceBloodPath(
+          landing.point,
+          landing.normal,
+          contSteps,
+          0.0115,
+          seed + 4.7,
+          liftExtra + 0.0001
         );
-        bru.scaling.set(hematomaMaxScale * 0.38, hematomaMaxScale * 0.38, 1);
-        bru.visibility = 0.24 * hematomaIntensity;
-        hematomaMesh = bru;
-        meshes.push(bru);
       }
+
+      const upperFraction = continuationPath
+        ? Math.max(
+            0.22,
+            Math.min(
+              0.68,
+              primaryPath.points.length /
+                Math.max(2, primaryPath.points.length + continuationPath.points.length)
+            )
+          )
+        : 0.92;
+
+      overhangDropOffs.push({
+        pointLocal: overhangLocal,
+        normalLocal: overhangNormLocal,
+        triggerProgress: upperFraction * 0.92,
+        dripTimerSec: 0,
+      });
+
+      const primaryRibbon = this.buildSkinStreakRibbon({
+        name: `${siteId}_streak_primary`,
+        pathWorld: primaryPath,
+        invBodyWorldMat,
+        parent: root,
+        isArterial: opts.isArterial,
+        baseWidthWorld: primaryWidth,
+        seed,
+        startProgress: 0.0,
+        endProgress: upperFraction,
+      });
+      if (primaryRibbon) {
+        streakRibbons.push(primaryRibbon);
+        meshes.push(primaryRibbon.mesh);
+      }
+
+      if (continuationPath && continuationPath.points.length >= 2) {
+        const contRibbon = this.buildSkinStreakRibbon({
+          name: `${siteId}_streak_lower_leg`,
+          pathWorld: continuationPath,
+          invBodyWorldMat,
+          parent: root,
+          isArterial: opts.isArterial,
+          baseWidthWorld: primaryWidth * 0.86,
+          seed: seed + 4.7,
+          startProgress: upperFraction * 0.95,
+          endProgress: 1.0,
+        });
+        if (contRibbon) {
+          streakRibbons.push(contRibbon);
+          meshes.push(contRibbon.mesh);
+        }
+
+        if (continuationPath.overhangPoint && continuationPath.overhangNormal) {
+          const lowerDropLocal = Vector3.TransformCoordinates(
+            continuationPath.overhangPoint,
+            invBodyWorldMat
+          );
+          const lowerDropNormLocal = Vector3.TransformNormal(
+            continuationPath.overhangNormal,
+            invBodyWorldMat
+          );
+          if (lowerDropNormLocal.lengthSquared() > 1e-6) lowerDropNormLocal.normalize();
+          overhangDropOffs.push({
+            pointLocal: lowerDropLocal,
+            normalLocal: lowerDropNormLocal,
+            triggerProgress: 0.94,
+            dripTimerSec: 0,
+          });
+        }
+      }
+    } else {
+      const primaryRibbon = this.buildSkinStreakRibbon({
+        name: `${siteId}_streak_primary`,
+        pathWorld: primaryPath,
+        invBodyWorldMat,
+        parent: root,
+        isArterial: opts.isArterial,
+        baseWidthWorld: primaryWidth,
+        seed,
+        startProgress: 0.0,
+        endProgress: 1.0,
+      });
+      if (primaryRibbon) {
+        streakRibbons.push(primaryRibbon);
+        meshes.push(primaryRibbon.mesh);
+      }
+    }
+
+    // Secondary organic satellite trickle (15–20 steps) on high quality for multi-stream realism
+    if (this.graphicsMode === 'high' && opts.surfaceType !== 'cloth') {
+      const sideSign = seed % 2 >= 1 ? 1 : -1;
+      const gDotN = Vector3.Dot(GRAVITY_DOWN, nWorld);
+      const downTanW = GRAVITY_DOWN.subtract(nWorld.scale(gDotN));
+      const sideAxisW =
+        downTanW.lengthSquared() > 0.01
+          ? Vector3.Cross(nWorld, downTanW.normalize())
+          : Vector3.Right();
+      if (sideAxisW.lengthSquared() > 1e-6) {
+        sideAxisW.normalize();
+        const satPredict = opts.worldPos.add(sideAxisW.scale(sideSign * 0.0085));
+        const satProbe = satPredict.add(nWorld.scale(STREAK_PROBE_OFFSET));
+        const satHit = this.pickNearestSkinPoint(
+          satProbe,
+          nWorld.scale(-1),
+          STREAK_PROBE_OFFSET + STREAK_MAX_JUMP_WORLD,
+          satPredict,
+          opts.worldPos.y + 0.01
+        );
+        if (satHit) {
+          const satNorm =
+            satHit.normal && Vector3.Dot(satHit.normal, nWorld) > 0 ? satHit.normal : nWorld;
+          const satPath = this.traceSurfaceBloodPath(
+            satHit.point,
+            satNorm,
+            18,
+            0.0095,
+            seed + 11.3,
+            liftExtra + 0.00018
+          );
+          const satRibbon = this.buildSkinStreakRibbon({
+            name: `${siteId}_streak_satellite`,
+            pathWorld: satPath,
+            invBodyWorldMat,
+            parent: root,
+            isArterial: opts.isArterial,
+            baseWidthWorld: primaryWidth * 0.62,
+            seed: seed + 11.3,
+            startProgress: 0.14,
+            endProgress: 0.88,
+          });
+          if (satRibbon) {
+            streakRibbons.push(satRibbon);
+            meshes.push(satRibbon.mesh);
+          }
+        }
+      }
+    }
+
+    // Subcutaneous Hematoma (bluish-purple contusion halo around skin wound)
+    if (opts.surfaceType !== 'cloth' && opts.sourceMode !== 'slash') {
+      const bru = MeshBuilder.CreatePlane(`${siteId}_hematoma`, { size: 1 }, this.scene);
+      bru.material = this.matHematoma;
+      bru.isPickable = false;
+      bru.metadata = { isBloodVisual: true };
+      bru.parent = root;
+      const bruWorld = opts.worldPos.add(nWorld.scale(0.0016 + liftExtra));
+      bru.position.copyFrom(Vector3.TransformCoordinates(bruWorld, invBodyWorldMat));
+      bru.rotationQuaternion = makeAlignedQuat();
+      hematomaMaxScale =
+        (opts.isExit ? 0.115 : 0.078) * Math.min(1.65, 0.8 + opts.momentumFactor * 0.45);
+      hematomaIntensity = Math.min(
+        1,
+        (opts.heavyBruising ? 0.92 : 0.5) * (0.8 + opts.momentumFactor * 0.22)
+      );
+      bru.scaling.set(hematomaMaxScale * 0.38, hematomaMaxScale * 0.38, 1);
+      bru.visibility = 0.24 * hematomaIntensity;
+      hematomaMesh = bru;
+      meshes.push(bru);
     }
 
     root.setEnabled(opts.startEnabled);
@@ -1224,13 +1769,13 @@ export class BloodSimulationSystem {
       appearAtU: opts.appearAtU,
       root,
       meshes,
-      worldOriginLocal: pos.clone(),
-      normalLocal: n.clone(),
+      worldOriginLocal: posLocal,
+      normalLocal: nLocal,
       isArterial: opts.isArterial,
       isExit: opts.isExit,
       surfaceType: opts.surfaceType,
-      skinRivuletMesh,
-      skinRivuletMaxLen,
+      streakRibbons,
+      overhangDropOffs,
       clothStainMesh,
       clothBaseScale,
       clothMaxScale,
@@ -1241,7 +1786,7 @@ export class BloodSimulationSystem {
       spurtTimer: 0,
       isEmbedded: opts.isEmbedded,
       withdrawalSurgeRemainingSec: 0,
-      liveDripProgress: opts.sourceMode === 'firearm' ? 0.12 : opts.isEmbedded ? 0.18 : 0.34,
+      liveDripProgress: opts.sourceMode === 'firearm' ? 0.10 : opts.isEmbedded ? 0.14 : 0.24,
     });
   }
 
@@ -1285,6 +1830,7 @@ export class BloodSimulationSystem {
       drop.position.copyFrom(origin);
       drop.material = mat;
       drop.isPickable = false;
+      drop.metadata = { isBloodVisual: true };
       drop.parent = this.worldBloodRoot;
 
       this.droplets.push({
@@ -1301,27 +1847,29 @@ export class BloodSimulationSystem {
   private applyWoundSiteScale(site: WoundBloodSite, timeLapseT01: number): void {
     const effectiveT01 = Math.max(timeLapseT01, site.liveDripProgress);
 
-    if (site.skinRivuletMesh) {
-      const meta = site.skinRivuletMesh.metadata as {
-        anchorPos: Vector3;
-        downTangent: Vector3;
-        baseWidth: number;
-      };
-      const minLen = site.isExit ? 0.044 : 0.03;
-      const curLen = minLen + (site.skinRivuletMaxLen - minLen) * effectiveT01;
-      const curWidth = meta.baseWidth * (0.76 + 0.6 * effectiveT01);
-      site.skinRivuletMesh.scaling.set(curWidth, curLen, 1);
-      site.skinRivuletMesh.position.copyFrom(
-        meta.anchorPos.add(meta.downTangent.scale(curLen * 0.46))
-      );
+    // Progressive zero-raycast downward blood trickle animation via subMeshes[0].indexCount
+    for (const streak of site.streakRibbons) {
+      if (streak.mesh.isDisposed() || streak.mesh.subMeshes.length === 0) continue;
+      const span = Math.max(0.05, streak.endProgress - streak.startProgress);
+      const localU = Math.max(0, Math.min(1, (effectiveT01 - streak.startProgress) / span));
+      if (localU <= 0.005) {
+        streak.mesh.subMeshes[0].indexCount = 0;
+      } else {
+        const revealedSegs = Math.max(
+          1,
+          Math.min(streak.segmentCount, Math.ceil(localU * streak.segmentCount))
+        );
+        streak.mesh.subMeshes[0].indexCount = revealedSegs * streak.indicesPerSeg;
+      }
     }
 
-    if (site.clothStainMesh) {
-      const curSize = site.clothBaseScale + (site.clothMaxScale - site.clothBaseScale) * effectiveT01;
+    if (site.clothStainMesh && !site.clothStainMesh.isDisposed()) {
+      const curSize =
+        site.clothBaseScale + (site.clothMaxScale - site.clothBaseScale) * effectiveT01;
       site.clothStainMesh.scaling.set(curSize, curSize * 1.08, 1);
     }
 
-    if (site.hematomaMesh) {
+    if (site.hematomaMesh && !site.hematomaMesh.isDisposed()) {
       const curSize = site.hematomaMaxScale * (0.34 + 0.66 * timeLapseT01);
       site.hematomaMesh.scaling.set(curSize, curSize, 1);
       site.hematomaMesh.visibility = (0.18 + 0.72 * timeLapseT01) * site.hematomaIntensity;
@@ -1338,7 +1886,7 @@ export class BloodSimulationSystem {
   update(dt: number, currentVitals: VitalsSnapshot): void {
     this.pulseClockSec += dt;
 
-    // 1. Update airborne spatter & arterial jet droplets
+    // 1. Update airborne spatter, arterial jet, and overhang gravity drip droplets
     for (let i = this.droplets.length - 1; i >= 0; i--) {
       const d = this.droplets[i];
       d.age += dt;
@@ -1353,7 +1901,7 @@ export class BloodSimulationSystem {
       d.mesh.scaling.set(fade * 0.78, fade * 1.5, fade * 0.78);
     }
 
-    // 2. Update Stab Tamponade / 2.5s Withdrawal Surge on managed ParticleSystems & skin drip streaks
+    // 2. Update Stab Tamponade / 2.5s Withdrawal Surge on managed ParticleSystems & skin drip trails
     const timeLapseT01 = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.62);
     const beatsPerSec = Math.max(0.5, currentVitals.hrBpm / 60);
     const beatPhase = (this.pulseClockSec * beatsPerSec) % 1;
@@ -1383,6 +1931,8 @@ export class BloodSimulationSystem {
       }
     }
 
+    const bodyWorldMat = this.bodyBloodRoot.getWorldMatrix();
+
     for (const site of this.woundSites) {
       if (!site.root.isEnabled()) continue;
       if (site.sourceMode === 'stab' || site.sourceMode === 'slash' || site.sourceMode === 'firearm') {
@@ -1395,14 +1945,37 @@ export class BloodSimulationSystem {
           const surgeMlPerSec = site.isArterial ? 65 : 28;
           this.onSurgeBloodLossMl?.(surgeMlPerSec * dt);
         }
-        const maxLive = site.isEmbedded ? 0.45 : 0.94;
+        const maxLive = site.isEmbedded ? 0.52 : 1.0;
         if (site.liveDripProgress < maxLive) {
-          const baseGrowth = site.sourceMode === 'firearm' ? 0.045 : 0.085;
+          const baseGrowth = site.sourceMode === 'firearm' ? 0.075 : 0.115;
           site.liveDripProgress = Math.min(
             maxLive,
             site.liveDripProgress + dt * baseGrowth * tamponadeMult * surgeBoost
           );
           this.applyWoundSiteScale(site, timeLapseT01);
+        }
+
+        // Emit periodic gravity drip droplets from overhang edges once the blood trail reaches them
+        const effectiveT01 = Math.max(timeLapseT01, site.liveDripProgress);
+        if (site.overhangDropOffs.length > 0 && currentVitals.hrBpm > 0) {
+          const dripInterval = site.isEmbedded ? 1.55 : site.isArterial ? 0.45 : 0.78;
+          for (const dropOff of site.overhangDropOffs) {
+            if (effectiveT01 < dropOff.triggerProgress) continue;
+            dropOff.dripTimerSec += dt;
+            if (dropOff.dripTimerSec >= dripInterval) {
+              dropOff.dripTimerSec = 0;
+              const dropOriginWorld = Vector3.TransformCoordinates(dropOff.pointLocal, bodyWorldMat);
+              this.spawnSpatterBurst(
+                dropOriginWorld,
+                new Vector3(0, -1, 0),
+                1,
+                0.08,
+                0.18,
+                site.isArterial,
+                0.0044
+              );
+            }
+          }
         }
       }
     }
@@ -1426,9 +1999,8 @@ export class BloodSimulationSystem {
           const tamponadeMult = site.isEmbedded ? STAB_TAMPONADE_RATE_MULT : 1.0;
           if (site.isEmbedded && Math.random() > 0.35) continue;
 
-          const worldMat = this.bodyBloodRoot.getWorldMatrix();
-          const worldOrigin = Vector3.TransformCoordinates(site.worldOriginLocal, worldMat);
-          const worldNorm = Vector3.TransformNormal(site.normalLocal, worldMat).normalize();
+          const worldOrigin = Vector3.TransformCoordinates(site.worldOriginLocal, bodyWorldMat);
+          const worldNorm = Vector3.TransformNormal(site.normalLocal, bodyWorldMat).normalize();
 
           const surgeScale = site.withdrawalSurgeRemainingSec > 0 ? 1.65 : 1.0;
           const jetCount = this.graphicsMode === 'smooth' ? 2 : site.withdrawalSurgeRemainingSec > 0 ? 5 : 3;
@@ -1465,6 +2037,7 @@ export class BloodSimulationSystem {
     }
   }
 
+  /** Clean session reset: disposes all dynamic wound streaks, droplets, and particle systems; preserves shared cached textures/materials */
   clearAll(): void {
     for (const d of this.droplets) {
       d.mesh.dispose(false, false);
@@ -1490,5 +2063,26 @@ export class BloodSimulationSystem {
     this.heartPulseAccum = 0;
     this.groundPoolMesh.setEnabled(false);
   }
-}
 
+  /** Full teardown for scene disposal: frees all meshes, shared materials, cached textures, and root nodes */
+  dispose(): void {
+    this.clearAll();
+    if (!this.groundPoolMesh.isDisposed()) {
+      this.groundPoolMesh.dispose(false, false);
+    }
+    this.matArterialDrop.dispose(false, false);
+    this.matVenousDrop.dispose(false, false);
+    this.matSkinStreak.dispose(false, false);
+    this.matSkinStreakArterial.dispose(false, false);
+    this.matClothStain.dispose(false, false);
+    this.matHematoma.dispose(false, false);
+    this.matBloodPool.dispose(false, false);
+    this.dropletTex.dispose();
+    this.streakMaskTex.dispose();
+    this.clothTex.dispose();
+    this.hematomaTex.dispose();
+    this.poolTex.dispose();
+    if (!this.bodyBloodRoot.isDisposed()) this.bodyBloodRoot.dispose(false, false);
+    if (!this.worldBloodRoot.isDisposed()) this.worldBloodRoot.dispose(false, false);
+  }
+}

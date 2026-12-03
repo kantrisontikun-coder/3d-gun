@@ -65,20 +65,20 @@ function buildWoundTexture(scene: Scene, name: string, isChop: boolean): Dynamic
     const cy = h * 0.5;
     const g = ctx.createLinearGradient(0, cy - halfH, 0, cy + halfH);
     if (isChop) {
-      g.addColorStop(0.0, 'rgba(92,22,42,0)'); g.addColorStop(0.18, 'rgba(112,26,48,0.72)');
-      g.addColorStop(0.32, 'rgba(168,42,46,0.92)'); g.addColorStop(0.5, 'rgba(34,4,8,1)');
-      g.addColorStop(0.68, 'rgba(168,42,46,0.92)'); g.addColorStop(0.82, 'rgba(112,26,48,0.72)');
-      g.addColorStop(1.0, 'rgba(92,22,42,0)');
+      g.addColorStop(0.0, 'rgba(130,14,24,0)'); g.addColorStop(0.18, 'rgba(156,18,30,0.78)');
+      g.addColorStop(0.32, 'rgba(188,22,32,0.95)'); g.addColorStop(0.5, 'rgba(92,8,14,1)');
+      g.addColorStop(0.68, 'rgba(188,22,32,0.95)'); g.addColorStop(0.82, 'rgba(156,18,30,0.78)');
+      g.addColorStop(1.0, 'rgba(130,14,24,0)');
     } else {
-      g.addColorStop(0.0, 'rgba(148,22,32,0)'); g.addColorStop(0.24, 'rgba(168,28,36,0.65)');
-      g.addColorStop(0.36, 'rgba(202,54,58,0.94)'); g.addColorStop(0.5, 'rgba(26,2,6,1)');
-      g.addColorStop(0.64, 'rgba(202,54,58,0.94)'); g.addColorStop(0.76, 'rgba(168,28,36,0.65)');
-      g.addColorStop(1.0, 'rgba(148,22,32,0)');
+      g.addColorStop(0.0, 'rgba(164,14,24,0)'); g.addColorStop(0.24, 'rgba(184,18,28,0.72)');
+      g.addColorStop(0.36, 'rgba(208,28,36,0.96)'); g.addColorStop(0.5, 'rgba(84,7,12,1)');
+      g.addColorStop(0.64, 'rgba(208,28,36,0.96)'); g.addColorStop(0.76, 'rgba(184,18,28,0.72)');
+      g.addColorStop(1.0, 'rgba(164,14,24,0)');
     }
     ctx.fillStyle = g;
     ctx.fillRect(x, cy - halfH, 1.2, halfH * 2);
     if (isChop && x % 7 === 0 && endTaper > 0.35) {
-      ctx.fillStyle = 'rgba(72,14,28,0.55)';
+      ctx.fillStyle = 'rgba(116,12,24,0.58)';
       ctx.fillRect(x, cy - halfH * 0.95, 3, halfH * 0.25);
       ctx.fillRect(x + 2, cy + halfH * 0.7, 3, halfH * 0.25);
     }
@@ -92,9 +92,12 @@ function buildBloodDropletTexture(scene: Scene): DynamicTexture {
   const tex = new DynamicTexture('slash_blood_droplet_tex', { width: 64, height: 64 }, scene, true);
   const ctx = tex.getContext();
   ctx.clearRect(0, 0, 64, 64);
+  // Pure white soft-edged alpha droplet so ParticleSystem color1/color2 tinting NEVER double-darkens
   const g = ctx.createRadialGradient(28, 26, 3, 32, 32, 28);
-  g.addColorStop(0.0, 'rgba(255,72,72,1)'); g.addColorStop(0.35, 'rgba(185,14,22,0.96)');
-  g.addColorStop(0.78, 'rgba(98,4,10,0.78)'); g.addColorStop(1.0, 'rgba(60,0,4,0)');
+  g.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+  g.addColorStop(0.45, 'rgba(255,255,255,0.95)');
+  g.addColorStop(0.78, 'rgba(255,255,255,0.58)');
+  g.addColorStop(1.0, 'rgba(255,255,255,0.0)');
   ctx.fillStyle = g;
   ctx.beginPath();
   ctx.arc(32, 32, 28, 0, Math.PI * 2);
@@ -1146,8 +1149,9 @@ export class SlashController {
     mat.diffuseTexture = isChop ? cache.chopWoundTex : cache.incisedWoundTex;
     mat.diffuseTexture.hasAlpha = true;
     mat.useAlphaFromDiffuseTexture = true;
-    mat.emissiveColor = new Color3(0.14, 0.01, 0.02);
-    mat.specularColor = new Color3(0.32, 0.08, 0.08);
+    mat.emissiveColor = new Color3(0.16, 0.01, 0.015);
+    mat.specularColor = new Color3(0.68, 0.28, 0.30);
+    mat.specularPower = 64;
     mat.backFaceCulling = false;
     mat.zOffset = zOffset;
     ribbon.material = mat;
@@ -1229,11 +1233,9 @@ export class SlashController {
     castOff.minSize = 0.006; castOff.maxSize = 0.015; castOff.minLifeTime = 0.24; castOff.maxLifeTime = 0.52;
     castOff.emitRate = 0; castOff.minEmitPower = 0.72; castOff.maxEmitPower = 1.8;
     castOff.gravity = new Vector3(0, -3.2, 0);
-    castOff.color1 = result.hasMajorVesselOrHeartHit
-      ? new Color4(0.95, 0.045, 0.06, 0.98)
-      : new Color4(0.66, 0.02, 0.036, 0.96);
-    castOff.color2 = new Color4(0.36, 0.01, 0.02, 0.92);
-    castOff.colorDead = new Color4(0.2, 0.004, 0.01, 0);
+    castOff.color1 = new Color4(0.82, 0.06, 0.09, 0.95);
+    castOff.color2 = new Color4(0.55, 0.03, 0.05, 0.90);
+    castOff.colorDead = new Color4(0.32, 0.015, 0.025, 0.0);
     castOff.blendMode = ParticleSystem.BLENDMODE_STANDARD;
     castOff.start();
     this.bloodSystem?.registerBleedingParticleSystem(castOff, 90, woundId, 'transient');
@@ -1246,8 +1248,8 @@ export class SlashController {
     woundDrips.minSize = 0.0065; woundDrips.maxSize = 0.0155; woundDrips.minLifeTime = 0.72; woundDrips.maxLifeTime = 1.6;
     woundDrips.emitRate = 0; woundDrips.direction1 = new Vector3(-0.08, -0.2, -0.08); woundDrips.direction2 = new Vector3(0.08, -0.04, 0.08);
     woundDrips.minEmitPower = 0.06; woundDrips.maxEmitPower = 0.22; woundDrips.gravity = new Vector3(0, -2.0, 0);
-    woundDrips.color1 = new Color4(0.48, 0.012, 0.024, 0.98); woundDrips.color2 = new Color4(0.24, 0.005, 0.012, 0.92);
-    woundDrips.colorDead = new Color4(0.14, 0, 0.008, 0);
+    woundDrips.color1 = new Color4(0.82, 0.06, 0.09, 0.95); woundDrips.color2 = new Color4(0.55, 0.03, 0.05, 0.90);
+    woundDrips.colorDead = new Color4(0.32, 0.015, 0.025, 0.0);
     woundDrips.blendMode = ParticleSystem.BLENDMODE_STANDARD;
     woundDrips.start();
     this.bloodSystem?.registerBleedingParticleSystem(woundDrips, 105, woundId, 'slash_drip');
@@ -1265,8 +1267,8 @@ export class SlashController {
       arterialSpurt.direction1 = outDir.scale(0.95).add(new Vector3(-0.18, 0.16, -0.18));
       arterialSpurt.direction2 = outDir.scale(1.38).add(new Vector3(0.18, 0.48, 0.18));
       arterialSpurt.minEmitPower = 0.82; arterialSpurt.maxEmitPower = 1.65; arterialSpurt.gravity = new Vector3(0, -3.5, 0);
-      arterialSpurt.color1 = new Color4(0.98, 0.045, 0.06, 1.0); arterialSpurt.color2 = new Color4(0.76, 0.02, 0.035, 0.95);
-      arterialSpurt.colorDead = new Color4(0.32, 0.008, 0.018, 0);
+      arterialSpurt.color1 = new Color4(0.82, 0.06, 0.09, 0.95); arterialSpurt.color2 = new Color4(0.55, 0.03, 0.05, 0.90);
+      arterialSpurt.colorDead = new Color4(0.32, 0.015, 0.025, 0.0);
       arterialSpurt.blendMode = ParticleSystem.BLENDMODE_STANDARD;
       arterialSpurt.start();
       this.bloodSystem?.registerBleedingParticleSystem(arterialSpurt, 100, woundId, 'slash_arterial', { isArterial: true });
