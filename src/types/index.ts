@@ -47,6 +47,10 @@ export type TriageLevel = 'green' | 'yellow' | 'red' | 'black';
 
 export type InteractionMode = 'orbit' | 'aim';
 
+export type CharacterId = 'char1' | 'lynae';
+
+export type SurfaceType = 'skin' | 'cloth' | 'hair' | 'accessory';
+
 export type CameraPreset = 'front' | 'right' | 'back' | 'iso';
 
 export type BackgroundPreset = 'dark' | 'neutral' | 'light';
@@ -66,6 +70,7 @@ export interface CalibrationConfig {
     rotation: Vec3Config; // radians
     scale: Vec3Config;
   };
+  brainScale?: Vec3Config;
   landmarksNormalizedY: {
     xiphoid: number;
     costalMargin: number;
@@ -74,6 +79,36 @@ export interface CalibrationConfig {
   };
   perOrganOffsets: Partial<Record<OrganId, Vec3Config>>;
   hiddenMeshesByDefault: string[];
+}
+
+export interface CharacterToggleableLayer {
+  id: string;
+  labelTh: string;
+  defaultVisible: boolean;
+}
+
+export interface CharacterProfileConfig {
+  id: CharacterId;
+  nameTh: string;
+  nameEn: string;
+  modelFile: string;
+  storageKey: string;
+  normalize: {
+    targetHeight: number;
+    rotateYRad: number;
+    /** Material/layer substrings excluded from height & ground calculation (e.g. long back hair) */
+    boundsExcludePatterns: string[];
+  };
+  /** Meshes/materials permanently hidden & non-pickable (Outlines, Colliders, Inverted Hulls) */
+  ignoreMeshes: string[];
+  /** Featured toggleable layers surfaced at top of Menu with clean Thai labels */
+  toggleableLayers: CharacterToggleableLayer[];
+  /** Surface type classification for Phase 3 Blood System (skin drips vs cloth wicking) */
+  surfaceTypes: {
+    skinMeshes: string[];
+    clothMeshes: string[];
+  };
+  calibration: CalibrationConfig;
 }
 
 export interface WeaponSpec {
@@ -333,6 +368,7 @@ export interface BallisticsDebugApi {
   setLandmarksVisible: (visible: boolean) => void;
   setInteractionMode: (mode: InteractionMode) => void;
   setWeapon: (weaponId: WeaponId) => void;
+  setCharacter: (charId: CharacterId) => Promise<void>;
   setDistance: (meters: number) => void;
   fireAtScreenPoint: (clientX: number, clientY: number) => ShotReport | null;
   setSlowMoSpeed: (speed: SlowMoSpeed) => void;

@@ -871,8 +871,9 @@ export const ZONE_MEDICAL_DATA: Record<AnatomicalZoneId, ZoneMedicalSpec> = (
  * into a medically meaningful anatomical region.
  * Remember Babylon LH convention: +X = anatomical RIGHT, -X = anatomical LEFT, +Y = UP.
  */
-export function classifyBodyZone(point: Vec3Config): AnatomicalZoneId {
-  const { x, y } = point;
+export function classifyBodyZone(point: Vec3Config, characterHeight = 1.62): AnatomicalZoneId {
+  const { x } = point;
+  const y = (point.y / Math.max(0.5, characterHeight)) * 1.62;
   const absX = Math.abs(x);
   const isAnatomicalRight = x >= 0;
 
@@ -905,15 +906,17 @@ export function classifyBodyZone(point: Vec3Config): AnatomicalZoneId {
 }
 
 /**
- * Maps any 3D surface point + outward normal on character.glb (~1.62m tall) to a precise
+ * Maps any 3D surface point + outward normal on a normalized character to a precise
  * Thai forensic anatomical location string (e.g., "หน้าอกซ้ายส่วนบน", "กลางหลังระดับบั้นเอว (Lumbar)").
  * Babylon LH convention: +X = anatomical RIGHT, -X = anatomical LEFT, +Z = anterior, -Z = posterior.
  */
 export function describeAnatomicalPoint(
   point: Vec3Config,
-  normal?: Vec3Config | null
+  normal?: Vec3Config | null,
+  characterHeight = 1.62
 ): string {
-  const { x, y, z } = point;
+  const { x, z } = point;
+  const y = (point.y / Math.max(0.5, characterHeight)) * 1.62;
   const absX = Math.abs(x);
   const side = absX < 0.022 ? 'กลาง' : x > 0 ? 'ขวา' : 'ซ้าย';
   const sideAdj = absX < 0.022 ? 'กึ่งกลาง' : x > 0 ? 'ขวา' : 'ซ้าย';

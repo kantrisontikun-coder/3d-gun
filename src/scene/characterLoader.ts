@@ -1,19 +1,29 @@
 import {
   AbstractMesh,
   AnimationGroup,
+  Color3,
   DracoCompression,
   Material,
   Mesh,
+  PBRMaterial,
   Scene,
   SceneLoader,
+  Skeleton,
+  StandardMaterial,
   TransformNode,
   Vector3,
 } from '@babylonjs/core';
 import '@babylonjs/loaders/glTF';
-import type { BackgroundPreset, MeshLayerItem } from '../types';
+import type {
+  BackgroundPreset,
+  CharacterProfileConfig,
+  MeshLayerItem,
+  SurfaceType,
+} from '../types';
 import { applyXRayTheme, createXRayHologramMaterial, updateXRayOpacity } from './materials';
 
 export interface LoadedCharacter {
+  profile: CharacterProfileConfig;
   rootNode: TransformNode;
   meshes: AbstractMesh[];
   bodyHitMeshes: AbstractMesh[];
@@ -25,34 +35,123 @@ export interface LoadedCharacter {
   setXRayTheme: (theme: BackgroundPreset) => void;
   setLayerVisible: (layerId: string, visible: boolean) => void;
   setAnimationPaused: (paused: boolean) => void;
+  setSkinPallor: (amount01: number) => void;
   getXRayState: () => { enabled: boolean; opacity: number };
+  dispose: () => void;
 }
 
-function classifyMeshLayer(nodeName: string, matName: string): {
+function classifyMeshLayer(
+  layerId: string,
+  matName: string,
+  profile: CharacterProfileConfig
+): {
   labelTh: string;
   category: MeshLayerItem['category'];
+  surfaceType: SurfaceType;
 } {
-  const m = matName.toLowerCase();
-  if (m.includes('hair_back') || nodeName === 'Object_556') {
-    return { labelTh: 'ผมด้านหลัง (Hair_Back)', category: 'hair' };
+  // Check explicit profile toggleable labels first
+  const featured = profile.toggleableLayers.find(
+    (t) => t.id === layerId || t.id.toLowerCase() === matName.toLowerCase()
+  );
+
+  const m = matName.toLowerCase().trim();
+  const idLow = layerId.toLowerCase().trim();
+
+  // Surface type classification (skin vs cloth vs hair vs accessory)
+  const isSkin = profile.surfaceTypes.skinMeshes.some(
+    (p) => m === p.toLowerCase() || m.includes(p.toLowerCase())
+  );
+  const isCloth = profile.surfaceTypes.clothMeshes.some(
+    (p) => m === p.toLowerCase() || m.includes(p.toLowerCase())
+  );
+
+  let category: MeshLayerItem['category'] = 'body';
+  let surfaceType: SurfaceType = isSkin ? 'skin' : isCloth ? 'cloth' : 'accessory';
+  let labelTh = featured?.labelTh ?? `${matName || layerId}`;
+
+  if (m.includes('hair_back') || m === 'hair back' || layerId === 'Object_556') {
+    category = 'hair';
+    surfaceType = 'hair';
+    labelTh = featured?.labelTh ?? 'ผมด้านหลัง (Hair Back)';
+  } else if (m.includes('hair_bang') || m === 'hair bangs' || m.includes('hair')) {
+    category = 'hair';
+    surfaceType = 'hair';
+    labelTh = featured?.labelTh ?? (m.includes('bang') ? 'ผมหน้าม้า (Hair Bangs)' : `ผม (${matName})`);
+  } else if (m.includes('cloth_sleeve') || m === 'cloth sleeve' || layerId === 'Object_560') {
+    category = 'clothing';
+    surfaceType = 'cloth';
+    labelTh = featured?.labelTh ?? 'แขนเสื้อ/ผ้าคลุม (Cloth Sleeve)';
+  } else if (m.includes('cloth_legring') || layerId === 'Object_561') {
+    category = 'clothing';
+    surfaceType = 'cloth';
+    labelTh = featured?.labelTh ?? 'สายรัด (Cloth LegRing)';
+  } else if (m === 'glass shirt') {
+    category = 'clothing';
+    surfaceType = 'cloth';
+    labelTh = featured?.labelTh ?? 'เสื้อคลุมใส (Glass Shirt)';
+  } else if (m === 'cloth') {
+    category = 'clothing';
+    surfaceType = 'cloth';
+    labelTh = featured?.labelTh ?? 'ผ้าคลุมหลัง (Cloth)';
+  } else if (
+    m.includes('glass') ||
+    m.includes('star') ||
+    m.includes('bag') ||
+    m.includes('bottle') ||
+    m.includes('flower') ||
+    m.includes('hairpin') ||
+    m.includes('hairring') ||
+    m.includes('peal') ||
+    m.includes('shell') ||
+    m.includes('metal') ||
+    m.includes('sticker')
+  ) {
+    category = 'clothing';
+    surfaceType = isCloth ? 'cloth' : 'accessory';
+    labelTh = featured?.labelTh ?? `เครื่องประดับ (${matName})`;
+  } else if (m.includes('up_nail') || m === 'up skin') {
+    category = 'body';
+    surfaceType = 'skin';
+    labelTh = 'ผิวลำตัวส่วนบน & แขน (Upper Skin)';
+  } else if (m.includes('down_skin') || m === 'down skin') {
+    category = 'body';
+    surfaceType = 'skin';
+    labelTh = 'ผิวช่วงล่าง & ขา (Lower Skin)';
+  } else if (m === 'up' || m === 'up pants' || m === 'up glove' || m === 'up belt') {
+    category = 'body';
+    surfaceType = 'cloth';
+    labelTh = `ชุดช่วงบน (${matName})`;
+  } else if (
+    m.includes('down_nail') ||
+    m === 'down' ||
+    m === 'down pants' ||
+    m === 'down belt' ||
+    m === 'down band' ||
+    m === 'down shoe'
+  ) {
+    category = 'body';
+    surfaceType = 'cloth';
+    labelTh = `ชุดช่วงล่าง (${matName})`;
+  } else if (m.includes('face_nevus') || m === 'face' || m === 'face+') {
+    category = 'face';
+    surfaceType = 'skin';
+    labelTh = 'ใบหน้า (Face)';
+  } else if (m.includes('eye')) {
+    category = 'face';
+    surfaceType = 'skin';
+    labelTh = `ดวงตา (${matName})`;
+  } else if (m.includes('facial') || m.includes('face') || m === 'material' || idLow.includes('face')) {
+    category = 'face';
+    surfaceType = 'skin';
+    labelTh = `รายละเอียดใบหน้า (${matName || layerId})`;
   }
-  if (m.includes('hair_bang')) return { labelTh: 'ผมหน้าม้า (Hair_Bangs)', category: 'hair' };
-  if (m.includes('cloth_sleeve') || nodeName === 'Object_560') {
-    return { labelTh: 'แขนเสื้อ/ผ้าคลุม (Cloth_Sleeve)', category: 'clothing' };
-  }
-  if (m.includes('cloth_legring') || nodeName === 'Object_561') {
-    return { labelTh: 'สายรัด (Cloth_LegRing)', category: 'clothing' };
-  }
-  if (m.includes('star')) return { labelTh: 'เครื่องประดับดาว (Star Acc.)', category: 'clothing' };
-  if (m.includes('up_nail')) return { labelTh: 'ลำตัวส่วนบน & แขน (Upper Body)', category: 'body' };
-  if (m.includes('down_nail')) return { labelTh: 'ชุดช่วงล่าง & สะโพก (Lower Outfit)', category: 'body' };
-  if (m.includes('down_skin')) return { labelTh: 'ผิวลำตัวช่วงล่าง & ขา (Lower Skin)', category: 'body' };
-  if (m.includes('face_nevus')) return { labelTh: 'ใบหน้า (Face)', category: 'face' };
-  if (m.includes('eye')) return { labelTh: 'ดวงตา (Eyes)', category: 'face' };
-  if (m.includes('facial') || m.includes('face') || m === 'material') {
-    return { labelTh: `รายละเอียดใบหน้า (${matName || nodeName})`, category: 'face' };
-  }
-  return { labelTh: `${nodeName} (${matName})`, category: 'body' };
+
+  return { labelTh, category, surfaceType };
+}
+
+function isIgnoredMesh(nodeName: string, matName: string, ignorePatterns: string[]): boolean {
+  const combined = `${nodeName} ${matName}`.toLowerCase();
+  return ignorePatterns.some((pat) => combined.includes(pat.toLowerCase()));
 }
 
 /** Configure Babylon Draco decoder paths cleanly for both compressed and standard glTF/GLB assets */
@@ -68,7 +167,7 @@ export function configureDracoSupport(): void {
 
 export async function loadCharacterModel(
   scene: Scene,
-  spineBoneName: string | null,
+  profile: CharacterProfileConfig,
   hiddenMeshesByDefault: string[],
   onProgress?: (pct: number) => void
 ): Promise<LoadedCharacter> {
@@ -77,7 +176,7 @@ export async function loadCharacterModel(
   const result = await SceneLoader.ImportMeshAsync(
     '',
     './models/',
-    'character.glb',
+    profile.modelFile,
     scene,
     (evt) => {
       if (evt.lengthComputable && onProgress) {
@@ -86,50 +185,109 @@ export async function loadCharacterModel(
     }
   );
 
-  const rootNode = new TransformNode('character_normalized_root', scene);
+  const rootNode = new TransformNode(`character_root_${profile.id}`, scene);
   const gltfRoot = result.meshes[0];
   if (gltfRoot) {
     gltfRoot.parent = rootNode;
   }
 
-  // Ensure skeletons and world matrices are computed before baking static posed geometry
-  for (const sk of result.skeletons) {
+  const importedSkeletons: Skeleton[] = [...result.skeletons];
+  for (const sk of importedSkeletons) {
     sk.prepare();
   }
   scene.render();
 
-  const renderMeshes = result.meshes.filter(
+  const allRenderMeshes = result.meshes.filter(
     (m) => m.getTotalVertices() > 0 && m.name !== '__root__'
   );
 
-  // CRITICAL FOR BALLISTICS RAYCASTING:
-  // character.glb is a static rig (0 animations) whose raw bind-space vertices are Z-up
-  // and rotated upright into Y-up world space via 540-bone skinning.
-  // Baking the static pose on CPU ensures scene.multiPickWithRay() hits the EXACT visual
-  // standing body triangles (head, torso, arms, legs) with 100% accuracy AND boosts mobile FPS.
+  // Bake static rigs on CPU so scene.multiPickWithRay hits exact standing body triangles.
+  // IMPORTANT: Some MMD GLBs (e.g., lynae.glb) share ONE VertexBuffer across 45 primitives
+  // AND already store upright Y-up standing vertices (while bones have zeroed local translations).
+  // Calling applySkeleton() on those collapses shared vertices to 0 — only bake when bind-pose is NOT upright,
+  // and never transform the same shared POSITION buffer more than once!
   const isStaticRig = result.animationGroups.length === 0;
   if (isStaticRig) {
-    for (const abstractMesh of renderMeshes) {
+    const bakedPosBuffers = new Set<unknown>();
+    for (const abstractMesh of allRenderMeshes) {
       if (abstractMesh instanceof Mesh && abstractMesh.skeleton) {
         abstractMesh.computeWorldMatrix(true);
-        abstractMesh.applySkeleton(abstractMesh.skeleton);
+        const rawBb = abstractMesh.getBoundingInfo().boundingBox;
+        const rawSizeY = rawBb.maximum.y - rawBb.minimum.y;
+        const rawSizeZ = rawBb.maximum.z - rawBb.minimum.z;
+        const posVb = abstractMesh.getVertexBuffer('position');
+        const posData = posVb?.getData();
+
+        // Only bake skeleton if raw geometry is lying down (Z-up like character.glb) and buffer not yet baked
+        const needsPoseBake = rawSizeZ > rawSizeY * 1.15;
+        if (needsPoseBake && posData && !bakedPosBuffers.has(posData)) {
+          bakedPosBuffers.add(posData);
+          abstractMesh.applySkeleton(abstractMesh.skeleton);
+        }
         abstractMesh.skeleton = null;
         abstractMesh.refreshBoundingInfo(false, false);
       }
     }
   }
 
-  // Compute exact world bounding box to normalize feet to y = 0
-  let minY = Infinity;
+  // Filter out permanent Outline / Collider / Shadow junk meshes before computing bounds
+  const renderMeshes: AbstractMesh[] = [];
+  const ignoredMeshes: AbstractMesh[] = [];
+  for (const mesh of allRenderMeshes) {
+    const matName = mesh.material?.name || '';
+    if (isIgnoredMesh(mesh.name, matName, profile.ignoreMeshes)) {
+      mesh.isVisible = false;
+      mesh.isPickable = false;
+      ignoredMeshes.push(mesh);
+    } else {
+      renderMeshes.push(mesh);
+    }
+  }
+
+  // Apply facing rotation first if specified
+  if (Math.abs(profile.normalize.rotateYRad) > 1e-4) {
+    rootNode.rotation.y = profile.normalize.rotateYRad;
+    rootNode.computeWorldMatrix(true);
+  }
+
+  // Compute raw height from core body/face/shoe meshes ONLY (excluding flowing hair/cloth)
+  const excludeBoundsPats = profile.normalize.boundsExcludePatterns.map((p) => p.toLowerCase());
+  const boundsRefMeshes = renderMeshes.filter((m) => {
+    const matLow = (m.material?.name || '').toLowerCase();
+    const parLow = (m.parent?.name || '').toLowerCase();
+    return !excludeBoundsPats.some((p) => matLow.includes(p) || parLow.includes(p));
+  });
+  const refList = boundsRefMeshes.length > 0 ? boundsRefMeshes : renderMeshes;
+
+  let rawMinY = Infinity;
+  let rawMaxY = -Infinity;
+  for (const mesh of refList) {
+    mesh.computeWorldMatrix(true);
+    mesh.refreshBoundingInfo(!isStaticRig, true);
+    const bi = mesh.getBoundingInfo().boundingBox;
+    rawMinY = Math.min(rawMinY, bi.minimumWorld.y);
+    rawMaxY = Math.max(rawMaxY, bi.maximumWorld.y);
+  }
+
+  const rawHeight = Number.isFinite(rawMinY) && rawMaxY - rawMinY > 0.1 ? rawMaxY - rawMinY : 1.62;
+  const uniformScale = profile.normalize.targetHeight / rawHeight;
+
+  if (Math.abs(uniformScale - 1) > 0.005) {
+    rootNode.scaling.set(uniformScale, uniformScale, uniformScale);
+  }
+  rootNode.computeWorldMatrix(true);
+
+  // Re-measure post-scale bounds to ground feet strictly at y = 0 and center X at 0
   let minX = Infinity;
+  let minY = Infinity;
   let minZ = Infinity;
   let maxX = -Infinity;
   let maxY = -Infinity;
   let maxZ = -Infinity;
 
-  for (const mesh of renderMeshes) {
+  for (const mesh of refList) {
     mesh.computeWorldMatrix(true);
-    mesh.refreshBoundingInfo(!isStaticRig, true);
+    mesh.refreshBoundingInfo(false, false);
     const bi = mesh.getBoundingInfo().boundingBox;
     minX = Math.min(minX, bi.minimumWorld.x);
     minY = Math.min(minY, bi.minimumWorld.y);
@@ -139,13 +297,13 @@ export async function loadCharacterModel(
     maxZ = Math.max(maxZ, bi.maximumWorld.z);
   }
 
-  if (!Number.isFinite(minY) || maxY - minY < 0.8) {
-    minY = 0.00266;
-    maxY = 1.62543;
-    minX = -0.579;
-    maxX = 0.579;
-    minZ = -0.232;
-    maxZ = 0.131;
+  if (!Number.isFinite(minY)) {
+    minY = 0;
+    maxY = profile.normalize.targetHeight;
+    minX = -0.55;
+    maxX = 0.55;
+    minZ = -0.18;
+    maxZ = 0.14;
   }
 
   rootNode.position.y = -minY;
@@ -161,37 +319,63 @@ export async function loadCharacterModel(
     size: new Vector3(maxX - minX, maxY - minY, maxZ - minZ),
   };
 
-  // Locate spine transform node (if rigged)
+  // Locate spine transform node (supports English & Japanese/Chinese bone names)
   let spineNode: TransformNode | null = null;
-  if (spineBoneName) {
+  if (profile.calibration.spineReferenceBone) {
     spineNode =
-      result.transformNodes.find((n) => n.name === spineBoneName) ||
-      result.transformNodes.find((n) => /spine/i.test(n.name)) ||
+      result.transformNodes.find((n) => n.name === profile.calibration.spineReferenceBone) ||
+      result.transformNodes.find((n) => /spine|上半身/i.test(n.name)) ||
       null;
   }
 
-  // Store original materials & build X-Ray Fresnel material clones
+  // Store original materials + baseline albedo/diffuse for smooth skin pallor (Phase 4)
   const originalMaterials = new Map<AbstractMesh, Material | null>();
-  const xrayMat = createXRayHologramMaterial('mat_character_xray', scene, 0.28);
-  const xrayHairMat = createXRayHologramMaterial('mat_character_xray_hair', scene, 0.14);
+  const uniqueOriginalMats = new Set<Material>();
+  const baseSkinAlbedos = new Map<Material, Color3>();
+
+  const xrayMat = createXRayHologramMaterial(`mat_xray_${profile.id}`, scene, 0.28);
+  const xrayHairMat = createXRayHologramMaterial(`mat_xray_hair_${profile.id}`, scene, 0.14);
 
   const layers: MeshLayerItem[] = [];
   const meshesByLayerId = new Map<string, AbstractMesh[]>();
   const bodyHitMeshes: AbstractMesh[] = [];
+  const skinMaterials = new Set<Material>();
 
   renderMeshes.forEach((mesh, idx) => {
-    originalMaterials.set(mesh, mesh.material);
+    const mat = mesh.material;
+    originalMaterials.set(mesh, mat);
+    if (mat) {
+      uniqueOriginalMats.add(mat);
+      // Clean alpha sorting on Chinese/MMD transparent glass/eyelash materials
+      if (mat instanceof PBRMaterial && mat.transparencyMode === PBRMaterial.PBRMATERIAL_ALPHABLEND) {
+        mat.needDepthPrePass = false;
+      }
+    }
     mesh.renderingGroupId = 0;
 
-    const matName = mesh.material?.name || 'default';
+    const matName = mat?.name || 'default';
+    // Preserve Object_* layer IDs for character.glb; use material name for multi-primitive GLBs like lynae.glb
     const layerId = mesh.parent?.name?.startsWith('Object_')
       ? mesh.parent.name
-      : mesh.name || `mesh_${idx}`;
+      : matName !== 'default'
+        ? matName
+        : mesh.name || `mesh_${idx}`;
 
-    const { labelTh, category } = classifyMeshLayer(layerId, matName);
+    const { labelTh, category, surfaceType } = classifyMeshLayer(layerId, matName, profile);
     const shouldHide =
-      hiddenMeshesByDefault.includes(layerId) || hiddenMeshesByDefault.includes(mesh.name);
+      hiddenMeshesByDefault.includes(layerId) ||
+      hiddenMeshesByDefault.includes(mesh.name) ||
+      hiddenMeshesByDefault.includes(matName);
     mesh.isVisible = !shouldHide;
+
+    if (surfaceType === 'skin' && mat) {
+      skinMaterials.add(mat);
+      if (mat instanceof PBRMaterial && !baseSkinAlbedos.has(mat)) {
+        baseSkinAlbedos.set(mat, mat.albedoColor.clone());
+      } else if (mat instanceof StandardMaterial && !baseSkinAlbedos.has(mat)) {
+        baseSkinAlbedos.set(mat, mat.diffuseColor.clone());
+      }
+    }
 
     // Core anatomical body/head meshes are pickable for bullet entry/exit raycasting
     const isCharacterBody = category === 'body' || category === 'face';
@@ -201,6 +385,7 @@ export async function loadCharacterModel(
       isCharacterBody,
       layerId,
       category,
+      surfaceType,
       materialName: matName,
     };
 
@@ -227,6 +412,17 @@ export async function loadCharacterModel(
   let xrayEnabled = false;
   let xrayOpacity = 0.28;
 
+  const isOuterMesh = (mesh: AbstractMesh): boolean => {
+    const matName = (originalMaterials.get(mesh)?.name || '').toLowerCase();
+    return (
+      matName.includes('hair') ||
+      matName.includes('sleeve') ||
+      matName.includes('legring') ||
+      matName.includes('glass') ||
+      matName === 'cloth'
+    );
+  };
+
   const setXRayMode = (enabled: boolean, opacity?: number) => {
     xrayEnabled = enabled;
     if (opacity !== undefined) {
@@ -237,10 +433,7 @@ export async function loadCharacterModel(
 
     for (const mesh of renderMeshes) {
       if (xrayEnabled) {
-        const matName = (originalMaterials.get(mesh)?.name || '').toLowerCase();
-        const isHairOrOuter =
-          matName.includes('hair') || matName.includes('sleeve') || matName.includes('legring');
-        mesh.material = isHairOrOuter ? xrayHairMat : xrayMat;
+        mesh.material = isOuterMesh(mesh) ? xrayHairMat : xrayMat;
       } else {
         mesh.material = originalMaterials.get(mesh) ?? null;
       }
@@ -258,12 +451,8 @@ export async function loadCharacterModel(
     if (meshes) {
       for (const mesh of meshes) {
         mesh.isVisible = visible;
-        // Re-sync X-Ray material if toggled back on while X-Ray is active
         if (visible && xrayEnabled) {
-          const matName = (originalMaterials.get(mesh)?.name || '').toLowerCase();
-          const isHairOrOuter =
-            matName.includes('hair') || matName.includes('sleeve') || matName.includes('legring');
-          mesh.material = isHairOrOuter ? xrayHairMat : xrayMat;
+          mesh.material = isOuterMesh(mesh) ? xrayHairMat : xrayMat;
         }
       }
     }
@@ -278,10 +467,44 @@ export async function loadCharacterModel(
     }
   };
 
-  // Start opaque so the user aims on the external silhouette; switches to X-Ray automatically on shot!
+  // Smooth natural skin pallor (ATLS Class III-IV >30% blood loss -> pale/cool cyanotic tint)
+  const pallorTarget = new Color3(0.76, 0.80, 0.84);
+  const setSkinPallor = (amount01: number) => {
+    const t = Math.max(0, Math.min(1, amount01));
+    for (const mat of skinMaterials) {
+      const base = baseSkinAlbedos.get(mat);
+      if (!base) continue;
+      if (mat instanceof PBRMaterial) {
+        Color3.LerpToRef(base, pallorTarget, t * 0.55, mat.albedoColor);
+      } else if (mat instanceof StandardMaterial) {
+        Color3.LerpToRef(base, pallorTarget, t * 0.55, mat.diffuseColor);
+      }
+    }
+  };
+
+  const dispose = () => {
+    setSkinPallor(0);
+    for (const ag of result.animationGroups) {
+      ag.dispose();
+    }
+    for (const sk of importedSkeletons) {
+      sk.dispose();
+    }
+    for (const mesh of [...renderMeshes, ...ignoredMeshes]) {
+      mesh.dispose(false, false);
+    }
+    for (const mat of uniqueOriginalMats) {
+      mat.dispose(true, true);
+    }
+    xrayMat.dispose(true, true);
+    xrayHairMat.dispose(true, true);
+    rootNode.dispose(false, false);
+  };
+
   setXRayMode(false, 0.28);
 
   return {
+    profile,
     rootNode,
     meshes: renderMeshes,
     bodyHitMeshes,
@@ -293,6 +516,8 @@ export async function loadCharacterModel(
     setXRayTheme,
     setLayerVisible,
     setAnimationPaused,
+    setSkinPallor,
     getXRayState: () => ({ enabled: xrayEnabled, opacity: xrayOpacity }),
+    dispose,
   };
 }

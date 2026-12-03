@@ -1,3 +1,4 @@
+import { CHARACTER_LIST, CHARACTER_PROFILES } from '../config/characters';
 import { ORGAN_MEDICAL_DATA, ZONE_MEDICAL_DATA } from '../data/medicalData';
 import { computeBallisticsAtDistance, WEAPON_LIST, WEAPONS } from '../data/weapons';
 import type { BallisticsSceneManager } from '../scene/BallisticsSceneManager';
@@ -5,6 +6,7 @@ import type {
   BackgroundPreset,
   CalibrationConfig,
   CameraPreset,
+  CharacterId,
   DebugTelemetry,
   InteractionMode,
   OrganId,
@@ -151,6 +153,20 @@ export class BallisticsHudController {
           </div>
 
           <div class="control-group">
+            <span class="section-label">ตัวละคร 3D (Subject Model)</span>
+            <div class="segmented-group char-group" role="group" aria-label="เลือกตัวละคร">
+              ${CHARACTER_LIST.map(
+                (ch) => `
+                <button
+                  type="button"
+                  class="btn char-btn ${ch.id === this.sceneManager.getCharacterId() ? 'active' : ''}"
+                  data-char="${ch.id}"
+                >${ch.nameTh}</button>`
+              ).join('')}
+            </div>
+          </div>
+
+          <div class="control-group">
             <span class="section-label">มุมกล้อง (Camera Presets)</span>
             <div class="segmented-group full-width" role="group" aria-label="มุมกล้อง">
               <button type="button" class="btn cam-btn active" data-cam="front">หน้า</button>
@@ -201,31 +217,13 @@ export class BallisticsHudController {
 
           <div class="control-group" style="margin-bottom:0;">
             <div class="panel-header-row">
-              <span class="section-label">ชิ้นส่วนตัวละคร (Layers • ${layers.length})</span>
+              <span id="layers-count-label" class="section-label">ชิ้นส่วนตัวละคร (Layers • ${layers.length})</span>
               <div style="display:flex;gap:4px;">
                 <button type="button" id="btn-hide-outer" class="btn btn-xs">ซ่อนผม/ผ้า</button>
                 <button type="button" id="btn-show-all-layers" class="btn btn-xs">ทั้งหมด</button>
               </div>
             </div>
-            <div class="layer-list">
-              ${[...layers]
-                .sort((a, b) => {
-                  const ia = FEATURED_LAYER_ORDER.indexOf(a.id);
-                  const ib = FEATURED_LAYER_ORDER.indexOf(b.id);
-                  if (ia !== -1 && ib !== -1) return ia - ib;
-                  if (ia !== -1) return -1;
-                  if (ib !== -1) return 1;
-                  return 0;
-                })
-                .map(
-                  (l) => `
-                <label class="layer-item">
-                  <span>${l.labelTh}</span>
-                  <input type="checkbox" class="layer-checkbox" data-layer-id="${l.id}" ${l.visible ? 'checked' : ''} />
-                </label>`
-                )
-                .join('')}
-            </div>
+            <div id="layer-list" class="layer-list"></div>
           </div>
         </section>
 
@@ -643,13 +641,27 @@ export class BallisticsHudController {
       this.sceneManager.setBackgroundPreset(next);
     });
 
-    // Character mesh layer checkboxes inside Menu
-    this.root.querySelectorAll<HTMLInputElement>('.layer-checkbox').forEach((chk) => {
-      chk.addEventListener('change', () => {
-        const id = chk.dataset.layerId!;
-        this.sceneManager.setMeshLayerVisible(id, chk.checked);
+    // Character Model Switcher inside Menu
+    this.root.querySelectorAll<HTMLButtonElement>('.char-btn').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const charId = btn.dataset.char as CharacterId;
+        if (charId === this.sceneManager.getCharacterId()) return;
+        this.showToast(`กำลังโหลด ${CHARACTER_PROFILES[charId].nameTh}...`);
+        btn.disabled = true;
+        try {
+          await this.sceneManager.setCharacter(charId);
+          this.showToast(`เปลี่ยนตัวละคร: ${CHARACTER_PROFILES[charId].nameTh}`);
+        } catch (err) {
+          this.showToast(`โหลดตัวละครไม่สำเร็จ: ${err instanceof Error ? err.message : String(err)}`);
+        } finally {
+          btn.disabled = false;
+        }
       });
     });
+
+    // Dynamic character mesh layer list
+    this.renderLayerList();
+
     this.root.querySelector('#btn-hide-outer')?.addEventListener('click', () => {
       this.sceneManager.getMeshLayers().forEach((l) => {
         if (l.category === 'hair' || l.category === 'clothing') {
@@ -894,6 +906,56 @@ export class BallisticsHudController {
 
   syncPinsUi(visible: boolean): void {
     this.pinsCheckbox.checked = visible;
+  }
+
+  private renderLayerList(): void {
+    const listEl = this.root.querySelector<HTMLElement>('#layer-list');
+    const countLabelEl = this.root.querySelector<HTMLElement>('#layers-count-label');
+    if (!listEl) return;
+
+    const profile = this.sceneManager.getCharacterProfile();
+    const featuredIds = [
+      ...profile.toggleableLayers.map((t) => t.id),
+      ...FEATURED_LAYER_ORDER,
+    ];
+    const layers = [...this.sceneManager.getMeshLayers()].sort((a, b) => {
+      const ia = featuredIds.indexOf(a.id);
+      const ib = featuredIds.indexOf(b.id);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return 0;
+    });
+
+    if (countLabelEl) {
+      countLabelEl.textContent = `ชิ้นส่วนตัวละคร (Layers • ${layers.length})`;
+    }
+
+    listEl.innerHTML = layers
+      .map(
+        (l) => `
+      <label class="layer-item">
+        <span>${l.labelTh}</span>
+        <input type="checkbox" class="layer-checkbox" data-layer-id="${l.id}" ${l.visible ? 'checked' : ''} />
+      </label>`
+      )
+      .join('');
+
+    listEl.querySelectorAll<HTMLInputElement>('.layer-checkbox').forEach((chk) => {
+      chk.addEventListener('change', () => {
+        const id = chk.dataset.layerId!;
+        this.sceneManager.setMeshLayerVisible(id, chk.checked);
+      });
+    });
+  }
+
+  syncCharacterUi(charId: CharacterId): void {
+    this.root.querySelectorAll<HTMLButtonElement>('.char-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.char === charId);
+    });
+    this.resetReportUi();
+    this.renderLayerList();
+    this.syncCalibrationInputs(this.sceneManager.getCalibration());
   }
 
   syncScrubberUi(state: ReplayScrubberState): void {

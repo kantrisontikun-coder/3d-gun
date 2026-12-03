@@ -41,6 +41,9 @@ async function bootstrap(): Promise<void> {
     onScrubberChanged: (state) => {
       hud?.syncScrubberUi(state);
     },
+    onCharacterChanged: (charId) => {
+      hud?.syncCharacterUi(charId);
+    },
     onBackgroundChanged: (preset) => {
       hud?.syncBackgroundUi(preset);
     },
@@ -91,6 +94,10 @@ async function bootstrap(): Promise<void> {
       },
       setWeapon: (weaponId) => {
         hud?.selectWeapon(weaponId);
+        sceneManager.scene.render();
+      },
+      setCharacter: async (charId) => {
+        await sceneManager.setCharacter(charId);
         sceneManager.scene.render();
       },
       setDistance: (meters) => {

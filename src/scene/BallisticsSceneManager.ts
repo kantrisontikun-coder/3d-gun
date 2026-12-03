@@ -11,16 +11,19 @@ import {
   PBRMaterial,
   PointLight,
   Scene,
+  TransformNode,
   Vector3,
 } from '@babylonjs/core';
 import { GunshotAudioSynth } from '../audio/gunshotAudio';
-import defaultCalibrationJson from '../config/calibration.json';
+import { CHARACTER_PROFILES } from '../config/characters';
 import { WEAPONS } from '../data/weapons';
 import { CumulativeVitalsSimulator } from '../medical/vitalsSimulator';
 import type {
   BackgroundPreset,
   CalibrationConfig,
   CameraPreset,
+  CharacterId,
+  CharacterProfileConfig,
   DebugTelemetry,
   InteractionMode,
   MeshLayerItem,
@@ -39,16 +42,15 @@ import { AnatomicalLandmarksRig } from './landmarks';
 import { buildFullBodyOrgansRig, type BuiltOrgansRig } from './organBuilder';
 import { WeaponRigController } from './weaponBuilder';
 
-const CALIBRATION_STORAGE_KEY = 'ballistics_anatomy_calibration_v1';
-
-export function getDefaultCalibration(): CalibrationConfig {
-  return JSON.parse(JSON.stringify(defaultCalibrationJson)) as CalibrationConfig;
+export function getDefaultCalibration(charId: CharacterId = 'char1'): CalibrationConfig {
+  return JSON.parse(JSON.stringify(CHARACTER_PROFILES[charId].calibration)) as CalibrationConfig;
 }
 
-export function loadStoredCalibration(): CalibrationConfig {
-  const defaults = getDefaultCalibration();
+export function loadStoredCalibration(charId: CharacterId = 'char1'): CalibrationConfig {
+  const profile = CHARACTER_PROFILES[charId];
+  const defaults = getDefaultCalibration(charId);
   try {
-    const raw = localStorage.getItem(CALIBRATION_STORAGE_KEY);
+    const raw = localStorage.getItem(profile.storageKey);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<CalibrationConfig>;
     if (parsed.version !== defaults.version) return defaults;
@@ -60,6 +62,10 @@ export function loadStoredCalibration(): CalibrationConfig {
         rotation: { ...defaults.organRoot.rotation, ...(parsed.organRoot?.rotation || {}) },
         scale: { ...defaults.organRoot.scale, ...(parsed.organRoot?.scale || {}) },
       },
+      brainScale: {
+        ...(defaults.brainScale ?? { x: 1, y: 1, z: 1 }),
+        ...(parsed.brainScale || {}),
+      },
       perOrganOffsets: {
         ...defaults.perOrganOffsets,
         ...(parsed.perOrganOffsets || {}),
@@ -70,17 +76,17 @@ export function loadStoredCalibration(): CalibrationConfig {
   }
 }
 
-export function saveCalibration(config: CalibrationConfig): void {
+export function saveCalibration(charId: CharacterId, config: CalibrationConfig): void {
   try {
-    localStorage.setItem(CALIBRATION_STORAGE_KEY, JSON.stringify(config));
+    localStorage.setItem(CHARACTER_PROFILES[charId].storageKey, JSON.stringify(config));
   } catch {
     // Ignore storage quota errors
   }
 }
 
-export function clearStoredCalibration(): void {
+export function clearStoredCalibration(charId: CharacterId): void {
   try {
-    localStorage.removeItem(CALIBRATION_STORAGE_KEY);
+    localStorage.removeItem(CHARACTER_PROFILES[charId].storageKey);
   } catch {
     // Ignore
   }
@@ -95,6 +101,7 @@ export interface BallisticsSceneCallbacks {
   onLandmarksChanged?: (visible: boolean) => void;
   onPinsChanged?: (visible: boolean) => void;
   onScrubberChanged?: (state: ReplayScrubberState) => void;
+  onCharacterChanged?: (charId: CharacterId) => void;
   onBackgroundChanged?: (preset: BackgroundPreset) => void;
   onModeChanged?: (mode: InteractionMode) => void;
   onDebugUpdated?: (telemetry: DebugTelemetry) => void;
@@ -107,10 +114,12 @@ export class BallisticsSceneManager {
   public readonly glowLayer: GlowLayer;
   public readonly audio: GunshotAudioSynth;
   public readonly vitals: CumulativeVitalsSimulator;
+  public readonly subjectRig: TransformNode;
 
   private readonly canvas: HTMLCanvasElement;
   private readonly callbacks: BallisticsSceneCallbacks;
 
+  private activeCharacterId: CharacterId = 'char1';
   private character: LoadedCharacter | null = null;
   private organsRig: BuiltOrgansRig | null = null;
   private ballistics: BallisticsEngine | null = null;
@@ -143,7 +152,7 @@ export class BallisticsSceneManager {
   constructor(canvas: HTMLCanvasElement, callbacks: BallisticsSceneCallbacks) {
     this.canvas = canvas;
     this.callbacks = callbacks;
-    this.calibration = loadStoredCalibration();
+    this.calibration = loadStoredCalibration(this.activeCharacterId);
     this.audio = new GunshotAudioSynth();
     this.vitals = new CumulativeVitalsSimulator();
 
@@ -155,6 +164,7 @@ export class BallisticsSceneManager {
     });
 
     this.scene = new Scene(this.engine);
+    this.subjectRig = new TransformNode('subject_unified_rig', this.scene);
     this.scene.clearColor = new Color4(0.043, 0.067, 0.086, 1.0);
     this.scene.imageProcessingConfiguration.toneMappingEnabled = true;
     this.scene.imageProcessingConfiguration.toneMappingType =
@@ -370,14 +380,19 @@ export class BallisticsSceneManager {
   }
 
   async initialize(): Promise<void> {
+    const profile = CHARACTER_PROFILES[this.activeCharacterId];
+    this.calibration = loadStoredCalibration(this.activeCharacterId);
+
     this.character = await loadCharacterModel(
       this.scene,
-      this.calibration.spineReferenceBone,
+      profile,
       this.calibration.hiddenMeshesByDefault,
       this.callbacks.onLoadProgress
     );
+    this.character.rootNode.parent = this.subjectRig;
 
     this.organsRig = buildFullBodyOrgansRig(this.scene);
+    this.organsRig.organRoot.parent = this.subjectRig;
     this.ballistics = new BallisticsEngine(this.scene, this.organsRig, this.glowLayer, {
       onPenetrationAutoXRay: () => {
         const xray = this.getXRayState();
@@ -399,6 +414,46 @@ export class BallisticsSceneManager {
     this.weaponRig.setVisible(this.interactionMode === 'aim');
 
     this.applyCalibration(this.calibration, false);
+  }
+
+  getCharacterId(): CharacterId {
+    return this.activeCharacterId;
+  }
+
+  getCharacterProfile(): CharacterProfileConfig {
+    return CHARACTER_PROFILES[this.activeCharacterId];
+  }
+
+  async setCharacter(charId: CharacterId): Promise<void> {
+    if (charId === this.activeCharacterId && this.character) return;
+
+    // Clear all shots, shells, vitals & highlights before swapping subject
+    this.resetAllShots();
+    const prevXRay = this.getXRayState();
+
+    // Fully dispose previous character meshes, materials, textures & skeleton
+    if (this.character) {
+      this.character.dispose();
+      this.character = null;
+    }
+
+    this.activeCharacterId = charId;
+    const profile = CHARACTER_PROFILES[charId];
+    this.calibration = loadStoredCalibration(charId);
+
+    this.character = await loadCharacterModel(
+      this.scene,
+      profile,
+      this.calibration.hiddenMeshesByDefault,
+      this.callbacks.onLoadProgress
+    );
+    this.character.rootNode.parent = this.subjectRig;
+    this.character.setXRayTheme(this.backgroundPreset);
+    this.character.setXRayMode(prevXRay.enabled, prevXRay.opacity);
+
+    this.applyCalibration(this.calibration, false);
+    this.callbacks.onXRayChanged?.(prevXRay.enabled, prevXRay.opacity);
+    this.callbacks.onCharacterChanged?.(charId);
   }
 
   startRenderLoop(): void {
@@ -734,7 +789,7 @@ export class BallisticsSceneManager {
   applyCalibration(config: CalibrationConfig, persist = true): void {
     this.calibration = JSON.parse(JSON.stringify(config)) as CalibrationConfig;
     if (persist) {
-      saveCalibration(this.calibration);
+      saveCalibration(this.activeCharacterId, this.calibration);
     }
     if (!this.organsRig) return;
 
@@ -742,6 +797,13 @@ export class BallisticsSceneManager {
     this.organsRig.organRoot.position.set(position.x, position.y, position.z);
     this.organsRig.organRoot.rotation.set(rotation.x, rotation.y, rotation.z);
     this.organsRig.organRoot.scaling.set(scale.x, scale.y, scale.z);
+
+    // Apply independent brain scale so cranial anatomy fits each character's skull precisely
+    const bs = this.calibration.brainScale ?? { x: 1, y: 1, z: 1 };
+    const brainGrp = this.organsRig.organGroups.brain;
+    if (brainGrp) {
+      brainGrp.scaling.set(bs.x, bs.y, bs.z);
+    }
 
     for (const [id, offset] of Object.entries(this.calibration.perOrganOffsets)) {
       if (!offset) continue;
@@ -758,8 +820,8 @@ export class BallisticsSceneManager {
   }
 
   resetCalibration(): CalibrationConfig {
-    clearStoredCalibration();
-    const defaults = getDefaultCalibration();
+    clearStoredCalibration(this.activeCharacterId);
+    const defaults = getDefaultCalibration(this.activeCharacterId);
     this.applyCalibration(defaults, false);
     return defaults;
   }

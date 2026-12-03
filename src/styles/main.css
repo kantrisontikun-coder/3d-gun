@@ -1238,10 +1238,16 @@ body.mode-aim-cursor #render-canvas {
   box-shadow: 0 0 6px #f59e0b;
 }
 
-/* 3-Speed Slow-Mo Segmented Control */
+/* 3-Speed Slow-Mo & 2-Subject Character Segmented Controls */
 .segmented-group.speed-group {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
+  width: 100%;
+}
+
+.segmented-group.char-group {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
   width: 100%;
 }
 
