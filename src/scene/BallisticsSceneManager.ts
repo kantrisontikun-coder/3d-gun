@@ -53,6 +53,7 @@ import { StabController } from './stabController';
 import type { StabTraumaReport } from './stabEngine';
 import { SlashController, type SlashUiState } from './slashController';
 import type { SlashTraumaReport } from './slashEngine';
+import { createProceduralStudioEnvironment } from './studioEnvironment';
 import { TraumaRegistry } from './traumaRegistry';
 import { WeaponRigController } from './weaponBuilder';
 
@@ -224,6 +225,8 @@ export class BallisticsSceneManager {
     });
 
     this.scene = new Scene(this.engine);
+    this.scene.environmentTexture = createProceduralStudioEnvironment(this.scene);
+    this.scene.environmentIntensity = 1.05;
     this.subjectRig = new TransformNode('subject_unified_rig', this.scene);
     this.scene.clearColor = new Color4(0.043, 0.067, 0.086, 1.0);
     this.scene.imageProcessingConfiguration.toneMappingEnabled = true;
@@ -513,9 +516,9 @@ export class BallisticsSceneManager {
             entryPoint: ev.result.entryPoint,
             entryNormal: ev.result.entryNormal,
             entryMeshName: ev.result.entryMesh.name,
-            exitPoint: ev.result.exitPoint,
-            exitNormal: ev.result.exitNormal,
-            exitMeshName: ev.result.exitMesh?.name ?? null,
+            exitPoint: null,
+            exitNormal: null,
+            exitMeshName: null,
             isArterial: ev.result.report.isArterialHit,
             isEmbedded: ev.isEmbedded,
             depthCm: ev.result.actualDepthCm,
@@ -526,6 +529,19 @@ export class BallisticsSceneManager {
           this.debugState.lastHitSummary = `แทง: ${ev.result.preset.shortNameTh} ลึก ${ev.result.actualDepthCm.toFixed(1)} ซม.`;
           this.callbacks.onDebugUpdated?.({ ...this.debugState });
           this.emitTimeLapseState();
+        },
+        onStabExitPuncture: (ev) => {
+          if (!ev.result.exitPoint || !ev.result.exitNormal) return;
+          this.bloodSystem?.recordStabExitBlood({
+            woundId: ev.woundId,
+            exitPoint: ev.result.exitPoint,
+            exitNormal: ev.result.exitNormal,
+            exitMeshName: ev.result.exitMesh?.name ?? ev.result.entryMesh.name,
+            isArterial: ev.result.report.isArterialHit,
+            isEmbedded: ev.isEmbedded,
+            depthCm: ev.result.actualDepthCm,
+            zOffsetSlot: ev.zOffsetSlot,
+          });
         },
         onStabEmbeddedChanged: (woundId, isEmbedded) => {
           this.vitals.setStabEmbedded(woundId, isEmbedded);
@@ -1188,18 +1204,21 @@ export class BallisticsSceneManager {
     this.backgroundPreset = preset;
     if (preset === 'light') {
       this.scene.clearColor = new Color4(0.935, 0.948, 0.96, 1.0);
+      this.scene.environmentIntensity = 1.22;
       this.floorMat.albedoColor = new Color3(0.84, 0.87, 0.9);
       this.floorMat.alpha = 0.75;
       this.ringMat.albedoColor = new Color3(0.75, 0.2, 0.28);
       this.ringMat.emissiveColor = new Color3(0.2, 0.04, 0.08);
     } else if (preset === 'neutral') {
       this.scene.clearColor = new Color4(0.24, 0.27, 0.305, 1.0);
+      this.scene.environmentIntensity = 1.12;
       this.floorMat.albedoColor = new Color3(0.18, 0.21, 0.25);
       this.floorMat.alpha = 0.85;
       this.ringMat.albedoColor = new Color3(0.92, 0.26, 0.38);
       this.ringMat.emissiveColor = new Color3(0.35, 0.08, 0.14);
     } else {
       this.scene.clearColor = new Color4(0.043, 0.067, 0.086, 1.0);
+      this.scene.environmentIntensity = 1.05;
       this.floorMat.albedoColor = new Color3(0.08, 0.12, 0.16);
       this.floorMat.alpha = 0.85;
       this.ringMat.albedoColor = new Color3(0.95, 0.25, 0.37);

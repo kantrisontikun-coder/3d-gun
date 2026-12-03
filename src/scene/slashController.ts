@@ -1065,49 +1065,52 @@ export class SlashController {
   ) {
     const dropletTex = this.bloodSystem?.getDropletTexture() ?? getSlashTextureCache(this.scene).bloodDropletTex;
     const castOffEmitterPos = result.arcPoints[0].clone();
-    const castOff = new ParticleSystem(`slash_blood_castoff_${seqNum}`, 80, this.scene);
+    const castOff = new ParticleSystem(`slash_blood_castoff_${seqNum}`, 90, this.scene);
     castOff.particleTexture = dropletTex; castOff.emitter = castOffEmitterPos;
-    castOff.minSize = 0.005; castOff.maxSize = 0.013; castOff.minLifeTime = 0.22; castOff.maxLifeTime = 0.48;
-    castOff.emitRate = 0; castOff.minEmitPower = 0.65; castOff.maxEmitPower = 1.65;
+    castOff.minSize = 0.006; castOff.maxSize = 0.015; castOff.minLifeTime = 0.24; castOff.maxLifeTime = 0.52;
+    castOff.emitRate = 0; castOff.minEmitPower = 0.72; castOff.maxEmitPower = 1.8;
     castOff.gravity = new Vector3(0, -3.2, 0);
-    castOff.color1 = new Color4(0.75, 0.04, 0.06, 0.95); castOff.color2 = new Color4(0.52, 0.02, 0.03, 0.9);
-    castOff.colorDead = new Color4(0.28, 0.01, 0.02, 0);
+    castOff.color1 = result.hasMajorVesselOrHeartHit
+      ? new Color4(0.95, 0.045, 0.06, 0.98)
+      : new Color4(0.66, 0.02, 0.036, 0.96);
+    castOff.color2 = new Color4(0.36, 0.01, 0.02, 0.92);
+    castOff.colorDead = new Color4(0.2, 0.004, 0.01, 0);
     castOff.blendMode = ParticleSystem.BLENDMODE_STANDARD;
     castOff.start();
-    this.bloodSystem?.registerBleedingParticleSystem(castOff, 80, woundId, 'transient');
+    this.bloodSystem?.registerBleedingParticleSystem(castOff, 90, woundId, 'transient');
     committed.trackParticleSystem(castOff);
 
     const dripEmitterPos = result.arcPoints[0].clone();
-    const woundDrips = new ParticleSystem(`slash_blood_drips_${seqNum}`, 95, this.scene);
+    const woundDrips = new ParticleSystem(`slash_blood_drips_${seqNum}`, 105, this.scene);
     woundDrips.particleTexture = dropletTex; woundDrips.emitter = dripEmitterPos;
     woundDrips.minEmitBox = new Vector3(-0.006, -0.004, -0.006); woundDrips.maxEmitBox = new Vector3(0.006, 0.004, 0.006);
-    woundDrips.minSize = 0.006; woundDrips.maxSize = 0.014; woundDrips.minLifeTime = 0.7; woundDrips.maxLifeTime = 1.5;
-    woundDrips.emitRate = 0; woundDrips.direction1 = new Vector3(-0.08, -0.18, -0.08); woundDrips.direction2 = new Vector3(0.08, -0.04, 0.08);
-    woundDrips.minEmitPower = 0.05; woundDrips.maxEmitPower = 0.16; woundDrips.gravity = new Vector3(0, -1.8, 0);
-    woundDrips.color1 = new Color4(0.62, 0.02, 0.04, 0.95); woundDrips.color2 = new Color4(0.42, 0.01, 0.02, 0.88);
-    woundDrips.colorDead = new Color4(0.22, 0, 0.01, 0);
+    woundDrips.minSize = 0.0065; woundDrips.maxSize = 0.0155; woundDrips.minLifeTime = 0.72; woundDrips.maxLifeTime = 1.6;
+    woundDrips.emitRate = 0; woundDrips.direction1 = new Vector3(-0.08, -0.2, -0.08); woundDrips.direction2 = new Vector3(0.08, -0.04, 0.08);
+    woundDrips.minEmitPower = 0.06; woundDrips.maxEmitPower = 0.22; woundDrips.gravity = new Vector3(0, -2.0, 0);
+    woundDrips.color1 = new Color4(0.48, 0.012, 0.024, 0.98); woundDrips.color2 = new Color4(0.24, 0.005, 0.012, 0.92);
+    woundDrips.colorDead = new Color4(0.14, 0, 0.008, 0);
     woundDrips.blendMode = ParticleSystem.BLENDMODE_STANDARD;
     woundDrips.start();
-    this.bloodSystem?.registerBleedingParticleSystem(woundDrips, 95, woundId, 'slash_drip');
+    this.bloodSystem?.registerBleedingParticleSystem(woundDrips, 105, woundId, 'slash_drip');
     committed.trackParticleSystem(woundDrips);
 
     let arterialSpurt: ParticleSystem | null = null;
     if (result.hasMajorVesselOrHeartHit) {
       const idx = result.majorVesselStepIndex >= 0 ? result.majorVesselStepIndex : Math.floor(result.arcPoints.length * 0.45);
       const outDir = result.arcNormals[idx].clone().normalize();
-      arterialSpurt = new ParticleSystem(`slash_blood_arterial_${seqNum}`, 85, this.scene);
+      arterialSpurt = new ParticleSystem(`slash_blood_arterial_${seqNum}`, 100, this.scene);
       arterialSpurt.particleTexture = dropletTex;
       arterialSpurt.emitter = result.arcPoints[idx].add(outDir.scale(0.004));
-      arterialSpurt.minSize = 0.005; arterialSpurt.maxSize = 0.012; arterialSpurt.minLifeTime = 0.35; arterialSpurt.maxLifeTime = 0.72;
+      arterialSpurt.minSize = 0.0055; arterialSpurt.maxSize = 0.014; arterialSpurt.minLifeTime = 0.36; arterialSpurt.maxLifeTime = 0.78;
       arterialSpurt.emitRate = 0;
-      arterialSpurt.direction1 = outDir.scale(0.9).add(new Vector3(-0.18, 0.15, -0.18));
-      arterialSpurt.direction2 = outDir.scale(1.25).add(new Vector3(0.18, 0.45, 0.18));
-      arterialSpurt.minEmitPower = 0.75; arterialSpurt.maxEmitPower = 1.45; arterialSpurt.gravity = new Vector3(0, -3.6, 0);
-      arterialSpurt.color1 = new Color4(0.95, 0.06, 0.08, 0.98); arterialSpurt.color2 = new Color4(0.74, 0.03, 0.05, 0.92);
-      arterialSpurt.colorDead = new Color4(0.35, 0.01, 0.02, 0);
+      arterialSpurt.direction1 = outDir.scale(0.95).add(new Vector3(-0.18, 0.16, -0.18));
+      arterialSpurt.direction2 = outDir.scale(1.38).add(new Vector3(0.18, 0.48, 0.18));
+      arterialSpurt.minEmitPower = 0.82; arterialSpurt.maxEmitPower = 1.65; arterialSpurt.gravity = new Vector3(0, -3.5, 0);
+      arterialSpurt.color1 = new Color4(0.98, 0.045, 0.06, 1.0); arterialSpurt.color2 = new Color4(0.76, 0.02, 0.035, 0.95);
+      arterialSpurt.colorDead = new Color4(0.32, 0.008, 0.018, 0);
       arterialSpurt.blendMode = ParticleSystem.BLENDMODE_STANDARD;
       arterialSpurt.start();
-      this.bloodSystem?.registerBleedingParticleSystem(arterialSpurt, 85, woundId, 'slash_arterial', { isArterial: true });
+      this.bloodSystem?.registerBleedingParticleSystem(arterialSpurt, 100, woundId, 'slash_arterial', { isArterial: true });
       committed.trackParticleSystem(arterialSpurt);
     }
     return { castOff, woundDrips, arterialSpurt, dripEmitterPos, castOffEmitterPos };
@@ -1124,11 +1127,12 @@ export class SlashController {
     const n = result.arcPoints.length;
     const segCount = n - 1;
     const bladeLenW = result.preset.bladeLengthCm * SLASH_CM_TO_WORLD;
-    const stainMax = Math.min(1, 0.25 + (result.maxDepthCm / 10) * 0.75);
+    const stainMax = Math.min(1, 0.55 + (result.maxDepthCm / 8) * 0.45);
+    const contactRatio = Math.max(0.25, Math.min(1, result.incisionLengthCm / Math.max(6, result.preset.bladeLengthCm)));
     const leadDur = 0.18;
     const cutDur = Math.max(0.34, Math.min(0.66, 0.28 + result.incisionLengthCm * 0.011));
-    const followDur = 0.22;
-    const trailFadeDur = 0.26;
+    const followDur = 0.24;
+    const trailFadeDur = 0.28;
 
     let phase: 'lead' | 'cut' | 'follow' | 'post' = 'lead';
     let phaseTime = 0, cutProgress = 0, hitStopRem = 0, lastCheckedStep = -1, trailFade = 0, clock = 0, dripCursor = 0;
@@ -1212,14 +1216,14 @@ export class SlashController {
         const revealedMax = Math.max(0, Math.min(n - 1, Math.floor(cutProgress * (n - 1))));
         dripCursor = (dripCursor + 1) % (revealedMax + 1);
         blood.dripEmitterPos.copyFrom(result.arcPoints[dripCursor].add(result.arcNormals[dripCursor].scale(0.003)));
-        const dripScale = Math.min(1, result.maxDepthCm / 8);
-        blood.woundDrips.emitRate = phase === 'post' ? 14 + dripScale * 22 : 28 + dripScale * 30;
+        const dripScale = Math.min(1, result.maxDepthCm / 7);
+        blood.woundDrips.emitRate = phase === 'post' ? 22 + dripScale * 28 : 34 + dripScale * 36;
 
         if (blood.arterialSpurt) {
           const spurtStep = result.majorVesselStepIndex >= 0 ? result.majorVesselStepIndex : Math.floor(n * 0.45);
           if (revealedMax >= spurtStep) {
-            const beat = (clock * 1.3) % 1;
-            blood.arterialSpurt.emitRate = Math.round((beat < 0.24 ? Math.sin((beat / 0.24) * Math.PI) : 0.06) * 125);
+            const beat = (clock * 1.35) % 1;
+            blood.arterialSpurt.emitRate = Math.round((beat < 0.25 ? Math.sin((beat / 0.25) * Math.PI) : 0.08) * 155);
           }
         }
       }
@@ -1259,7 +1263,9 @@ export class SlashController {
             if (!meta.revealed) { meta.revealed = true; bm.mesh.isVisible = this.xrayEnabled; }
           }
         }
-        if (cutProgress >= 0.02) weapon.applyBloodStain(stainMax * Math.min(1, cutProgress * 1.4));
+        if (cutProgress >= 0.02) {
+          weapon.applyBloodStain(stainMax * Math.min(1, cutProgress * 1.45), contactRatio);
+        }
 
         const tip = sampleVec(result.bottomPoints, cutProgress);
         const skinPt = sampleVec(result.arcPoints, cutProgress);
@@ -1271,7 +1277,7 @@ export class SlashController {
         blood.castOffEmitterPos.copyFrom(skinPt.add(norm.scale(0.004)));
         blood.castOff.direction1 = tan.scale(0.85).add(norm.scale(0.45)).add(new Vector3(-0.15, 0.05, -0.15));
         blood.castOff.direction2 = tan.scale(1.25).add(norm.scale(0.85)).add(new Vector3(0.15, 0.25, 0.15));
-        blood.castOff.emitRate = 75 + Math.min(55, result.maxDepthCm * 5);
+        blood.castOff.emitRate = 95 + Math.min(65, result.maxDepthCm * 6);
 
         if (cutProgress >= 1) {
           blood.castOff.emitRate = 0;
@@ -1307,7 +1313,7 @@ export class SlashController {
         const f = Math.min(1, trailFade / trailFadeDur);
         trail.mat.alpha = 0.18 * (1 - f);
       }
-      if (postElapsed >= 0.55) {
+      if (postElapsed >= 1.25) {
         // Release transient cast-off particle slot & swinging weapon while keeping committed wound + drips!
         committed.clearActiveObserver();
         if (!castOffDisposed) {
@@ -1328,7 +1334,7 @@ export class SlashController {
   ): void {
     const result = committed.result;
     const n = result.arcPoints.length;
-    const dripScale = Math.min(1, result.maxDepthCm / 8);
+    const dripScale = Math.min(1, result.maxDepthCm / 7);
     let dripCursor = 0;
     let clock = 0;
 
@@ -1337,10 +1343,10 @@ export class SlashController {
       clock += dt;
       dripCursor = (dripCursor + 1) % n;
       blood.dripEmitterPos.copyFrom(result.arcPoints[dripCursor].add(result.arcNormals[dripCursor].scale(0.003)));
-      blood.woundDrips.emitRate = 14 + dripScale * 20;
+      blood.woundDrips.emitRate = 22 + dripScale * 26;
       if (blood.arterialSpurt) {
-        const beat = (clock * 1.3) % 1;
-        blood.arterialSpurt.emitRate = Math.round((beat < 0.24 ? Math.sin((beat / 0.24) * Math.PI) : 0.06) * 120);
+        const beat = (clock * 1.35) % 1;
+        blood.arterialSpurt.emitRate = Math.round((beat < 0.25 ? Math.sin((beat / 0.25) * Math.PI) : 0.08) * 150);
       }
     });
     committed.setActiveObserver(obs, null);

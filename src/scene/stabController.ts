@@ -50,6 +50,7 @@ export interface StabPunctureEvent {
 export interface StabControllerCallbacks {
   readonly onAimChanged?: (hasTarget: boolean) => void;
   readonly onStabPuncture?: (event: StabPunctureEvent) => void;
+  readonly onStabExitPuncture?: (event: StabPunctureEvent) => void;
   readonly onStabEmbeddedChanged?: (woundId: string, isEmbedded: boolean) => void;
   readonly onStabCompleted?: (report: StabTraumaReport) => void;
   readonly onAnimationStateChanged?: (isAnimating: boolean) => void;
@@ -195,6 +196,7 @@ export class StabController {
   // Persistent committed stab wounds (never cleared on mode switch or new stab)
   private readonly committedWounds: CommittedStabWound[] = [];
   private latestCommitted: CommittedStabWound | null = null;
+  private latestWithdrawnDisplayWound: CommittedStabWound | null = null;
 
   // Mobile Tap vs. Drag pointer state
   private readonly activePointers = new Map<number, { x: number; y: number }>();
@@ -382,6 +384,7 @@ export class StabController {
     }
     this.committedWounds.length = 0;
     this.latestCommitted = null;
+    this.latestWithdrawnDisplayWound = null;
     this.stabCounter = 0;
     this.callbacks.onAimChanged?.(false);
   }
@@ -686,6 +689,27 @@ export class StabController {
     return result.report;
   }
 
+  private parkWithdrawnBladeForDisplay(wound: CommittedStabWound): void {
+    // Hide previous withdrawn display blade so viewport stays clean while latest withdrawn blood-stained blade remains visible
+    if (
+      this.latestWithdrawnDisplayWound &&
+      this.latestWithdrawnDisplayWound !== wound &&
+      !this.latestWithdrawnDisplayWound.isEmbedded
+    ) {
+      for (const m of this.latestWithdrawnDisplayWound.blade.meshes) {
+        if (!m.isDisposed()) m.isVisible = false;
+      }
+    }
+    this.latestWithdrawnDisplayWound = wound;
+    for (const m of wound.blade.meshes) {
+      if (!m.isDisposed()) m.isVisible = true;
+    }
+    const retractedTip = wound.result.entryPoint.add(
+      wound.result.basis.forward.scale(-THRUST_PULLBACK_WORLD * 1.15)
+    );
+    alignNodeToBladeBasis(wound.blade.root, retractedTip, wound.result.basis);
+  }
+
   private startThrustAnimation(wound: CommittedStabWound, zOffsetSlot: number): void {
     const result = wound.result;
     const blade = wound.blade;
@@ -697,7 +721,9 @@ export class StabController {
     const channelLenWorld = Math.max(0.004, result.channelLengthCm * CM_TO_WORLD);
     const bodyThickWorld =
       result.bodyThicknessCm !== null ? result.bodyThicknessCm * CM_TO_WORLD : Infinity;
-    const stainTarget = Math.min(1, 0.35 + (result.actualDepthCm / 14) * 0.65);
+    const bladeLenCm = Math.max(1, result.preset.bladeLengthCm);
+    const maxDepthRatio = Math.max(0.14, Math.min(1, result.actualDepthCm / bladeLenCm));
+    const stainTarget = Math.min(1, 0.58 + (result.actualDepthCm / 12) * 0.42);
 
     const approachDuration = 0.16;
     const thrustDuration = Math.max(0.32, Math.min(0.75, 0.24 + result.actualDepthCm * 0.015));
@@ -709,6 +735,7 @@ export class StabController {
     let entryShown = false;
     let punctureEmitted = false;
     let exitShown = false;
+    let exitPunctureEmitted = false;
     let organsHighlighted = false;
     let withdrawalTriggered = false;
     let completionEmitted = false;
@@ -731,6 +758,18 @@ export class StabController {
       });
     };
 
+    const emitExitPunctureOnce = () => {
+      if (exitPunctureEmitted || !result.isPerforating) return;
+      exitPunctureEmitted = true;
+      if (exitDecal && !exitDecal.isDisposed()) exitDecal.isVisible = true;
+      this.callbacks.onStabExitPuncture?.({
+        woundId: wound.woundId,
+        result,
+        isEmbedded: wound.isEmbedded,
+        zOffsetSlot,
+      });
+    };
+
     const triggerWithdrawalOnce = () => {
       if (withdrawalTriggered) return;
       withdrawalTriggered = true;
@@ -744,23 +783,21 @@ export class StabController {
         if (entryDecal && !entryDecal.isDisposed()) entryDecal.isVisible = true;
       }
       emitPunctureOnce();
-      if (!exitShown && result.isPerforating && exitDecal && !exitDecal.isDisposed()) {
+      if (!exitShown && result.isPerforating) {
         exitShown = true;
-        exitDecal.isVisible = true;
+        emitExitPunctureOnce();
       }
       if (channel && !channel.isDisposed()) {
         channel.scaling.z = 1;
       }
-      blade.applyBloodStain(stainTarget);
+      blade.applyBloodStain(stainTarget, maxDepthRatio);
       if (!organsHighlighted) {
         organsHighlighted = true;
         this.syncOrganHighlights(result);
       }
       if (this.withdrawAfterImpact) {
         triggerWithdrawalOnce();
-        for (const m of blade.meshes) {
-          if (!m.isDisposed()) m.isVisible = false;
-        }
+        this.parkWithdrawnBladeForDisplay(wound);
       } else {
         placeTip(targetDepthWorld);
       }
@@ -800,14 +837,15 @@ export class StabController {
           emitPunctureOnce();
         }
         if (depth >= 0.002) {
-          blade.applyBloodStain(stainTarget * Math.min(1, eased * 1.15));
+          const liveDepthRatio = Math.max(0.12, Math.min(1, (depth / CM_TO_WORLD) / bladeLenCm));
+          blade.applyBloodStain(stainTarget * Math.min(1, eased * 1.2), liveDepthRatio);
         }
         if (channel && !channel.isDisposed()) {
           channel.scaling.z = Math.max(0.02, Math.min(1, depth / channelLenWorld));
         }
         if (!exitShown && result.isPerforating && depth >= bodyThickWorld) {
           exitShown = true;
-          if (exitDecal && !exitDecal.isDisposed()) exitDecal.isVisible = true;
+          emitExitPunctureOnce();
         }
         return;
       }
@@ -817,14 +855,14 @@ export class StabController {
         if (entryDecal && !entryDecal.isDisposed()) entryDecal.isVisible = true;
         emitPunctureOnce();
       }
-      if (!exitShown && result.isPerforating && exitDecal && !exitDecal.isDisposed()) {
+      if (!exitShown && result.isPerforating) {
         exitShown = true;
-        exitDecal.isVisible = true;
+        emitExitPunctureOnce();
       }
       if (channel && !channel.isDisposed()) {
         channel.scaling.z = 1;
       }
-      blade.applyBloodStain(stainTarget);
+      blade.applyBloodStain(stainTarget, maxDepthRatio);
       if (!organsHighlighted) {
         organsHighlighted = true;
         this.syncOrganHighlights(result);
@@ -852,7 +890,7 @@ export class StabController {
         if (wT < withdrawDuration) {
           const u = wT / withdrawDuration;
           const eased = u * u * (3 - 2 * u);
-          const depth = targetDepthWorld * (1 - eased) - THRUST_PULLBACK_WORLD * eased;
+          const depth = targetDepthWorld * (1 - eased) - THRUST_PULLBACK_WORLD * 1.15 * eased;
           placeTip(depth);
           return;
         }
@@ -877,9 +915,7 @@ export class StabController {
     let elapsed = 0;
 
     const finalize = () => {
-      for (const m of wound.blade.meshes) {
-        if (!m.isDisposed()) m.isVisible = false;
-      }
+      this.parkWithdrawnBladeForDisplay(wound);
       wound.clearActiveAnimation();
       this.isAnimating = false;
       this.callbacks.onAnimationStateChanged?.(false);
@@ -890,7 +926,7 @@ export class StabController {
       elapsed += dtSec;
       const u = Math.min(1, elapsed / duration);
       const eased = u * u * (3 - 2 * u);
-      const depth = startDepth * (1 - eased) - THRUST_PULLBACK_WORLD * eased;
+      const depth = startDepth * (1 - eased) - THRUST_PULLBACK_WORLD * 1.15 * eased;
       const tipPos = wound.result.entryPoint.add(wound.result.basis.forward.scale(depth));
       alignNodeToBladeBasis(wound.blade.root, tipPos, wound.result.basis);
 

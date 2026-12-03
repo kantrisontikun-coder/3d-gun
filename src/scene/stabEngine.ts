@@ -769,10 +769,14 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
           bodyThicknessCm = exitCm;
           bodyExitPoint = bh.pickedPoint!.clone();
           const bNorm = bh.getNormal(true);
-          bodyExitNormal =
+          const resolvedNorm =
             isFiniteVector3(bNorm) && bNorm.lengthSquared() > 1e-6
               ? bNorm.normalize()
               : basis.forward.clone();
+          if (Vector3.Dot(resolvedNorm, basis.forward) < 0) {
+            resolvedNorm.scaleInPlace(-1);
+          }
+          bodyExitNormal = resolvedNorm;
           bodyExitMesh = bh.pickedMesh;
           break;
         }

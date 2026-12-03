@@ -113,6 +113,7 @@ export class BallisticsHudController {
   // Compact Bottom Bar
   private weaponPillBtn!: HTMLButtonElement;
   private weaponPillLabelEl!: HTMLElement;
+  private quickBgBtn!: HTMLButtonElement;
   private xrayBtn!: HTMLButtonElement;
   private xraySlider!: HTMLInputElement;
   private reportTriggerBtn!: HTMLButtonElement;
@@ -224,6 +225,15 @@ export class BallisticsHudController {
               <button type="button" class="btn cam-btn" data-cam="right">ด้านขวา</button>
               <button type="button" class="btn cam-btn" data-cam="back">ด้านหลัง</button>
               <button type="button" class="btn cam-btn" data-cam="iso">มุม 3 มิติ</button>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <span class="section-label">พื้นหลังและสภาพแวดล้อม (ใช้ได้ทุกโหมด)</span>
+            <div class="segmented-group bg-preset-group" role="group" aria-label="เลือกพื้นหลังฉาก">
+              <button type="button" class="btn bg-preset-btn active" data-bg="dark"><span class="bg-swatch bg-swatch-dark"></span>มืด</button>
+              <button type="button" class="btn bg-preset-btn" data-bg="neutral"><span class="bg-swatch bg-swatch-neutral"></span>เทากลาง</button>
+              <button type="button" class="btn bg-preset-btn" data-bg="light"><span class="bg-swatch bg-swatch-light"></span>สว่าง</button>
             </div>
           </div>
 
@@ -521,6 +531,10 @@ export class BallisticsHudController {
             <span class="pill-caret">▾</span>
           </button>
 
+          <button type="button" id="btn-quick-bg" class="compact-bg-btn" title="สลับพื้นหลังฉาก (มืด / เทากลาง / สว่าง) — ใช้ได้ทุกโหมด">
+            <span class="bg-swatch bg-swatch-dark"></span><span>มืด</span>
+          </button>
+
           <div class="compact-xray-wrap">
             <button type="button" id="btn-xray" class="btn btn-xray-pill ${xray.enabled ? 'active' : ''}" title="เปิด/ปิดโหมดเอ็กซเรย์ (X-Ray)">X-Ray</button>
             <input
@@ -587,6 +601,7 @@ export class BallisticsHudController {
 
     this.weaponPillBtn = this.root.querySelector('#btn-weapon-sheet')!;
     this.weaponPillLabelEl = this.root.querySelector('#weapon-pill-label')!;
+    this.quickBgBtn = this.root.querySelector('#btn-quick-bg')!;
     this.xrayBtn = this.root.querySelector('#btn-xray')!;
     this.xraySlider = this.root.querySelector('#slider-xray')!;
     this.reportTriggerBtn = this.root.querySelector('#btn-report-trigger')!;
@@ -1021,12 +1036,27 @@ export class BallisticsHudController {
       }
     });
 
-    // Background switcher inside Menu
+    // Background switcher (works identically in Firearm, Stab, and Slash modes)
     const bgCycle: BackgroundPreset[] = ['dark', 'neutral', 'light'];
-    this.bgBtn.addEventListener('click', () => {
+    const bgLabelTh: Record<BackgroundPreset, string> = {
+      dark: 'มืด',
+      neutral: 'เทากลาง',
+      light: 'สว่าง',
+    };
+    const cycleBackground = () => {
       const cur = this.sceneManager.getBackgroundPreset();
       const next = bgCycle[(bgCycle.indexOf(cur) + 1) % bgCycle.length];
       this.sceneManager.setBackgroundPreset(next);
+      this.showToast(`พื้นหลังฉาก: ${bgLabelTh[next]}`);
+    };
+    this.bgBtn.addEventListener('click', cycleBackground);
+    this.quickBgBtn.addEventListener('click', cycleBackground);
+    this.root.querySelectorAll<HTMLButtonElement>('.bg-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.bg as BackgroundPreset;
+        this.sceneManager.setBackgroundPreset(preset);
+        this.showToast(`พื้นหลังฉาก: ${bgLabelTh[preset]}`);
+      });
     });
 
     // Character Model Switcher inside Menu
@@ -1572,7 +1602,12 @@ export class BallisticsHudController {
 
   syncBackgroundUi(preset: BackgroundPreset): void {
     const label = preset === 'light' ? 'สว่าง' : preset === 'neutral' ? 'เทากลาง' : 'มืด';
+    const shortLabel = preset === 'light' ? 'สว่าง' : preset === 'neutral' ? 'เทา' : 'มืด';
     this.bgBtn.innerHTML = `<span class="bg-swatch bg-swatch-${preset}"></span>พื้นหลัง: ${label}`;
+    this.quickBgBtn.innerHTML = `<span class="bg-swatch bg-swatch-${preset}"></span><span>${shortLabel}</span>`;
+    this.root.querySelectorAll<HTMLButtonElement>('.bg-preset-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.bg === preset);
+    });
   }
 
   updateDebugPanel(telemetry: DebugTelemetry): void {

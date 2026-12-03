@@ -61,6 +61,17 @@ export interface SlashBloodInput {
   readonly zOffsetSlot: number;
 }
 
+export interface StabExitBloodInput {
+  readonly woundId: string;
+  readonly exitPoint: Vector3;
+  readonly exitNormal: Vector3;
+  readonly exitMeshName: string | null;
+  readonly isArterial: boolean;
+  readonly isEmbedded: boolean;
+  readonly depthCm: number;
+  readonly zOffsetSlot: number;
+}
+
 interface AnimatedBloodDroplet {
   mesh: Mesh;
   velocity: Vector3;
@@ -127,14 +138,14 @@ function createBloodDropletTexture(scene: Scene): DynamicTexture {
   tex.hasAlpha = true;
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   ctx.clearRect(0, 0, 64, 64);
-  const g = ctx.createRadialGradient(28, 26, 3, 32, 32, 28);
-  g.addColorStop(0.0, 'rgba(255, 68, 72, 1.0)');
-  g.addColorStop(0.38, 'rgba(182, 14, 22, 0.96)');
-  g.addColorStop(0.78, 'rgba(98, 4, 10, 0.78)');
+  const g = ctx.createRadialGradient(26, 24, 3, 32, 32, 29);
+  g.addColorStop(0.0, 'rgba(255, 76, 80, 1.0)');
+  g.addColorStop(0.35, 'rgba(196, 12, 20, 0.98)');
+  g.addColorStop(0.76, 'rgba(104, 4, 10, 0.86)');
   g.addColorStop(1.0, 'rgba(58, 0, 4, 0.0)');
   ctx.fillStyle = g;
   ctx.beginPath();
-  ctx.arc(32, 32, 28, 0, Math.PI * 2);
+  ctx.arc(32, 32, 29, 0, Math.PI * 2);
   ctx.fill();
   tex.update();
   return tex;
@@ -146,37 +157,56 @@ function createSkinRivuletTexture(scene: Scene): DynamicTexture {
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   ctx.clearRect(0, 0, 128, 256);
 
-  // Main sinuous gravity blood drip tapering down to a glossy droplet head
+  // Thick pooling source crown at top of wound + rich sinuous primary dark-crimson gravity stream
+  const crownGrad = ctx.createRadialGradient(64, 16, 4, 64, 22, 36);
+  crownGrad.addColorStop(0.0, 'rgba(62, 3, 8, 0.98)');
+  crownGrad.addColorStop(0.65, 'rgba(116, 7, 14, 0.88)');
+  crownGrad.addColorStop(1.0, 'rgba(116, 7, 14, 0.0)');
+  ctx.fillStyle = crownGrad;
+  ctx.beginPath();
+  ctx.ellipse(64, 18, 36, 20, 0, 0, Math.PI * 2);
+  ctx.fill();
+
   const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  grad.addColorStop(0.0, 'rgba(95, 6, 12, 0.92)');
-  grad.addColorStop(0.45, 'rgba(130, 10, 18, 0.88)');
-  grad.addColorStop(0.82, 'rgba(155, 14, 22, 0.92)');
-  grad.addColorStop(1.0, 'rgba(110, 8, 15, 0.0)');
+  grad.addColorStop(0.0, 'rgba(72, 3, 9, 0.98)');
+  grad.addColorStop(0.42, 'rgba(118, 7, 14, 0.96)');
+  grad.addColorStop(0.84, 'rgba(148, 10, 18, 0.96)');
+  grad.addColorStop(1.0, 'rgba(98, 6, 12, 0.0)');
 
   ctx.fillStyle = grad;
   ctx.beginPath();
-  ctx.moveTo(52, 4);
-  ctx.bezierCurveTo(44, 62, 56, 122, 48, 188);
-  ctx.bezierCurveTo(44, 222, 52, 246, 64, 246);
-  ctx.bezierCurveTo(76, 246, 84, 222, 79, 188);
-  ctx.bezierCurveTo(72, 122, 82, 62, 76, 4);
+  ctx.moveTo(46, 6);
+  ctx.bezierCurveTo(38, 66, 52, 128, 44, 192);
+  ctx.bezierCurveTo(40, 228, 50, 250, 64, 250);
+  ctx.bezierCurveTo(78, 250, 88, 228, 82, 192);
+  ctx.bezierCurveTo(74, 128, 86, 66, 80, 6);
   ctx.closePath();
   ctx.fill();
 
-  // Secondary thinner satellite trickle
-  ctx.fillStyle = 'rgba(125, 10, 16, 0.72)';
+  // Branching right satellite trickle with glossy bead head
+  ctx.fillStyle = 'rgba(108, 6, 13, 0.88)';
   ctx.beginPath();
-  ctx.moveTo(84, 16);
-  ctx.bezierCurveTo(92, 58, 86, 104, 91, 148);
-  ctx.arc(88, 152, 5, 0, Math.PI * 2);
+  ctx.moveTo(82, 14);
+  ctx.bezierCurveTo(96, 60, 88, 114, 96, 174);
+  ctx.bezierCurveTo(99, 192, 92, 202, 87, 194);
+  ctx.bezierCurveTo(81, 182, 83, 126, 76, 30);
+  ctx.closePath();
   ctx.fill();
 
-  // Specular wet highlight down the ridge
-  ctx.strokeStyle = 'rgba(255, 185, 190, 0.28)';
-  ctx.lineWidth = 3;
+  // Branching left finer trickle
+  ctx.fillStyle = 'rgba(98, 5, 11, 0.82)';
   ctx.beginPath();
-  ctx.moveTo(60, 18);
-  ctx.bezierCurveTo(56, 82, 64, 150, 61, 224);
+  ctx.moveTo(45, 18);
+  ctx.bezierCurveTo(32, 62, 39, 106, 33, 152);
+  ctx.arc(36, 156, 5.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Glossy wet specular ridge highlight down main stream
+  ctx.strokeStyle = 'rgba(255, 195, 200, 0.36)';
+  ctx.lineWidth = 3.5;
+  ctx.beginPath();
+  ctx.moveTo(58, 16);
+  ctx.bezierCurveTo(53, 82, 62, 152, 58, 230);
   ctx.stroke();
 
   tex.update();
@@ -193,19 +223,19 @@ function createClothWickingTexture(scene: Scene): DynamicTexture {
   const cx = 128;
   const cy = 128;
   const lobes = [
-    { dx: 0, dy: 0, rx: 94, ry: 88, a: 0.92 },
-    { dx: 18, dy: 12, rx: 78, ry: 66, a: 0.75 },
-    { dx: -22, dy: 16, rx: 74, ry: 70, a: 0.72 },
-    { dx: 6, dy: -22, rx: 68, ry: 60, a: 0.68 },
-    { dx: -10, dy: 28, rx: 64, ry: 72, a: 0.74 },
+    { dx: 0, dy: 0, rx: 98, ry: 92, a: 0.96 },
+    { dx: 18, dy: 12, rx: 82, ry: 70, a: 0.82 },
+    { dx: -22, dy: 16, rx: 78, ry: 74, a: 0.80 },
+    { dx: 6, dy: -22, rx: 72, ry: 64, a: 0.76 },
+    { dx: -10, dy: 28, rx: 68, ry: 78, a: 0.82 },
   ];
 
   for (const l of lobes) {
     const g = ctx.createRadialGradient(cx + l.dx, cy + l.dy, 10, cx + l.dx, cy + l.dy, l.rx);
-    g.addColorStop(0.0, `rgba(68, 5, 10, ${l.a})`);
-    g.addColorStop(0.58, `rgba(98, 8, 15, ${l.a * 0.85})`);
-    g.addColorStop(0.84, `rgba(124, 16, 24, ${l.a * 0.45})`);
-    g.addColorStop(1.0, 'rgba(124, 16, 24, 0.0)');
+    g.addColorStop(0.0, `rgba(58, 3, 8, ${l.a})`);
+    g.addColorStop(0.58, `rgba(92, 6, 13, ${l.a * 0.9})`);
+    g.addColorStop(0.84, `rgba(122, 12, 20, ${l.a * 0.52})`);
+    g.addColorStop(1.0, 'rgba(122, 12, 20, 0.0)');
     ctx.fillStyle = g;
     ctx.beginPath();
     ctx.ellipse(cx + l.dx, cy + l.dy, l.rx, l.ry, 0.35, 0, Math.PI * 2);
@@ -213,7 +243,7 @@ function createClothWickingTexture(scene: Scene): DynamicTexture {
   }
 
   // Subtle fabric weave fiber grain
-  ctx.strokeStyle = 'rgba(32, 2, 5, 0.22)';
+  ctx.strokeStyle = 'rgba(28, 2, 5, 0.24)';
   ctx.lineWidth = 1;
   for (let i = 28; i < 228; i += 6) {
     ctx.beginPath();
@@ -265,18 +295,18 @@ function createBloodPoolTexture(scene: Scene): DynamicTexture {
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   ctx.clearRect(0, 0, 256, 256);
 
-  // Organic multi-lobe glossy blood puddle (256x256 mobile-safe resolution)
+  // Thick organic multi-lobe glossy blood puddle (256x256 mobile-safe resolution)
   const cx = 128;
   const cy = 128;
   ctx.save();
   ctx.beginPath();
-  const pts = 44;
+  const pts = 48;
   for (let i = 0; i <= pts; i++) {
     const a = (i / pts) * Math.PI * 2;
     const r =
-      94 +
-      12 * Math.sin(a * 3 + 0.6) +
-      8 * Math.cos(a * 5 - 0.9) +
+      98 +
+      13 * Math.sin(a * 3 + 0.6) +
+      9 * Math.cos(a * 5 - 0.9) +
       5 * Math.sin(a * 7 + 1.4);
     const x = cx + Math.cos(a) * r;
     const y = cy + Math.sin(a) * r;
@@ -285,29 +315,42 @@ function createBloodPoolTexture(scene: Scene): DynamicTexture {
   }
   ctx.closePath();
 
-  const g = ctx.createRadialGradient(cx - 9, cy - 7, 9, cx, cy, 116);
-  g.addColorStop(0.0, 'rgba(58, 3, 7, 0.98)');
-  g.addColorStop(0.52, 'rgba(98, 6, 12, 0.96)');
-  g.addColorStop(0.84, 'rgba(128, 10, 17, 0.90)');
-  g.addColorStop(0.95, 'rgba(110, 8, 14, 0.55)');
-  g.addColorStop(1.0, 'rgba(95, 6, 11, 0.0)');
+  const g = ctx.createRadialGradient(cx - 10, cy - 8, 8, cx, cy, 120);
+  g.addColorStop(0.0, 'rgba(42, 2, 5, 1.0)');
+  g.addColorStop(0.45, 'rgba(84, 4, 10, 0.99)');
+  g.addColorStop(0.78, 'rgba(126, 8, 15, 0.96)');
+  g.addColorStop(0.93, 'rgba(116, 7, 14, 0.72)');
+  g.addColorStop(1.0, 'rgba(92, 5, 10, 0.0)');
   ctx.fillStyle = g;
   ctx.fill();
 
-  // Satellite droplets around main pool
+  // Subtle wet specular sheen crescent across pool surface
+  const sheen = ctx.createRadialGradient(cx - 28, cy - 26, 4, cx - 22, cy - 22, 62);
+  sheen.addColorStop(0.0, 'rgba(255, 165, 175, 0.22)');
+  sheen.addColorStop(0.6, 'rgba(215, 65, 78, 0.08)');
+  sheen.addColorStop(1.0, 'rgba(200, 40, 50, 0.0)');
+  ctx.fillStyle = sheen;
+  ctx.beginPath();
+  ctx.ellipse(cx - 24, cy - 22, 54, 34, -0.45, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Dense satellite spatter droplets around main pool
   const splatters = [
-    [226, 112, 5],
-    [234, 123, 3],
-    [34, 156, 4.5],
-    [59, 217, 4],
-    [196, 202, 5.5],
-    [82, 33, 3.5],
-    [177, 39, 4],
+    [228, 110, 5.5],
+    [236, 124, 3.6],
+    [30, 158, 5.0],
+    [54, 218, 4.8],
+    [198, 206, 6.2],
+    [78, 30, 4.2],
+    [180, 36, 4.6],
+    [214, 176, 3.8],
+    [40, 88, 4.2],
+    [146, 232, 4.0],
   ];
-  ctx.fillStyle = 'rgba(112, 8, 15, 0.86)';
+  ctx.fillStyle = 'rgba(104, 6, 13, 0.92)';
   for (const [sx, sy, sr] of splatters) {
     ctx.beginPath();
-    ctx.ellipse(sx, sy, sr, sr * 0.78, sx * 0.02, 0, Math.PI * 2);
+    ctx.ellipse(sx, sy, sr, sr * 0.76, sx * 0.02, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
@@ -317,17 +360,18 @@ function createBloodPoolTexture(scene: Scene): DynamicTexture {
 }
 
 /**
- * Forensic 3D Blood Simulation System (Phase 3):
+ * Forensic 3D Blood Simulation System:
  * - Back-spatter (entry mist) & Forward-spatter (exit cone)
- * - Arterial HR-pulsed Spurting vs Venous dark Oozing
+ * - Arterial HR-pulsed Spurting (bright oxygenated red) vs Venous thick dark glossy Oozing
+ * - Entry & Exit perforation blood spray + gravity streaks for long blades
+ * - Stab Tamponade (25% bleed while embedded) + 2.5s bleeding surge on withdrawal
  * - Skin gravity drips vs Cloth radial wicking (via character surfaceTypes)
- * - Subcutaneous Hematoma bruising
- * - World-anchored Ground Blood Pool (y = 0.002) driven by live ATLS bloodLossMl
+ * - World-anchored glossy Ground Blood Pool (y = 0.002) driven by live ATLS bloodLossMl
  *
  * Mobile GPU Safety:
  * - All meshes have isPickable = false
- * - Shared PBR/Standard materials are NEVER disposed on clearAll()
- * - Hard caps on active wound sites & airborne droplets
+ * - Max 6 active bleeding ParticleSystems & <= 750 total particles across all modes
+ * - All cached procedural textures <= 256x256 and NEVER disposed on clearAll()
  */
 export class BloodSimulationSystem {
   private readonly scene: Scene;
@@ -380,28 +424,41 @@ export class BloodSimulationSystem {
 
     this.dropletTex = createBloodDropletTexture(scene);
 
-    // 1. Bright oxygenated arterial blood droplet material
+    // 1. Bright oxygenated arterial blood droplet material (glossy wet scarlet)
     this.matArterialDrop = new PBRMaterial('mat_blood_arterial', scene);
-    this.matArterialDrop.albedoColor = new Color3(0.76, 0.03, 0.06);
-    this.matArterialDrop.emissiveColor = new Color3(0.14, 0.01, 0.015);
-    this.matArterialDrop.metallic = 0.04;
-    this.matArterialDrop.roughness = 0.14;
+    this.matArterialDrop.albedoColor = new Color3(0.84, 0.025, 0.045);
+    this.matArterialDrop.emissiveColor = new Color3(0.20, 0.012, 0.016);
+    this.matArterialDrop.metallic = 0.05;
+    this.matArterialDrop.roughness = 0.08;
+    this.matArterialDrop.clearCoat.isEnabled = true;
+    this.matArterialDrop.clearCoat.intensity = 1.0;
+    this.matArterialDrop.clearCoat.roughness = 0.04;
 
-    // 2. Dark deoxygenated venous blood droplet material
+    // 2. Dark deoxygenated venous blood droplet material (thick glossy dark crimson)
     this.matVenousDrop = new PBRMaterial('mat_blood_venous', scene);
-    this.matVenousDrop.albedoColor = new Color3(0.32, 0.015, 0.028);
-    this.matVenousDrop.metallic = 0.02;
-    this.matVenousDrop.roughness = 0.2;
+    this.matVenousDrop.albedoColor = new Color3(0.28, 0.008, 0.018);
+    this.matVenousDrop.emissiveColor = new Color3(0.05, 0.002, 0.005);
+    this.matVenousDrop.metallic = 0.04;
+    this.matVenousDrop.roughness = 0.10;
+    this.matVenousDrop.clearCoat.isEnabled = true;
+    this.matVenousDrop.clearCoat.intensity = 0.95;
+    this.matVenousDrop.clearCoat.roughness = 0.05;
 
-    // 3. Glossy skin gravity blood rivulet material
+    // 3. Thick glossy skin gravity blood rivulet material
     const rivuletTex = createSkinRivuletTexture(scene);
     this.matSkinRivulet = new PBRMaterial('mat_blood_skin_rivulet', scene);
     this.matSkinRivulet.albedoTexture = rivuletTex;
     this.matSkinRivulet.useAlphaFromAlbedoTexture = true;
     this.matSkinRivulet.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matSkinRivulet.metallic = 0.04;
-    this.matSkinRivulet.roughness = 0.15;
+    this.matSkinRivulet.albedoColor = new Color3(0.85, 0.05, 0.08);
+    this.matSkinRivulet.emissiveColor = new Color3(0.08, 0.004, 0.008);
+    this.matSkinRivulet.metallic = 0.05;
+    this.matSkinRivulet.roughness = 0.07;
+    this.matSkinRivulet.clearCoat.isEnabled = true;
+    this.matSkinRivulet.clearCoat.intensity = 1.0;
+    this.matSkinRivulet.clearCoat.roughness = 0.04;
     this.matSkinRivulet.backFaceCulling = false;
+    this.matSkinRivulet.twoSidedLighting = true;
     this.matSkinRivulet.zOffset = -4.2;
 
     // 4. Matte fabric cloth-wicking stain material
@@ -410,7 +467,7 @@ export class BloodSimulationSystem {
     this.matClothStain.diffuseTexture = clothTex;
     this.matClothStain.diffuseTexture.hasAlpha = true;
     this.matClothStain.useAlphaFromDiffuseTexture = true;
-    this.matClothStain.specularColor = new Color3(0.05, 0.01, 0.01);
+    this.matClothStain.specularColor = new Color3(0.06, 0.01, 0.01);
     this.matClothStain.backFaceCulling = false;
     this.matClothStain.zOffset = -3.8;
 
@@ -424,20 +481,24 @@ export class BloodSimulationSystem {
     this.matHematoma.backFaceCulling = false;
     this.matHematoma.zOffset = -2.4;
 
-    // 6. Glossy Ground Blood Pool material (y = 0.002)
+    // 6. Thick glossy Ground Blood Pool material (y = 0.002)
     const poolTex = createBloodPoolTexture(scene);
     this.matBloodPool = new PBRMaterial('mat_ground_blood_pool', scene);
     this.matBloodPool.albedoTexture = poolTex;
     this.matBloodPool.useAlphaFromAlbedoTexture = true;
     this.matBloodPool.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    this.matBloodPool.albedoColor = new Color3(0.82, 0.04, 0.07);
+    this.matBloodPool.emissiveColor = new Color3(0.06, 0.004, 0.008);
     this.matBloodPool.metallic = 0.06;
-    this.matBloodPool.roughness = 0.12;
-    this.matBloodPool.emissiveColor = new Color3(0.035, 0.003, 0.005);
+    this.matBloodPool.roughness = 0.06;
+    this.matBloodPool.clearCoat.isEnabled = true;
+    this.matBloodPool.clearCoat.intensity = 1.0;
+    this.matBloodPool.clearCoat.roughness = 0.04;
     this.matBloodPool.zOffset = -1.5;
 
     this.groundPoolMesh = MeshBuilder.CreateDisc(
       'ground_blood_pool_disc',
-      { radius: 0.62, tessellation: 40 },
+      { radius: 0.82, tessellation: 44 },
       scene
     );
     this.groundPoolMesh.rotation.x = Math.PI / 2;
@@ -710,31 +771,32 @@ export class BloodSimulationSystem {
 
   /**
    * Stab Mode Blood Integration:
-   * - Entry blood spray/drips on puncture (plus exit spray/drips on perforating stabs)
-   * - Pulsatile arterial spurts when hitting heart or major vessels
-   * - Tamponade effect (25% bleed rate while blade stays embedded)
-   * - Skin gravity drip streaks (or cloth wicking) + cumulative floor blood pool contribution
+   * - Heavy entry blood spray/drips on puncture (plus exit spray/drips via recordStabExitBlood on perforation)
+   * - Vivid oxygenated pulsatile arterial spurts when hitting heart or major vessels
+   * - Dark glossy venous oozing/drips for soft tissue & venous organs
+   * - Tamponade effect (25% bleed rate while blade stays embedded, followed by 2.5s surge on withdrawal)
+   * - Thick glossy skin gravity drip streaks (or cloth wicking) + cumulative floor blood pool contribution
    */
   recordStabBlood(input: StabBloodInput): void {
     const entryNorm = input.entryNormal.clone().normalize();
     const surfaceType = this.getSurfaceType(input.entryMeshName);
-    const depthFactor = Math.max(0.55, Math.min(2.0, input.depthCm / 10));
+    const depthFactor = Math.max(0.65, Math.min(2.1, input.depthCm / 9));
 
     this.biasPoolCenter(input.entryPoint.x, input.entryPoint.z);
 
-    // 1. Immediate entry puncture blood spray burst
-    const sprayCount = this.graphicsMode === 'smooth' ? 4 : input.isArterial ? 9 : 6;
+    // 1. Immediate rich entry puncture blood spray burst
+    const sprayCount = this.graphicsMode === 'smooth' ? 7 : input.isArterial ? 14 : 10;
     this.spawnSpatterBurst(
       input.entryPoint.add(entryNorm.scale(0.01)),
       entryNorm.clone(),
       sprayCount,
-      0.58,
-      (input.isArterial ? 1.15 : 0.72) * (input.isEmbedded ? 0.65 : 1.0),
+      0.56,
+      (input.isArterial ? 1.32 : 0.86) * (input.isEmbedded ? 0.72 : 1.0),
       input.isArterial,
-      0.0044
+      0.0052
     );
 
-    // 2. Entry skin drip streak / cloth stain + optional hilt bruise hematoma
+    // 2. Entry glossy skin drip streak / cloth stain + optional hilt bruise hematoma
     this.createWoundSite({
       woundId: input.woundId,
       sourceMode: 'stab',
@@ -754,27 +816,29 @@ export class BloodSimulationSystem {
     });
 
     // 3. Continuous stab wound drip ParticleSystem (Tamponade-modulated: 25% while embedded)
-    const dripCap = this.graphicsMode === 'smooth' ? 55 : 85;
-    const baseDripRate = 18 + Math.min(24, input.depthCm * 1.4);
+    const dripCap = this.graphicsMode === 'smooth' ? 65 : 105;
+    const baseDripRate = 26 + Math.min(34, input.depthCm * 1.8);
     const dripPs = new ParticleSystem(`stab_blood_drips_${input.woundId}`, dripCap, this.scene);
     dripPs.particleTexture = this.dropletTex;
     dripPs.emitter = input.entryPoint.add(entryNorm.scale(0.005));
-    dripPs.minEmitBox = new Vector3(-0.004, -0.004, -0.004);
-    dripPs.maxEmitBox = new Vector3(0.004, 0.004, 0.004);
-    dripPs.minSize = 0.0045;
-    dripPs.maxSize = 0.011;
-    dripPs.minLifeTime = 0.65;
-    dripPs.maxLifeTime = 1.45;
-    dripPs.direction1 = entryNorm.scale(0.18).add(new Vector3(-0.06, -0.2, -0.06));
-    dripPs.direction2 = entryNorm.scale(0.32).add(new Vector3(0.06, -0.04, 0.06));
-    dripPs.minEmitPower = 0.05;
-    dripPs.maxEmitPower = 0.22;
-    dripPs.gravity = new Vector3(0, -2.2, 0);
+    dripPs.minEmitBox = new Vector3(-0.005, -0.005, -0.005);
+    dripPs.maxEmitBox = new Vector3(0.005, 0.005, 0.005);
+    dripPs.minSize = 0.006;
+    dripPs.maxSize = 0.0145;
+    dripPs.minLifeTime = 0.7;
+    dripPs.maxLifeTime = 1.55;
+    dripPs.direction1 = entryNorm.scale(0.18).add(new Vector3(-0.07, -0.22, -0.07));
+    dripPs.direction2 = entryNorm.scale(0.36).add(new Vector3(0.07, -0.03, 0.07));
+    dripPs.minEmitPower = 0.06;
+    dripPs.maxEmitPower = 0.28;
+    dripPs.gravity = new Vector3(0, -2.35, 0);
     dripPs.color1 = input.isArterial
-      ? new Color4(0.84, 0.04, 0.06, 0.96)
-      : new Color4(0.56, 0.02, 0.035, 0.94);
-    dripPs.color2 = new Color4(0.38, 0.012, 0.022, 0.88);
-    dripPs.colorDead = new Color4(0.2, 0.0, 0.01, 0);
+      ? new Color4(0.92, 0.035, 0.055, 0.98)
+      : new Color4(0.46, 0.012, 0.024, 0.98);
+    dripPs.color2 = input.isArterial
+      ? new Color4(0.66, 0.018, 0.032, 0.94)
+      : new Color4(0.22, 0.004, 0.012, 0.92);
+    dripPs.colorDead = new Color4(0.14, 0.0, 0.008, 0);
     dripPs.blendMode = ParticleSystem.BLENDMODE_STANDARD;
     dripPs.emitRate = Math.round(
       baseDripRate * (input.isEmbedded ? STAB_TAMPONADE_RATE_MULT : 1.0)
@@ -787,65 +851,48 @@ export class BloodSimulationSystem {
       isArterial: input.isArterial,
     });
 
-    // 4. Pulsatile arterial spurt ParticleSystem when heart or major vessel is punctured
+    // 4. Vivid oxygenated pulsatile arterial spurt ParticleSystem when heart or major vessel is punctured
     if (input.isArterial) {
-      const artCap = this.graphicsMode === 'smooth' ? 60 : 90;
+      const artCap = this.graphicsMode === 'smooth' ? 75 : 110;
       const artPs = new ParticleSystem(`stab_blood_arterial_${input.woundId}`, artCap, this.scene);
       artPs.particleTexture = this.dropletTex;
       artPs.emitter = input.entryPoint.add(entryNorm.scale(0.006));
-      artPs.minSize = 0.0045;
-      artPs.maxSize = 0.0115;
-      artPs.minLifeTime = 0.34;
-      artPs.maxLifeTime = 0.72;
-      artPs.direction1 = entryNorm.scale(0.85).add(new Vector3(-0.16, 0.14, -0.16));
-      artPs.direction2 = entryNorm.scale(1.25).add(new Vector3(0.16, 0.42, 0.16));
-      artPs.minEmitPower = 0.65;
-      artPs.maxEmitPower = 1.4;
+      artPs.minSize = 0.0055;
+      artPs.maxSize = 0.014;
+      artPs.minLifeTime = 0.36;
+      artPs.maxLifeTime = 0.78;
+      artPs.direction1 = entryNorm.scale(0.9).add(new Vector3(-0.18, 0.16, -0.18));
+      artPs.direction2 = entryNorm.scale(1.38).add(new Vector3(0.18, 0.46, 0.18));
+      artPs.minEmitPower = 0.78;
+      artPs.maxEmitPower = 1.65;
       artPs.gravity = new Vector3(0, -3.5, 0);
-      artPs.color1 = new Color4(0.95, 0.05, 0.07, 0.98);
-      artPs.color2 = new Color4(0.72, 0.025, 0.045, 0.92);
-      artPs.colorDead = new Color4(0.34, 0.01, 0.02, 0);
+      artPs.color1 = new Color4(0.98, 0.045, 0.06, 1.0);
+      artPs.color2 = new Color4(0.76, 0.02, 0.035, 0.95);
+      artPs.colorDead = new Color4(0.32, 0.008, 0.018, 0);
       artPs.blendMode = ParticleSystem.BLENDMODE_STANDARD;
       artPs.emitRate = 0;
       artPs.start();
 
       this.registerBleedingParticleSystem(artPs, artCap, input.woundId, 'stab_arterial', {
         isEmbedded: input.isEmbedded,
-        baseEmitRate: 120,
+        baseEmitRate: 155,
         isArterial: true,
       });
     }
 
-    // 5. Perforating exit wound blood site & spray
+    // Optional immediate exit wound if caller passed exitPoint synchronously
     if (input.exitPoint && input.exitNormal) {
-      const exitNorm = input.exitNormal.clone().normalize();
-      const exitSurface = this.getSurfaceType(input.exitMeshName ?? input.entryMeshName);
-      this.spawnSpatterBurst(
-        input.exitPoint.add(exitNorm.scale(0.012)),
-        exitNorm.clone(),
-        this.graphicsMode === 'smooth' ? 4 : 7,
-        0.48,
-        0.95,
-        input.isArterial,
-        0.0046
-      );
-      this.createWoundSite({
+      this.recordStabExitBlood({
         woundId: input.woundId,
-        sourceMode: 'stab',
-        shotNumber: 0,
-        appearAtU: 0,
-        worldPos: input.exitPoint,
-        normal: exitNorm,
+        exitPoint: input.exitPoint,
+        exitNormal: input.exitNormal,
+        exitMeshName: input.exitMeshName ?? input.entryMeshName,
         isArterial: input.isArterial,
-        isExit: true,
-        surfaceType: exitSurface,
-        momentumFactor: depthFactor * 1.1,
-        heavyBruising: false,
-        pendingSpatter: null,
         isEmbedded: input.isEmbedded,
-        startEnabled: true,
-        liftSlot: input.zOffsetSlot,
+        depthCm: input.depthCm,
+        zOffsetSlot: input.zOffsetSlot,
       });
+      return;
     }
 
     this.pruneExcessWoundSites();
@@ -853,9 +900,89 @@ export class BloodSimulationSystem {
   }
 
   /**
+   * Perforating Exit Wound Blood (e.g., Katana bursting out the back of the torso):
+   * - Outward exit blood spray cone on skin breach
+   * - Thick glossy dark-crimson gravity blood rivulet streaming down the back
+   * - Continuous Tamponade-modulated exit blood drips (managed inside global 6-emitter / 750-particle cap)
+   */
+  recordStabExitBlood(input: StabExitBloodInput): void {
+    const exitNorm = input.exitNormal.clone().normalize();
+    const exitSurface = this.getSurfaceType(input.exitMeshName ?? '');
+    const depthFactor = Math.max(0.75, Math.min(2.2, input.depthCm / 9));
+
+    // 1. Outward perforating back-exit spray cone
+    const exitSprayCount = this.graphicsMode === 'smooth' ? 8 : input.isArterial ? 16 : 12;
+    this.spawnSpatterBurst(
+      input.exitPoint.add(exitNorm.scale(0.012)),
+      exitNorm.clone(),
+      exitSprayCount,
+      0.46,
+      input.isArterial ? 1.48 : 1.08,
+      input.isArterial,
+      0.0056
+    );
+
+    // 2. Thick glossy gravity blood streak trickling down back exit wound
+    this.createWoundSite({
+      woundId: input.woundId,
+      sourceMode: 'stab',
+      shotNumber: 0,
+      appearAtU: 0,
+      worldPos: input.exitPoint,
+      normal: exitNorm,
+      isArterial: input.isArterial,
+      isExit: true,
+      surfaceType: exitSurface,
+      momentumFactor: depthFactor * 1.25,
+      heavyBruising: true,
+      pendingSpatter: null,
+      isEmbedded: input.isEmbedded,
+      startEnabled: true,
+      liftSlot: input.zOffsetSlot,
+    });
+
+    // 3. Continuous exit wound drip emitter (Tamponade-modulated, surges strongly upon blade withdrawal)
+    const exitCap = this.graphicsMode === 'smooth' ? 60 : 95;
+    const baseExitDripRate = 28 + Math.min(32, input.depthCm * 1.5);
+    const exitPs = new ParticleSystem(`stab_exit_drips_${input.woundId}`, exitCap, this.scene);
+    exitPs.particleTexture = this.dropletTex;
+    exitPs.emitter = input.exitPoint.add(exitNorm.scale(0.006));
+    exitPs.minEmitBox = new Vector3(-0.005, -0.005, -0.005);
+    exitPs.maxEmitBox = new Vector3(0.005, 0.005, 0.005);
+    exitPs.minSize = 0.006;
+    exitPs.maxSize = 0.015;
+    exitPs.minLifeTime = 0.72;
+    exitPs.maxLifeTime = 1.6;
+    exitPs.direction1 = exitNorm.scale(0.22).add(new Vector3(-0.08, -0.22, -0.08));
+    exitPs.direction2 = exitNorm.scale(0.42).add(new Vector3(0.08, -0.02, 0.08));
+    exitPs.minEmitPower = 0.08;
+    exitPs.maxEmitPower = 0.32;
+    exitPs.gravity = new Vector3(0, -2.4, 0);
+    exitPs.color1 = input.isArterial
+      ? new Color4(0.94, 0.04, 0.058, 0.98)
+      : new Color4(0.44, 0.01, 0.022, 0.98);
+    exitPs.color2 = new Color4(0.24, 0.005, 0.014, 0.92);
+    exitPs.colorDead = new Color4(0.14, 0.0, 0.008, 0);
+    exitPs.blendMode = ParticleSystem.BLENDMODE_STANDARD;
+    exitPs.emitRate = Math.round(
+      baseExitDripRate * (input.isEmbedded ? STAB_TAMPONADE_RATE_MULT : 1.0)
+    );
+    exitPs.start();
+
+    this.registerBleedingParticleSystem(exitPs, exitCap, input.woundId, 'stab_drip', {
+      isEmbedded: input.isEmbedded,
+      baseEmitRate: baseExitDripRate,
+      isArterial: input.isArterial,
+    });
+
+    this.pruneExcessWoundSites();
+    this.applyTimeLapseToWoundSites();
+  }
+
+  /**
    * Updates Tamponade state for a committed stab wound.
-   * When blade transitions embedded -> withdrawn, triggers an immediate blood gush
-   * followed by a 2.5s bleeding surge across drips, arterial spurts, skin streaks & floor pool.
+   * When blade transitions embedded -> withdrawn, triggers an immediate heavy blood gush
+   * from BOTH entry and exit wounds followed by a 2.5s bleeding surge across drips, arterial spurts, skin streaks & floor pool.
    */
   setStabEmbedded(woundId: string, isEmbedded: boolean): void {
     for (const site of this.woundSites) {
@@ -866,19 +993,19 @@ export class BloodSimulationSystem {
       if (wasEmbedded && !isEmbedded) {
         site.withdrawalSurgeRemainingSec = STAB_WITHDRAWAL_SURGE_DURATION_SEC;
 
-        // Immediate outward blood gush upon releasing blade Tamponade
+        // Dramatic outward blood gush upon releasing blade Tamponade
         const worldMat = this.bodyBloodRoot.getWorldMatrix();
         const worldOrigin = Vector3.TransformCoordinates(site.worldOriginLocal, worldMat);
         const worldNorm = Vector3.TransformNormal(site.normalLocal, worldMat).normalize();
-        const gushCount = this.graphicsMode === 'smooth' ? 6 : site.isArterial ? 14 : 10;
+        const gushCount = this.graphicsMode === 'smooth' ? 9 : site.isArterial ? 18 : 13;
         this.spawnSpatterBurst(
           worldOrigin.add(worldNorm.scale(0.01)),
-          worldNorm.add(new Vector3(0, 0.14, 0)).normalize(),
+          worldNorm.add(new Vector3(0, 0.16, 0)).normalize(),
           gushCount,
-          0.44,
-          site.isArterial ? 1.55 : 0.98,
+          0.42,
+          site.isArterial ? 1.75 : 1.15,
           site.isArterial,
-          0.0052
+          0.0058
         );
       } else if (isEmbedded) {
         site.withdrawalSurgeRemainingSec = 0;
@@ -899,7 +1026,8 @@ export class BloodSimulationSystem {
 
   /**
    * Slash Mode Blood Integration:
-   * Creates persistent skin drip streaks along the slash arc and enables floor blood pool growth.
+   * Creates spatter bursts and thick glossy persistent skin drip streaks along the slash arc,
+   * driving cumulative floor blood pool growth.
    */
   recordSlashBlood(input: SlashBloodInput): void {
     const n = input.arcPoints.length;
@@ -909,9 +1037,26 @@ export class BloodSimulationSystem {
     const midPt = input.arcPoints[midIdx];
     this.biasPoolCenter(midPt.x, midPt.z);
 
-    // Place 1–2 gravity drip streaks along the deepest portion of the slash
-    const sampleIndices = n >= 6 ? [Math.floor(n * 0.35), Math.floor(n * 0.65)] : [midIdx];
-    const momentum = Math.max(0.6, Math.min(1.9, input.maxDepthCm / 6.5));
+    // Place 2–3 thick gravity drip streaks along the deepest span of the cut
+    const sampleIndices =
+      n >= 10
+        ? [Math.floor(n * 0.25), Math.floor(n * 0.5), Math.floor(n * 0.75)]
+        : n >= 5
+          ? [Math.floor(n * 0.35), Math.floor(n * 0.65)]
+          : [midIdx];
+    const momentum = Math.max(0.75, Math.min(2.1, input.maxDepthCm / 5.5));
+
+    // Immediate slash spray spatter along center of incision
+    const midNorm = input.arcNormals[midIdx].clone().normalize();
+    this.spawnSpatterBurst(
+      midPt.add(midNorm.scale(0.008)),
+      midNorm.add(new Vector3(0, 0.15, 0)).normalize(),
+      this.graphicsMode === 'smooth' ? 6 : input.isArterial ? 14 : 9,
+      0.58,
+      input.isArterial ? 1.45 : 0.95,
+      input.isArterial,
+      0.0052
+    );
 
     for (const idx of sampleIndices) {
       this.createWoundSite({
@@ -1030,17 +1175,17 @@ export class BloodSimulationSystem {
       clothStainMesh = stain;
       meshes.push(stain);
     } else {
-      // Skin Gravity Blood Rivulet: glossy vertical blood trickle elongating downward with time
+      // Skin Gravity Blood Rivulet: thick glossy vertical blood trickle elongating downward with time
       const riv = MeshBuilder.CreatePlane(`${siteId}_skin_rivulet`, { width: 1, height: 1 }, this.scene);
       riv.material = this.matSkinRivulet;
       riv.isPickable = false;
       riv.parent = root;
       riv.rotationQuaternion = makeAlignedQuat();
       skinRivuletMaxLen =
-        (opts.isExit ? 0.22 : 0.16) * (0.85 + (opts.isArterial ? 0.35 : 0.08));
-      const width = opts.isExit ? 0.032 : opts.sourceMode === 'slash' ? 0.024 : 0.021;
-      riv.scaling.set(width, 0.024, 1);
-      riv.position.copyFrom(pos.add(downTangent.scale(0.012)));
+        (opts.isExit ? 0.30 : 0.22) * (0.9 + (opts.isArterial ? 0.38 : 0.12));
+      const width = opts.isExit ? 0.044 : opts.sourceMode === 'slash' ? 0.032 : 0.029;
+      riv.scaling.set(width, 0.034, 1);
+      riv.position.copyFrom(pos.add(downTangent.scale(0.017)));
       riv.metadata = {
         anchorPos: pos.clone(),
         downTangent: downTangent.clone(),
@@ -1058,13 +1203,13 @@ export class BloodSimulationSystem {
         bru.position.copyFrom(opts.worldPos.add(n.scale(0.0016 + liftExtra)));
         bru.rotationQuaternion = makeAlignedQuat();
         hematomaMaxScale =
-          (opts.isExit ? 0.105 : 0.072) * Math.min(1.65, 0.8 + opts.momentumFactor * 0.45);
+          (opts.isExit ? 0.115 : 0.078) * Math.min(1.65, 0.8 + opts.momentumFactor * 0.45);
         hematomaIntensity = Math.min(
           1,
-          (opts.heavyBruising ? 0.92 : 0.48) * (0.8 + opts.momentumFactor * 0.22)
+          (opts.heavyBruising ? 0.92 : 0.5) * (0.8 + opts.momentumFactor * 0.22)
         );
-        bru.scaling.set(hematomaMaxScale * 0.35, hematomaMaxScale * 0.35, 1);
-        bru.visibility = 0.22 * hematomaIntensity;
+        bru.scaling.set(hematomaMaxScale * 0.38, hematomaMaxScale * 0.38, 1);
+        bru.visibility = 0.24 * hematomaIntensity;
         hematomaMesh = bru;
         meshes.push(bru);
       }
@@ -1096,7 +1241,7 @@ export class BloodSimulationSystem {
       spurtTimer: 0,
       isEmbedded: opts.isEmbedded,
       withdrawalSurgeRemainingSec: 0,
-      liveDripProgress: opts.sourceMode === 'firearm' ? 0 : opts.isEmbedded ? 0.14 : 0.28,
+      liveDripProgress: opts.sourceMode === 'firearm' ? 0.12 : opts.isEmbedded ? 0.18 : 0.34,
     });
   }
 
@@ -1109,7 +1254,7 @@ export class BloodSimulationSystem {
     isArterial: boolean,
     radiusBase: number
   ): void {
-    const maxDroplets = this.graphicsMode === 'smooth' ? 28 : 64;
+    const maxDroplets = this.graphicsMode === 'smooth' ? 32 : 72;
     const mat = isArterial ? this.matArterialDrop : this.matVenousDrop;
     const dNorm = dir.clone().normalize();
     const ref = Math.abs(dNorm.y) < 0.9 ? new Vector3(0, 1, 0) : new Vector3(1, 0, 0);
@@ -1130,7 +1275,7 @@ export class BloodSimulationSystem {
         .normalize();
 
       const speed = speedBase * (0.45 + Math.random() * 0.85);
-      const r = radiusBase * (0.65 + Math.random() * 0.85);
+      const r = radiusBase * (0.68 + Math.random() * 0.9);
 
       const drop = MeshBuilder.CreateSphere(
         `blood_drop_${Date.now()}_${i}`,
@@ -1146,7 +1291,7 @@ export class BloodSimulationSystem {
         mesh: drop,
         velocity: velDir.scale(speed),
         age: 0,
-        lifetime: 0.45 + Math.random() * 0.5,
+        lifetime: 0.48 + Math.random() * 0.55,
         gravity: 4.4,
         baseScale: 1,
       });
@@ -1162,9 +1307,9 @@ export class BloodSimulationSystem {
         downTangent: Vector3;
         baseWidth: number;
       };
-      const minLen = site.isExit ? 0.032 : 0.022;
+      const minLen = site.isExit ? 0.044 : 0.03;
       const curLen = minLen + (site.skinRivuletMaxLen - minLen) * effectiveT01;
-      const curWidth = meta.baseWidth * (0.72 + 0.55 * effectiveT01);
+      const curWidth = meta.baseWidth * (0.76 + 0.6 * effectiveT01);
       site.skinRivuletMesh.scaling.set(curWidth, curLen, 1);
       site.skinRivuletMesh.position.copyFrom(
         meta.anchorPos.add(meta.downTangent.scale(curLen * 0.46))
@@ -1204,15 +1349,15 @@ export class BloodSimulationSystem {
       }
       d.velocity.y -= d.gravity * dt;
       d.mesh.position.addInPlace(d.velocity.scale(dt));
-      const fade = Math.max(0.15, 1 - d.age / d.lifetime);
-      d.mesh.scaling.set(fade * 0.75, fade * 1.45, fade * 0.75);
+      const fade = Math.max(0.18, 1 - d.age / d.lifetime);
+      d.mesh.scaling.set(fade * 0.78, fade * 1.5, fade * 0.78);
     }
 
     // 2. Update Stab Tamponade / 2.5s Withdrawal Surge on managed ParticleSystems & skin drip streaks
     const timeLapseT01 = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.62);
     const beatsPerSec = Math.max(0.5, currentVitals.hrBpm / 60);
     const beatPhase = (this.pulseClockSec * beatsPerSec) % 1;
-    const systolicPulse = beatPhase < 0.25 ? Math.sin((beatPhase / 0.25) * Math.PI) : 0.06;
+    const systolicPulse = beatPhase < 0.25 ? Math.sin((beatPhase / 0.25) * Math.PI) : 0.08;
 
     for (const psEntry of this.activeParticleSystems) {
       if (psEntry.role === 'stab_drip' || psEntry.role === 'stab_arterial') {
@@ -1222,14 +1367,14 @@ export class BloodSimulationSystem {
         const tamponadeMult = psEntry.isEmbedded ? STAB_TAMPONADE_RATE_MULT : 1.0;
         const surgeMult =
           psEntry.withdrawalSurgeRemainingSec > 0
-            ? 1.0 + 1.65 * (psEntry.withdrawalSurgeRemainingSec / STAB_WITHDRAWAL_SURGE_DURATION_SEC)
+            ? 1.0 + 2.6 * (psEntry.withdrawalSurgeRemainingSec / STAB_WITHDRAWAL_SURGE_DURATION_SEC)
             : 1.0;
 
         if (psEntry.role === 'stab_drip') {
           psEntry.ps.emitRate = Math.round(psEntry.baseEmitRate * tamponadeMult * surgeMult);
         } else {
           // Pulsatile arterial spurt synced to live HR + Tamponade/Surge modulation
-          const bpScale = Math.max(0.25, Math.min(1.25, currentVitals.bpSys / 115));
+          const bpScale = Math.max(0.28, Math.min(1.3, currentVitals.bpSys / 115));
           psEntry.ps.emitRate =
             currentVitals.hrBpm > 10
               ? Math.round(psEntry.baseEmitRate * systolicPulse * bpScale * tamponadeMult * surgeMult)
@@ -1240,21 +1385,22 @@ export class BloodSimulationSystem {
 
     for (const site of this.woundSites) {
       if (!site.root.isEnabled()) continue;
-      if (site.sourceMode === 'stab' || site.sourceMode === 'slash') {
+      if (site.sourceMode === 'stab' || site.sourceMode === 'slash' || site.sourceMode === 'firearm') {
         const tamponadeMult = site.isEmbedded ? STAB_TAMPONADE_RATE_MULT : 1.0;
         let surgeBoost = 1.0;
         if (site.withdrawalSurgeRemainingSec > 0) {
           site.withdrawalSurgeRemainingSec = Math.max(0, site.withdrawalSurgeRemainingSec - dt);
-          surgeBoost = 3.2;
-          // Feed real-time surge blood loss into cumulative vitals & floor blood pool during 2.5s window
-          const surgeMlPerSec = site.isArterial ? 42 : 16;
+          surgeBoost = 4.2;
+          // Feed accelerated real-time surge blood loss into cumulative vitals & floor blood pool during 2.5s window
+          const surgeMlPerSec = site.isArterial ? 65 : 28;
           this.onSurgeBloodLossMl?.(surgeMlPerSec * dt);
         }
-        const maxLive = site.isEmbedded ? 0.42 : 0.88;
+        const maxLive = site.isEmbedded ? 0.45 : 0.94;
         if (site.liveDripProgress < maxLive) {
+          const baseGrowth = site.sourceMode === 'firearm' ? 0.045 : 0.085;
           site.liveDripProgress = Math.min(
             maxLive,
-            site.liveDripProgress + dt * 0.065 * tamponadeMult * surgeBoost
+            site.liveDripProgress + dt * baseGrowth * tamponadeMult * surgeBoost
           );
           this.applyWoundSiteScale(site, timeLapseT01);
         }
@@ -1270,8 +1416,8 @@ export class BloodSimulationSystem {
       const shouldPulse = this.heartPulseAccum >= 1.0;
       if (shouldPulse) {
         this.heartPulseAccum %= 1.0;
-        const bpFactor = Math.max(0.25, Math.min(1.2, currentVitals.bpSys / 115));
-        const maxArterialEmitters = this.graphicsMode === 'smooth' ? 1 : 2;
+        const bpFactor = Math.max(0.28, Math.min(1.25, currentVitals.bpSys / 115));
+        const maxArterialEmitters = this.graphicsMode === 'smooth' ? 1 : 3;
         let emitted = 0;
 
         for (let i = this.woundSites.length - 1; i >= 0 && emitted < maxArterialEmitters; i--) {
@@ -1284,30 +1430,30 @@ export class BloodSimulationSystem {
           const worldOrigin = Vector3.TransformCoordinates(site.worldOriginLocal, worldMat);
           const worldNorm = Vector3.TransformNormal(site.normalLocal, worldMat).normalize();
 
-          const surgeScale = site.withdrawalSurgeRemainingSec > 0 ? 1.45 : 1.0;
-          const jetCount = this.graphicsMode === 'smooth' ? 1 : site.withdrawalSurgeRemainingSec > 0 ? 3 : 2;
+          const surgeScale = site.withdrawalSurgeRemainingSec > 0 ? 1.65 : 1.0;
+          const jetCount = this.graphicsMode === 'smooth' ? 2 : site.withdrawalSurgeRemainingSec > 0 ? 5 : 3;
           this.spawnSpatterBurst(
             worldOrigin.add(worldNorm.scale(0.008)),
             worldNorm.add(new Vector3(0, 0.25, 0)).normalize(),
             jetCount,
-            0.16,
-            (0.75 + 0.95 * bpFactor) * Math.max(0.45, tamponadeMult) * surgeScale,
+            0.18,
+            (0.85 + 1.05 * bpFactor) * Math.max(0.45, tamponadeMult) * surgeScale,
             true,
-            0.0042
+            0.0048
           );
           emitted++;
         }
       }
     }
 
-    // 4. Smooth Ground Blood Pool growth linked directly to cumulative ATLS bloodLossMl
+    // 4. Smooth thick Ground Blood Pool growth linked directly to cumulative ATLS bloodLossMl
     const lossMl = hasVisibleWound ? currentVitals.bloodLossMl : 0;
     const targetScale =
-      lossMl <= 12
+      lossMl <= 5
         ? 0
-        : Math.min(1.0, 0.18 + Math.sqrt(Math.min(2800, lossMl) / 2800) * 0.82);
+        : Math.min(1.0, 0.24 + Math.sqrt(Math.min(2200, lossMl) / 2200) * 0.76);
 
-    const lerpK = Math.min(1, dt * 6.5);
+    const lerpK = Math.min(1, dt * 7.0);
     this.poolCurrentScale += (targetScale - this.poolCurrentScale) * lerpK;
 
     if (this.poolCurrentScale <= 0.015) {

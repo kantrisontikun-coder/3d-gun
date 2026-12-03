@@ -98,7 +98,7 @@ export interface BuiltSlashWeapon {
   readonly root: TransformNode;
   readonly bladeMesh: Mesh;
   readonly meshes: Mesh[];
-  readonly applyBloodStain: (intensity01: number) => void;
+  readonly applyBloodStain: (intensity01: number, contactRatio01?: number) => void;
   readonly dispose: () => void;
 }
 
@@ -111,17 +111,18 @@ function getCachedBladeStainTexture(scene: Scene): DynamicTexture {
   const ctx = tex.getContext();
   ctx.clearRect(0, 0, 128, 128);
   const grad = ctx.createLinearGradient(0, 0, 0, 128);
-  grad.addColorStop(0.0, 'rgba(130, 8, 16, 0.96)');
-  grad.addColorStop(0.35, 'rgba(155, 14, 22, 0.72)');
-  grad.addColorStop(0.68, 'rgba(110, 10, 18, 0.24)');
-  grad.addColorStop(1.0, 'rgba(90, 8, 14, 0.0)');
+  grad.addColorStop(0.0, 'rgba(92, 4, 10, 0.98)');
+  grad.addColorStop(0.32, 'rgba(140, 8, 16, 0.94)');
+  grad.addColorStop(0.65, 'rgba(116, 6, 14, 0.62)');
+  grad.addColorStop(0.88, 'rgba(84, 4, 10, 0.22)');
+  grad.addColorStop(1.0, 'rgba(60, 2, 8, 0.0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 128, 128);
-  ctx.fillStyle = 'rgba(165, 12, 20, 0.55)';
-  for (let i = 0; i < 14; i++) {
-    const x = 8 + ((i * 23) % 112);
-    const h = 24 + ((i * 19) % 58);
-    const rx = 3 + (i % 3);
+  ctx.fillStyle = 'rgba(168, 10, 18, 0.72)';
+  for (let i = 0; i < 16; i++) {
+    const x = 6 + ((i * 21) % 116);
+    const h = 34 + ((i * 19) % 66);
+    const rx = 3 + (i % 4);
     ctx.save();
     ctx.translate(x, h * 0.5);
     ctx.scale(1, (h * 0.5) / rx);
@@ -164,9 +165,15 @@ export function buildSlashWeapon(
   const handleLen = preset.handleLengthCm * unitScale;
 
   const baseSteelAlbedo =
-    preset.id === 'katana' ? new Color3(0.84, 0.87, 0.91)
-      : preset.id === 'hatchet' ? new Color3(0.32, 0.35, 0.39)
-        : new Color3(0.76, 0.8, 0.84);
+    preset.id === 'katana'
+      ? new Color3(0.90, 0.93, 0.97)
+      : preset.id === 'hatchet'
+        ? new Color3(0.48, 0.51, 0.56)
+        : new Color3(0.84, 0.88, 0.92);
+  const baseSteelMetallic =
+    preset.id === 'hatchet' ? 0.72 : preset.id === 'katana' ? 0.84 : 0.80;
+  const baseSteelRoughness =
+    preset.id === 'hatchet' ? 0.28 : preset.id === 'katana' ? 0.18 : 0.22;
 
   let bladeMat: PBRMaterial | StandardMaterial;
   let handleMat: PBRMaterial | StandardMaterial;
@@ -182,31 +189,37 @@ export function buildSlashWeapon(
   } else {
     const bMat = new PBRMaterial(`${prefix}_blade_mat`, scene);
     bMat.albedoColor = baseSteelAlbedo.clone();
-    bMat.metallic = preset.id === 'hatchet' ? 0.72 : 0.9;
-    bMat.roughness = preset.id === 'katana' ? 0.16 : 0.26;
+    bMat.metallic = baseSteelMetallic;
+    bMat.roughness = baseSteelRoughness;
+    bMat.environmentIntensity = 1.35;
+    bMat.directIntensity = 1.25;
+    bMat.specularIntensity = 1.2;
     bMat.backFaceCulling = false;
+    bMat.twoSidedLighting = true;
     bladeMat = bMat;
 
     const hMat = new PBRMaterial(`${prefix}_handle_mat`, scene);
     hMat.albedoColor =
       preset.id === 'box_cutter' ? new Color3(0.92, 0.62, 0.08)
-        : preset.id === 'hatchet' || preset.id === 'meat_cleaver' ? new Color3(0.42, 0.25, 0.13)
-          : preset.id === 'katana' ? new Color3(0.11, 0.12, 0.16)
-            : new Color3(0.15, 0.16, 0.18);
-    hMat.roughness = preset.id === 'box_cutter' ? 0.48 : 0.74;
+        : preset.id === 'hatchet' || preset.id === 'meat_cleaver' ? new Color3(0.46, 0.28, 0.15)
+          : preset.id === 'katana' ? new Color3(0.15, 0.16, 0.22)
+            : new Color3(0.18, 0.19, 0.22);
+    hMat.roughness = preset.id === 'box_cutter' ? 0.46 : 0.68;
     hMat.metallic = 0.05;
     handleMat = hMat;
 
     const grdMat = new PBRMaterial(`${prefix}_guard_mat`, scene);
-    grdMat.albedoColor = preset.id === 'katana' ? new Color3(0.72, 0.56, 0.22) : new Color3(0.24, 0.26, 0.3);
-    grdMat.metallic = 0.82;
-    grdMat.roughness = 0.32;
+    grdMat.albedoColor = preset.id === 'katana' ? new Color3(0.84, 0.68, 0.30) : new Color3(0.46, 0.50, 0.55);
+    grdMat.metallic = 0.78;
+    grdMat.roughness = 0.26;
+    grdMat.environmentIntensity = 1.25;
+    grdMat.twoSidedLighting = true;
     guardMat = grdMat;
   }
 
   let bladeMesh: Mesh;
   let stainOverlayMesh: Mesh | null = null;
-  let stainOverlayMat: StandardMaterial | null = null;
+  let stainOverlayMat: PBRMaterial | null = null;
 
   if (preset.isAxeHead) {
     const headLen = Math.min(bladeLen * 0.36, 0.115);
@@ -342,15 +355,21 @@ export function buildSlashWeapon(
   }
 
   if (stainOverlayMesh) {
-    stainOverlayMat = new StandardMaterial(`${prefix}_blood_overlay_mat`, scene);
-    stainOverlayMat.diffuseTexture = getCachedBladeStainTexture(scene);
-    stainOverlayMat.diffuseTexture.hasAlpha = true;
-    stainOverlayMat.useAlphaFromDiffuseTexture = true;
-    stainOverlayMat.emissiveColor = new Color3(0.18, 0.01, 0.02);
-    stainOverlayMat.specularColor = new Color3(0.45, 0.12, 0.14);
+    stainOverlayMat = new PBRMaterial(`${prefix}_blood_overlay_mat`, scene);
+    stainOverlayMat.albedoTexture = getCachedBladeStainTexture(scene);
+    stainOverlayMat.useAlphaFromAlbedoTexture = true;
+    stainOverlayMat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    stainOverlayMat.albedoColor = new Color3(0.88, 0.05, 0.08);
+    stainOverlayMat.emissiveColor = new Color3(0.14, 0.008, 0.014);
+    stainOverlayMat.metallic = 0.05;
+    stainOverlayMat.roughness = 0.08;
+    stainOverlayMat.clearCoat.isEnabled = true;
+    stainOverlayMat.clearCoat.intensity = 1.0;
+    stainOverlayMat.clearCoat.roughness = 0.04;
     stainOverlayMat.alpha = 0;
     stainOverlayMat.backFaceCulling = false;
-    stainOverlayMat.zOffset = -1;
+    stainOverlayMat.twoSidedLighting = true;
+    stainOverlayMat.zOffset = -1.5;
     stainOverlayMesh.material = stainOverlayMat;
     stainOverlayMesh.isVisible = false;
     markVisual(stainOverlayMesh, root);
@@ -358,24 +377,28 @@ export function buildSlashWeapon(
   }
 
   let disposed = false;
-  const bloodTintColor = new Color3(0.36, 0.03, 0.04);
-  const applyBloodStain = (intensity01: number): void => {
+  const bloodTintColor = new Color3(0.46, 0.025, 0.038);
+  const applyBloodStain = (intensity01: number, contactRatio01 = 0.85): void => {
     if (ghost || disposed) return;
     const c = Math.max(0, Math.min(1, Number.isFinite(intensity01) ? intensity01 : 0));
+    const contactFrac = Math.max(0.2, Math.min(1, Number.isFinite(contactRatio01) ? contactRatio01 : 0.85));
     if (bladeMat instanceof PBRMaterial) {
-      Color3.LerpToRef(baseSteelAlbedo, bloodTintColor, c * 0.42, bladeMat.albedoColor);
-      bladeMat.roughness = Math.max(0.1, (preset.id === 'katana' ? 0.16 : 0.26) - c * 0.1);
+      Color3.LerpToRef(baseSteelAlbedo, bloodTintColor, c * 0.24 * contactFrac, bladeMat.albedoColor);
+      bladeMat.roughness = Math.max(0.14, baseSteelRoughness - c * 0.06);
+      bladeMat.clearCoat.isEnabled = c > 0.12;
+      bladeMat.clearCoat.intensity = c * 0.72;
+      bladeMat.clearCoat.roughness = 0.06;
     }
     if (stainOverlayMesh && !stainOverlayMesh.isDisposed() && stainOverlayMat) {
       stainOverlayMesh.isVisible = c > 0.02;
-      stainOverlayMat.alpha = c * 0.88;
+      stainOverlayMat.alpha = Math.min(0.96, c * 0.95);
     }
   };
 
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
-    if (stainOverlayMat) stainOverlayMat.diffuseTexture = null;
+    if (stainOverlayMat) stainOverlayMat.albedoTexture = null;
     const uniqueMats = new Set<PBRMaterial | StandardMaterial>([bladeMat, handleMat, guardMat]);
     if (stainOverlayMat) uniqueMats.add(stainOverlayMat);
     for (const m of meshes) {
