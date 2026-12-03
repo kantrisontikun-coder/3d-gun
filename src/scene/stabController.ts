@@ -12,6 +12,7 @@ import {
   TransformNode,
   Vector3,
 } from '@babylonjs/core';
+import { meleeAudioEngine } from '../meleeAudioEngine';
 import {
   alignNodeToBladeBasis,
   buildBladeAssembly,
@@ -997,6 +998,9 @@ export class StabController {
     let organsHighlighted = false;
     let withdrawalTriggered = false;
     let completionEmitted = false;
+    let punctureAudioPlayed = false;
+    let arterialAudioPlayed = false;
+    let withdrawAudioPlayed = false;
 
     const placeAtEmbedDepth = (embedDepthWorld: number, lateralJitterWorld = 0) => {
       const hiltPos = computeHiltPosForEmbedDepth(
@@ -1008,7 +1012,11 @@ export class StabController {
       alignNodeToBladeBasis(blade.root, hiltPos, result.basis);
     };
 
-    const emitPunctureOnce = () => {
+    const emitPunctureOnce = (withAudio: boolean) => {
+      if (withAudio && !punctureAudioPlayed) {
+        punctureAudioPlayed = true;
+        meleeAudioEngine.playStabPuncture(result.preset.id, result.actualDepthCm, result.boneStop);
+      }
       if (punctureEmitted) return;
       punctureEmitted = true;
       this.callbacks.onStabPuncture?.({
@@ -1031,7 +1039,14 @@ export class StabController {
       });
     };
 
-    const triggerWithdrawalOnce = () => {
+    const triggerWithdrawalOnce = (withAudio: boolean) => {
+      if (withAudio && !withdrawAudioPlayed) {
+        withdrawAudioPlayed = true;
+        meleeAudioEngine.playBladeWithdraw(result.actualDepthCm);
+        if (result.report.isArterialHit) {
+          meleeAudioEngine.playArterialSpurt(0.88);
+        }
+      }
       if (withdrawalTriggered) return;
       withdrawalTriggered = true;
       wound.isEmbedded = false;
@@ -1043,7 +1058,7 @@ export class StabController {
         entryShown = true;
         if (entryDecal && !entryDecal.isDisposed()) entryDecal.isVisible = true;
       }
-      emitPunctureOnce();
+      emitPunctureOnce(false);
       if (!exitShown && result.isPerforating) {
         exitShown = true;
         emitExitPunctureOnce();
@@ -1057,7 +1072,7 @@ export class StabController {
         this.syncOrganHighlights(result);
       }
       if (this.withdrawAfterImpact) {
-        triggerWithdrawalOnce();
+        triggerWithdrawalOnce(false);
         this.parkWithdrawnBladeForDisplay(wound);
       } else {
         placeAtEmbedDepth(targetVisualEmbedWorld);
@@ -1072,6 +1087,7 @@ export class StabController {
     };
 
     placeAtEmbedDepth(-THRUST_PULLBACK_WORLD);
+    meleeAudioEngine.playSwing(result.preset.id, result.report.thrustForceN * 0.72);
 
     const observer = this.scene.onBeforeRenderObservable.add(() => {
       const dtSec = Math.min(this.scene.getEngine().getDeltaTime() / 1000, 0.05);
@@ -1096,7 +1112,7 @@ export class StabController {
         if (!entryShown && visualDepth >= 0.002) {
           entryShown = true;
           if (entryDecal && !entryDecal.isDisposed()) entryDecal.isVisible = true;
-          emitPunctureOnce();
+          emitPunctureOnce(true);
         }
         if (visualDepth >= 0.002) {
           const liveDepthRatio = Math.max(0.12, Math.min(1, visualDepth / bladeLenWorld));
@@ -1115,7 +1131,7 @@ export class StabController {
       if (!entryShown) {
         entryShown = true;
         if (entryDecal && !entryDecal.isDisposed()) entryDecal.isVisible = true;
-        emitPunctureOnce();
+        emitPunctureOnce(true);
       }
       if (!exitShown && result.isPerforating) {
         exitShown = true;
@@ -1128,6 +1144,10 @@ export class StabController {
       if (!organsHighlighted) {
         organsHighlighted = true;
         this.syncOrganHighlights(result);
+        if (result.report.isArterialHit && !arterialAudioPlayed) {
+          arterialAudioPlayed = true;
+          meleeAudioEngine.playArterialSpurt(0.55);
+        }
       }
 
       // Phase 3: Instant halt + 60 ms damped recoil/vibration on cortical bone arrest
@@ -1147,7 +1167,7 @@ export class StabController {
           placeAtEmbedDepth(targetVisualEmbedWorld);
           return;
         }
-        triggerWithdrawalOnce();
+        triggerWithdrawalOnce(true);
         const wT = postT - holdBeforeWithdraw;
         if (wT < withdrawDuration) {
           const u = wT / withdrawDuration;
@@ -1168,9 +1188,13 @@ export class StabController {
     this.isAnimating = true;
     this.callbacks.onAnimationStateChanged?.(true);
 
-    // Trigger Tamponade release + 2.5s bleeding surge as soon as withdrawal begins
+    // Trigger Tamponade release + 2.5s bleeding surge + suction squelch audio as soon as withdrawal begins
     wound.isEmbedded = false;
     this.callbacks.onStabEmbeddedChanged?.(wound.woundId, false);
+    meleeAudioEngine.playBladeWithdraw(wound.result.actualDepthCm);
+    if (wound.result.report.isArterialHit) {
+      meleeAudioEngine.playArterialSpurt(0.88);
+    }
 
     const bladeLenWorld = wound.result.preset.bladeLengthCm * CM_TO_WORLD;
     const startDepth = Math.min(wound.result.visualEmbedDepthCm, wound.result.preset.bladeLengthCm) * CM_TO_WORLD;

@@ -2,9 +2,11 @@ import {
   AbstractMesh, ArcRotateCamera, Color3, Color4, Curve3, DynamicTexture, Matrix, Mesh, MeshBuilder,
   Observer, ParticleSystem, Quaternion, Ray, Scene, StandardMaterial, TransformNode, Vector3,
 } from '@babylonjs/core';
+import { meleeAudioEngine } from '../meleeAudioEngine';
 import type { BloodSimulationSystem } from './bloodSystem';
 import type { BuiltOrgansRig } from './organBuilder';
 import {
+  type BoneDamageTier,
   computeUnifiedCutDirection, isFiniteVec3, simulateSlash, SLASH_CM_TO_WORLD, SLASH_WORLD_TO_CM,
   type SlashSimulationResult, type SlashTraumaReport,
 } from './slashEngine';
@@ -1302,6 +1304,20 @@ export class SlashController {
     let castOffDisposed = false;
     let postElapsed = 0;
 
+    // Procedural melee audio state & entry bone tier detection
+    const boneTierRank: Record<BoneDamageTier, number> = { none: 0, score: 1, kerf: 2, fracture: 3 };
+    let entryBoneTier: BoneDamageTier = 'none';
+    const entryScanMax = Math.min(result.stepBoneTiers.length - 1, 2);
+    for (let s = 0; s <= entryScanMax; s++) {
+      const t = result.stepBoneTiers[s];
+      if (boneTierRank[t] > boneTierRank[entryBoneTier]) {
+        entryBoneTier = t;
+      }
+    }
+    let slashImpactAudioPlayed = false;
+    let highestBoneRankPlayed = 0;
+    let arterialSpurtAudioPlayed = false;
+
     const sampleVec = (arr: readonly Vector3[], u01: number): Vector3 => {
       const f = Math.max(0, Math.min(1, u01)) * (n - 1);
       const i0 = Math.floor(f), i1 = Math.min(n - 1, i0 + 1);
@@ -1369,6 +1385,9 @@ export class SlashController {
     const endFollowTip = result.arcPoints[n - 1].add(result.tangents[n - 1].scale(0.09)).subtract(result.cutDir.scale(0.13));
     alignSlashWeaponHiltAnchored(weapon.root, startLeadTip, result.cutDir, result.tangents[0], bladeLenW);
 
+    // Weapon-specific swing whoosh right as the slash motion begins
+    meleeAudioEngine.playSwing(result.preset.id, result.report.swingForceN);
+
     const observer = this.scene.onBeforeRenderObservable.add(() => {
       const dt = Math.min(this.scene.getEngine().getDeltaTime() / 1000, 0.05);
       clock += dt;
@@ -1383,6 +1402,10 @@ export class SlashController {
         if (blood.arterialSpurt) {
           const spurtStep = result.majorVesselStepIndex >= 0 ? result.majorVesselStepIndex : Math.floor(n * 0.45);
           if (revealedMax >= spurtStep) {
+            if (!arterialSpurtAudioPlayed) {
+              arterialSpurtAudioPlayed = true;
+              meleeAudioEngine.playArterialSpurt(0.8);
+            }
             const beat = (clock * 1.35) % 1;
             blood.arterialSpurt.emitRate = Math.round((beat < 0.25 ? Math.sin((beat / 0.25) * Math.PI) : 0.08) * 155);
           }
@@ -1395,7 +1418,20 @@ export class SlashController {
         const tip = Vector3.Lerp(startLeadTip, result.bottomPoints[0], u * u);
         alignSlashWeaponHiltAnchored(weapon.root, tip, result.cutDir, result.tangents[0], bladeLenW);
         pushTrail(tip, result.tangents[0]);
-        if (u >= 1) { phase = 'cut'; phaseTime = 0; }
+        if (u >= 1) {
+          phase = 'cut';
+          phaseTime = 0;
+          if (!slashImpactAudioPlayed) {
+            slashImpactAudioPlayed = true;
+            highestBoneRankPlayed = boneTierRank[entryBoneTier];
+            meleeAudioEngine.playSlashImpact(
+              result.preset.id,
+              result.maxDepthCm,
+              result.report.swingForceN,
+              entryBoneTier
+            );
+          }
+        }
         return;
       }
 
@@ -1410,7 +1446,12 @@ export class SlashController {
         cutProgress = Math.min(1, phaseTime / cutDur);
         const curStep = Math.min(n - 1, Math.floor(cutProgress * (n - 1)));
         for (let s = lastCheckedStep + 1; s <= curStep; s++) {
-          if (result.stepBoneTiers[s] === 'kerf' || result.stepBoneTiers[s] === 'fracture') { hitStopRem = 0.05; break; }
+          const tier = result.stepBoneTiers[s];
+          if (tier !== 'none' && boneTierRank[tier] > highestBoneRankPlayed) {
+            highestBoneRankPlayed = boneTierRank[tier];
+            meleeAudioEngine.playBoneImpact(tier, result.report.swingForceN);
+          }
+          if (tier === 'kerf' || tier === 'fracture') { hitStopRem = 0.05; break; }
         }
         lastCheckedStep = curStep;
 

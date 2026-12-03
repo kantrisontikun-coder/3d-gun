@@ -23,6 +23,7 @@ import {
 import { getDefaultAmmoForWeapon, resolveWeaponSpec } from '../data/ammoTypes';
 import { WEAPONS } from '../data/weapons';
 import { CumulativeVitalsSimulator } from '../medical/vitalsSimulator';
+import { type MeleeAudioEngine, meleeAudioEngine } from '../meleeAudioEngine';
 import { OrganPhysicsController } from '../organPhysics';
 import type {
   AmmoTypeId,
@@ -148,6 +149,7 @@ export class BallisticsSceneManager {
   public readonly camera: ArcRotateCamera;
   public readonly glowLayer: GlowLayer;
   public readonly audio: GunshotAudioSynth;
+  public readonly meleeAudio: MeleeAudioEngine;
   public readonly vitals: CumulativeVitalsSimulator;
   public readonly traumaRegistry: TraumaRegistry;
   public readonly subjectRig: TransformNode;
@@ -242,6 +244,7 @@ export class BallisticsSceneManager {
     }
     this.calibration = loadStoredCalibration(this.activeCharacterId);
     this.audio = new GunshotAudioSynth();
+    this.meleeAudio = meleeAudioEngine;
     this.vitals = new CumulativeVitalsSimulator();
     this.traumaRegistry = new TraumaRegistry();
 
