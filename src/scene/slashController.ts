@@ -22,6 +22,13 @@ import {
 import {
   buildSlashWeapon, getSlashWeaponPreset, type BuiltSlashWeapon, type SlashWeaponId, type SlashWeaponPreset,
 } from './slashWeapons';
+import type { ReplayScrubberState, SlowMoSpeed } from '../types';
+import {
+  getMeleePhaseLabel,
+  MELEE_REPLAY_DURATIONS_SEC,
+  SLASH_REPLAY_PHASES,
+  type SlashReplaySnapshot,
+} from './meleeReplayTypes';
 import type { CommittedOrganDamage, TraumaRegistry } from './traumaRegistry';
 
 export type QuickArcOrientation = 'horizontal' | 'diag_down' | 'diag_up';
@@ -62,6 +69,7 @@ export interface SlashControllerCallbacks {
   readonly onAnimationStateChanged?: (isAnimating: boolean) => void;
   readonly onAutoXRayRequest?: () => void;
   readonly onMessage?: (msg: string) => void;
+  readonly onReplayStateChanged?: (state: ReplayScrubberState) => void;
 }
 
 interface PendingSeverPlan {
@@ -290,6 +298,24 @@ function alignSlashWeaponHiltAnchored(
   );
 }
 
+/** Zero-allocation linear interpolation across an array of recorded arc/tangent samples */
+function sampleVecToRef(arr: readonly Vector3[], u01: number, out: Vector3): Vector3 {
+  const n = arr.length;
+  if (n === 0) {
+    out.set(0, 0, 0);
+    return out;
+  }
+  if (n === 1) {
+    out.copyFrom(arr[0]);
+    return out;
+  }
+  const f = Math.max(0, Math.min(1, u01)) * (n - 1);
+  const i0 = Math.min(n - 2, Math.floor(f));
+  const t = f - i0;
+  Vector3.LerpToRef(arr[i0], arr[i0 + 1], t, out);
+  return out;
+}
+
 /**
  * Independent committed slash wound container.
  * Persists surface wound ribbon, X-Ray curved slice plane, bone kerf/fracture markers,
@@ -473,6 +499,30 @@ export class SlashController {
   private readonly committedWounds: CommittedSlashWound[] = [];
   private latestCommitted: CommittedSlashWound | null = null;
 
+  // Pure visual/kinematic slow-motion replay state (single reusable non-pickable weapon, zero per-frame allocations)
+  private replaySnapshot: SlashReplaySnapshot | null = null;
+  private replayWeapon: BuiltSlashWeapon | null = null;
+  private replayWeaponPresetId: SlashWeaponId | null = null;
+  private replayWeaponVisible = false;
+  private replayStainApplied = false;
+  private replayProgress = 0;
+  private replayPlaying = false;
+  private replaySpeed: SlowMoSpeed = 'ultra';
+  private replayObserver: Observer<Scene> | null = null;
+  private readonly replayScratchTip = new Vector3();
+  private readonly replayScratchTan = new Vector3();
+  private readonly replayScratchCutDir = new Vector3();
+  private readonly replayScratchTanNorm = new Vector3();
+  private readonly replayScratchBladeFwd = new Vector3();
+  private readonly replayScratchOutward = new Vector3();
+  private readonly replayScratchYSpine = new Vector3();
+  private readonly replayScratchXThick = new Vector3();
+  private readonly replayScratchOrthoY = new Vector3();
+  private readonly replayScratchHiltPos = new Vector3();
+  private readonly replayScratchUpAxis = new Vector3(0, 1, 0);
+  private readonly replayScratchRightAxis = new Vector3(1, 0, 0);
+  private readonly replayScratchRotMat = Matrix.Identity();
+
   private isDrawingStroke = false;
   private drawPointerId: number | null = null;
   private lastDrawScreenX = 0;
@@ -650,6 +700,8 @@ export class SlashController {
       if (this.isAnimating && this.latestCommitted) {
         this.latestCommitted.finalizeImmediately();
       }
+      // Cleanly stop replay, hide reusable replay weapon, clear snapshot & reset playback bar
+      this.clearReplayState();
       // Clear ONLY transient preview arc & ghost weapon; ALL committed slash wounds & blood PERSIST!
       this.rawArc = [];
       this.rawCameraViewDir = null;
@@ -662,6 +714,9 @@ export class SlashController {
 
   setDrawMode(enabled: boolean): void {
     if (!this.enabled || (this.isAnimating && enabled)) return;
+    if (enabled) {
+      this.pauseAndHideReplayWeapon();
+    }
     this.drawMode = enabled;
     if (enabled) this.lockCameraForDraw();
     else this.restoreCameraControlFailSafe();
@@ -709,6 +764,7 @@ export class SlashController {
   setQuickArcOrientation(orientation: QuickArcOrientation): void {
     this.activeQuickArc = orientation;
     if (this.enabled && !this.isAnimating) {
+      this.pauseAndHideReplayWeapon();
       if (this.quickArcAnchor) {
         this.projectQuickArcFromAnchor(this.quickArcAnchor.point, this.quickArcAnchor.viewDir, orientation);
       } else {
@@ -772,8 +828,331 @@ export class SlashController {
     this.emitState();
   }
 
+  // --- Pure Visual/Kinematic Slow-Motion Replay & Timeline Scrubbing ---
+
+  getReplayScrubberState(): ReplayScrubberState {
+    if (!this.replaySnapshot) {
+      return {
+        hasShot: false,
+        progress: 0,
+        playing: false,
+        speed: this.replaySpeed,
+        phaseLabelTh: 'พร้อมจำลอง',
+      };
+    }
+    return {
+      hasShot: true,
+      progress: this.replayProgress,
+      playing: this.replayPlaying,
+      speed: this.replaySpeed,
+      phaseLabelTh: getMeleePhaseLabel(this.replaySnapshot.phases, this.replayProgress),
+    };
+  }
+
+  private emitReplayState(): void {
+    this.callbacks.onReplayStateChanged?.(this.getReplayScrubberState());
+  }
+
+  setReplaySpeed(speed: SlowMoSpeed): void {
+    this.replaySpeed = speed;
+    this.emitReplayState();
+  }
+
+  getReplaySpeed(): SlowMoSpeed {
+    return this.replaySpeed;
+  }
+
+  setReplayProgress(u01: number): void {
+    if (!this.replaySnapshot || this.isAnimating) return;
+    this.dismissLivePostSwingVisualsIfAny();
+    this.stopReplayObserver();
+    this.replayPlaying = false;
+    this.replayProgress = Math.max(0, Math.min(1, Number.isFinite(u01) ? u01 : 0));
+    if (this.replayProgress >= 0.999) {
+      this.setReplayWeaponVisible(false);
+    } else {
+      this.applySlashReplayAtProgress(this.replayProgress);
+    }
+    this.emitReplayState();
+  }
+
+  setReplayPlaying(playing: boolean): void {
+    if (!this.replaySnapshot || this.isAnimating) return;
+    if (!playing) {
+      this.stopReplayObserver();
+      this.replayPlaying = false;
+      if (this.replayProgress >= 0.999) {
+        this.setReplayWeaponVisible(false);
+      }
+      this.emitReplayState();
+      return;
+    }
+    this.dismissLivePostSwingVisualsIfAny();
+    if (this.replayProgress >= 0.995) {
+      this.replayProgress = 0;
+    }
+    this.replayPlaying = true;
+    this.applySlashReplayAtProgress(this.replayProgress);
+    this.startReplayObserver();
+    this.emitReplayState();
+  }
+
+  replayLastSlash(): boolean {
+    if (!this.replaySnapshot || this.isAnimating) return false;
+    this.dismissLivePostSwingVisualsIfAny();
+    this.stopReplayObserver();
+    this.replayProgress = 0;
+    this.replayPlaying = true;
+    this.applySlashReplayAtProgress(0);
+    this.startReplayObserver();
+    this.emitReplayState();
+    return true;
+  }
+
+  private pauseAndHideReplayWeapon(): void {
+    if (!this.replayPlaying && !this.replayWeaponVisible) return;
+    this.stopReplayObserver();
+    this.replayPlaying = false;
+    this.setReplayWeaponVisible(false);
+    if (this.replaySnapshot) {
+      this.emitReplayState();
+    }
+  }
+
+  clearReplayState(): void {
+    this.stopReplayObserver();
+    this.replaySnapshot = null;
+    this.replayProgress = 0;
+    this.replayPlaying = false;
+    this.replayStainApplied = false;
+    this.setReplayWeaponVisible(false);
+    this.emitReplayState();
+  }
+
+  /** Cleanly finishes any 1.25s post-swing trail fade on latestCommitted so live & replay weapons never overlap */
+  private dismissLivePostSwingVisualsIfAny(): void {
+    if (!this.isAnimating && this.latestCommitted) {
+      this.latestCommitted.finalizeImmediately();
+    }
+  }
+
+  private ensureReplayWeapon(weaponId: SlashWeaponId): BuiltSlashWeapon {
+    if (
+      this.replayWeapon &&
+      this.replayWeaponPresetId === weaponId &&
+      !this.replayWeapon.root.isDisposed()
+    ) {
+      return this.replayWeapon;
+    }
+    this.disposeReplayWeapon();
+    const preset = getSlashWeaponPreset(weaponId);
+    const built = buildSlashWeapon(preset, this.scene, SLASH_CM_TO_WORLD, {
+      ghost: false,
+      namePrefix: `slash_replay_${weaponId}`,
+    });
+    if (this.subjectRig) {
+      built.root.parent = this.subjectRig;
+    }
+    // Guarantee every mesh on the reusable replay weapon is strictly non-pickable
+    for (const m of built.meshes) {
+      m.isPickable = false;
+    }
+    for (const m of built.root.getChildMeshes(false)) {
+      m.isPickable = false;
+    }
+    built.root.setEnabled(false);
+    this.replayWeapon = built;
+    this.replayWeaponPresetId = weaponId;
+    this.replayWeaponVisible = false;
+    this.replayStainApplied = false;
+    return built;
+  }
+
+  private setReplayWeaponVisible(visible: boolean): void {
+    this.replayWeaponVisible = visible;
+    if (!this.replayWeapon || this.replayWeapon.root.isDisposed()) return;
+    this.replayWeapon.root.setEnabled(visible);
+  }
+
+  private disposeReplayWeapon(): void {
+    if (this.replayWeapon) {
+      this.replayWeapon.dispose();
+      this.replayWeapon = null;
+    }
+    this.replayWeaponPresetId = null;
+    this.replayWeaponVisible = false;
+    this.replayStainApplied = false;
+  }
+
+  private stopReplayObserver(): void {
+    if (this.replayObserver) {
+      this.scene.onBeforeRenderObservable.remove(this.replayObserver);
+      this.replayObserver = null;
+    }
+  }
+
+  private startReplayObserver(): void {
+    this.stopReplayObserver();
+    this.replayObserver = this.scene.onBeforeRenderObservable.add(() => {
+      if (!this.replayPlaying || !this.replaySnapshot) {
+        this.stopReplayObserver();
+        this.replayPlaying = false;
+        this.setReplayWeaponVisible(false);
+        return;
+      }
+      const dtSec = Math.min(this.scene.getEngine().getDeltaTime() / 1000, 0.05);
+      const durSec = MELEE_REPLAY_DURATIONS_SEC[this.replaySpeed];
+      this.replayProgress = Math.min(1, this.replayProgress + dtSec / durSec);
+      this.applySlashReplayAtProgress(this.replayProgress);
+      if (this.replayProgress >= 1) {
+        this.replayPlaying = false;
+        this.stopReplayObserver();
+        // Hide reusable replay weapon cleanly once playback finishes and returns to idle
+        this.setReplayWeaponVisible(false);
+      }
+      this.emitReplayState();
+    });
+  }
+
+  private activateReplaySnapshot(snapshot: SlashReplaySnapshot): void {
+    this.stopReplayObserver();
+    this.replaySnapshot = snapshot;
+    this.replayProgress = 1;
+    this.replayPlaying = false;
+    this.replayStainApplied = false;
+    this.setReplayWeaponVisible(false);
+    this.emitReplayState();
+  }
+
+  /**
+   * Zero-allocation weapon alignment preserving exact blade pitch (`cutDir` baked with `bladePitchRad`),
+   * draw-cut angle, and hilt-anchored placement outside the body.
+   */
+  private alignReplayWeaponZeroAlloc(
+    root: TransformNode,
+    contactTipPoint: Vector3,
+    cutDir: Vector3,
+    tangent: Vector3,
+    bladeLengthWorld: number
+  ): void {
+    if (!isFiniteVec3(contactTipPoint) || !isFiniteVec3(cutDir) || !isFiniteVec3(tangent)) return;
+    const c = this.replayScratchCutDir.copyFrom(cutDir);
+    if (c.lengthSquared() < 1e-8) return;
+    c.normalize();
+
+    const t = this.replayScratchTanNorm.copyFrom(tangent);
+    if (t.lengthSquared() < 1e-8) return;
+    t.normalize();
+
+    const cosDraw = Math.cos(SLASH_DRAW_ANGLE_RAD);
+    const sinDraw = Math.sin(SLASH_DRAW_ANGLE_RAD);
+    const bladeForward = this.replayScratchBladeFwd.set(
+      t.x * cosDraw + c.x * sinDraw,
+      t.y * cosDraw + c.y * sinDraw,
+      t.z * cosDraw + c.z * sinDraw
+    );
+    if (bladeForward.lengthSquared() < 1e-6) return;
+    bladeForward.normalize();
+
+    const outward = this.replayScratchOutward.set(-c.x, -c.y, -c.z);
+    const dotOutFwd = Vector3.Dot(outward, bladeForward);
+    const ySpine = this.replayScratchYSpine.set(
+      outward.x - bladeForward.x * dotOutFwd,
+      outward.y - bladeForward.y * dotOutFwd,
+      outward.z - bladeForward.z * dotOutFwd
+    );
+    if (ySpine.lengthSquared() < 1e-6) {
+      const upRef = Math.abs(bladeForward.y) > 0.95 ? this.replayScratchRightAxis : this.replayScratchUpAxis;
+      Vector3.CrossToRef(upRef, bladeForward, ySpine);
+    }
+    ySpine.normalize();
+
+    const xThick = this.replayScratchXThick;
+    Vector3.CrossToRef(ySpine, bladeForward, xThick);
+    if (xThick.lengthSquared() < 1e-6) return;
+    xThick.normalize();
+
+    const orthoY = this.replayScratchOrthoY;
+    Vector3.CrossToRef(bladeForward, xThick, orthoY);
+    orthoY.normalize();
+
+    Matrix.FromXYZAxesToRef(xThick, orthoY, bladeForward, this.replayScratchRotMat);
+    if (!root.rotationQuaternion) {
+      root.rotationQuaternion = new Quaternion();
+    }
+    Quaternion.FromRotationMatrixToRef(this.replayScratchRotMat, root.rotationQuaternion);
+
+    this.replayScratchHiltPos.set(
+      contactTipPoint.x - bladeForward.x * bladeLengthWorld,
+      contactTipPoint.y - bladeForward.y * bladeLengthWorld,
+      contactTipPoint.z - bladeForward.z * bladeLengthWorld
+    );
+    root.position.copyFrom(this.replayScratchHiltPos);
+  }
+
+  /**
+   * Pure kinematic slash replay driven solely by normalized progress t in [0, 1]:
+   * - 0.00–0.25: Wind-up
+   * - 0.25–0.75: Curved sweep across exact recorded cut path & blade pitch (dismemberment-safe)
+   * - 0.75–1.00: Follow-through
+   */
+  private applySlashReplayAtProgress(progress01: number): void {
+    const snap = this.replaySnapshot;
+    if (!snap || snap.bottomPoints.length < 2 || snap.tangents.length < 2) return;
+
+    const weapon = this.ensureReplayWeapon(snap.weaponId);
+    if (!this.replayWeaponVisible) {
+      this.setReplayWeaponVisible(true);
+    }
+
+    const shouldStain = progress01 >= 0.25;
+    if (shouldStain !== this.replayStainApplied) {
+      this.replayStainApplied = shouldStain;
+      weapon.applyBloodStain(shouldStain ? snap.stainIntensity : 0, snap.stainContactRatio);
+    }
+
+    const n = snap.bottomPoints.length;
+    if (progress01 < 0.25) {
+      const u = progress01 / 0.25;
+      Vector3.LerpToRef(snap.startLeadTip, snap.bottomPoints[0], u * u, this.replayScratchTip);
+      this.alignReplayWeaponZeroAlloc(
+        weapon.root,
+        this.replayScratchTip,
+        snap.cutDir,
+        snap.tangents[0],
+        snap.bladeLengthWorld
+      );
+    } else if (progress01 < 0.75) {
+      const u = (progress01 - 0.25) / 0.5;
+      sampleVecToRef(snap.bottomPoints, u, this.replayScratchTip);
+      sampleVecToRef(snap.tangents, u, this.replayScratchTan);
+      if (this.replayScratchTan.lengthSquared() > 1e-8) {
+        this.replayScratchTan.normalize();
+      }
+      this.alignReplayWeaponZeroAlloc(
+        weapon.root,
+        this.replayScratchTip,
+        snap.cutDir,
+        this.replayScratchTan,
+        snap.bladeLengthWorld
+      );
+    } else {
+      const u = (progress01 - 0.75) / 0.25;
+      const eased = 1 - Math.pow(1 - u, 2.2);
+      Vector3.LerpToRef(snap.bottomPoints[n - 1], snap.endFollowTip, eased, this.replayScratchTip);
+      this.alignReplayWeaponZeroAlloc(
+        weapon.root,
+        this.replayScratchTip,
+        snap.cutDir,
+        snap.tangents[n - 1],
+        snap.bladeLengthWorld
+      );
+    }
+  }
+
   /** Full reset invoked ONLY by explicit Reset button or character swap */
   resetSession(): void {
+    this.clearReplayState();
     this.drawMode = false;
     this.restoreCameraControlFailSafe();
     this.isAnimating = false;
@@ -808,6 +1187,7 @@ export class SlashController {
     window.removeEventListener('pointerup', this.onPointerUpBound);
     window.removeEventListener('pointercancel', this.onPointerCancelBound);
     this.resetSession();
+    this.disposeReplayWeapon();
     if (!this.previewRoot.isDisposed()) this.previewRoot.dispose(false, false);
   }
 
@@ -1034,6 +1414,7 @@ export class SlashController {
   }
 
   private buildPreviewVisuals(arc: ResampledArc, preset: SlashWeaponPreset): void {
+    this.pauseAndHideReplayWeapon();
     this.clearPreviewVisualsOnly();
 
     const lifted = arc.points.map((p, i) => p.add(arc.normals[i].scale(0.0038)));
@@ -1140,6 +1521,8 @@ export class SlashController {
 
   executeSlash(): SlashTraumaReport | null {
     if (!this.enabled || this.isAnimating || !this.resampledArc || !this.rawCameraViewDir) return null;
+    // Stop any previous slow-mo replay, hide replay weapon, and reset playback bar on new attack
+    this.clearReplayState();
     const arc = this.resampledArc;
     const viewDir = this.rawCameraViewDir.clone();
     const preset = getSlashWeaponPreset(this.presetId);
@@ -1649,9 +2032,31 @@ export class SlashController {
       }
     };
 
+    const startLeadTip = result.arcPoints[0].subtract(result.tangents[0].scale(0.08)).subtract(result.cutDir.scale(0.11));
+    const endFollowTip = result.arcPoints[n - 1].add(result.tangents[n - 1].scale(0.09)).subtract(result.cutDir.scale(0.13));
+    let recordedSnapshot: SlashReplaySnapshot | null = null;
+    let replayActivated = false;
+
     const emitCommittedOnce = () => {
       if (committedEmitted) return;
       committedEmitted = true;
+      recordedSnapshot = {
+        kind: 'slash',
+        woundId: committed.woundId,
+        weaponId: result.preset.id,
+        bladeLengthWorld: bladeLenW,
+        bladePitchRad: (result.report.bladePitchDeg * Math.PI) / 180,
+        cutDir: result.cutDir.clone(),
+        startLeadTip: startLeadTip.clone(),
+        endFollowTip: endFollowTip.clone(),
+        arcPoints: result.arcPoints.map((p) => p.clone()),
+        bottomPoints: result.bottomPoints.map((p) => p.clone()),
+        tangents: result.tangents.map((t) => t.clone()),
+        stainIntensity: stainMax,
+        stainContactRatio: contactRatio,
+        severed: Boolean(executedSeverResult),
+        phases: SLASH_REPLAY_PHASES,
+      };
       if (this.traumaRegistry && this.organsRig) {
         this.traumaRegistry.syncAllOrganHighlights(this.organsRig);
       } else if (this.organsRig) {
@@ -1694,6 +2099,10 @@ export class SlashController {
       this.isAnimating = false;
       this.callbacks.onAnimationStateChanged?.(false);
       this.emitState();
+      if (this.enabled && !replayActivated && recordedSnapshot) {
+        replayActivated = true;
+        this.activateReplaySnapshot(recordedSnapshot);
+      }
       if (!completionEmitted) {
         completionEmitted = true;
         this.callbacks.onSlashCompleted?.(result.report);
@@ -1707,8 +2116,6 @@ export class SlashController {
       }
     };
 
-    const startLeadTip = result.arcPoints[0].subtract(result.tangents[0].scale(0.08)).subtract(result.cutDir.scale(0.11));
-    const endFollowTip = result.arcPoints[n - 1].add(result.tangents[n - 1].scale(0.09)).subtract(result.cutDir.scale(0.13));
     alignSlashWeaponHiltAnchored(weapon.root, startLeadTip, result.cutDir, result.tangents[0], bladeLenW);
 
     // Weapon-specific swing whoosh right as the slash motion begins
@@ -1842,6 +2249,10 @@ export class SlashController {
             this.isAnimating = false;
             this.callbacks.onAnimationStateChanged?.(false);
             this.emitState();
+            if (this.enabled && !replayActivated && recordedSnapshot) {
+              replayActivated = true;
+              this.activateReplaySnapshot(recordedSnapshot);
+            }
             this.callbacks.onSlashCompleted?.(result.report);
           }
         }

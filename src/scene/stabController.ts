@@ -34,6 +34,13 @@ import {
   type StabSimulationResult,
   type StabTraumaReport,
 } from './stabEngine';
+import type { ReplayScrubberState, SlowMoSpeed } from '../types';
+import {
+  getMeleePhaseLabel,
+  MELEE_REPLAY_DURATIONS_SEC,
+  STAB_REPLAY_PHASES,
+  type StabReplaySnapshot,
+} from './meleeReplayTypes';
 import type { CommittedOrganDamage, TraumaRegistry } from './traumaRegistry';
 
 export type StabAimDirectionMode = 'camera' | 'normal';
@@ -61,6 +68,7 @@ export interface StabControllerCallbacks {
   readonly onStabCompleted?: (report: StabTraumaReport) => void;
   readonly onAnimationStateChanged?: (isAnimating: boolean) => void;
   readonly onAutoXRayRequest?: () => void;
+  readonly onReplayStateChanged?: (state: ReplayScrubberState) => void;
 }
 
 /** Max pointer travel (px) for a mobile/desktop tap to place the stab aim target */
@@ -167,6 +175,10 @@ class CommittedStabWound {
     }
   }
 
+  isDisposed(): boolean {
+    return this.disposed;
+  }
+
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -216,6 +228,16 @@ export class StabController {
   private readonly committedWounds: CommittedStabWound[] = [];
   private latestCommitted: CommittedStabWound | null = null;
   private latestWithdrawnDisplayWound: CommittedStabWound | null = null;
+
+  // Pure visual/kinematic slow-motion replay state (never re-runs trauma, blood, or audio)
+  private replaySnapshot: StabReplaySnapshot | null = null;
+  private replayWound: CommittedStabWound | null = null;
+  private replayProgress = 0;
+  private replayPlaying = false;
+  private replaySpeed: SlowMoSpeed = 'ultra';
+  private replayObserver: Observer<Scene> | null = null;
+  private readonly replayScratchPos = new Vector3();
+  private readonly replayScratchRotMat = Matrix.Identity();
 
   // Mobile Tap vs. Drag & Multi-Touch pointer state
   private readonly activePointers = new Map<number, { x: number; y: number }>();
@@ -300,6 +322,8 @@ export class StabController {
       if (this.isAnimating && this.latestCommitted) {
         this.latestCommitted.finalizeImmediately();
       }
+      // Cleanly stop replay, restore blade to committed pose, clear snapshot & reset playback bar
+      this.clearReplayState(true);
       // Clear ONLY transient aim target and ghost blade; committed stab wounds & embedded blades PERSIST
       this.currentAimTarget = null;
       this.clearPreviewOnly();
@@ -385,6 +409,17 @@ export class StabController {
       return;
     }
 
+    if (this.replaySnapshot && (this.replayPlaying || this.replayProgress < 0.999)) {
+      this.stopReplayObserver();
+      this.replayPlaying = false;
+      this.replayProgress = 1;
+      if (this.replayWound && !this.replayWound.isDisposed()) {
+        const ch = this.replayWound.woundChannel;
+        if (ch && !ch.isDisposed()) ch.scaling.z = 1;
+      }
+      this.emitReplayState();
+    }
+
     const wound = this.latestCommitted;
     if (withdraw && wound.isEmbedded) {
       this.animateWithdrawOnly(wound);
@@ -420,8 +455,240 @@ export class StabController {
     return this.latestCommitted?.result.report ?? null;
   }
 
+  // --- Pure Visual/Kinematic Slow-Motion Replay & Timeline Scrubbing ---
+
+  getReplayScrubberState(): ReplayScrubberState {
+    if (!this.replaySnapshot || !this.replayWound || this.replayWound.isDisposed()) {
+      return {
+        hasShot: false,
+        progress: 0,
+        playing: false,
+        speed: this.replaySpeed,
+        phaseLabelTh: 'พร้อมจำลอง',
+      };
+    }
+    return {
+      hasShot: true,
+      progress: this.replayProgress,
+      playing: this.replayPlaying,
+      speed: this.replaySpeed,
+      phaseLabelTh: getMeleePhaseLabel(this.replaySnapshot.phases, this.replayProgress),
+    };
+  }
+
+  private emitReplayState(): void {
+    this.callbacks.onReplayStateChanged?.(this.getReplayScrubberState());
+  }
+
+  setReplaySpeed(speed: SlowMoSpeed): void {
+    this.replaySpeed = speed;
+    this.emitReplayState();
+  }
+
+  getReplaySpeed(): SlowMoSpeed {
+    return this.replaySpeed;
+  }
+
+  setReplayProgress(u01: number): void {
+    if (!this.replaySnapshot || !this.replayWound || this.replayWound.isDisposed() || this.isAnimating) {
+      return;
+    }
+    this.stopReplayObserver();
+    this.replayPlaying = false;
+    this.replayProgress = Math.max(0, Math.min(1, Number.isFinite(u01) ? u01 : 0));
+    this.applyStabReplayAtProgress(this.replayProgress);
+    this.emitReplayState();
+  }
+
+  setReplayPlaying(playing: boolean): void {
+    if (!this.replaySnapshot || !this.replayWound || this.replayWound.isDisposed() || this.isAnimating) {
+      return;
+    }
+    if (!playing) {
+      this.stopReplayObserver();
+      this.replayPlaying = false;
+      this.emitReplayState();
+      return;
+    }
+    if (this.replayProgress >= 0.995) {
+      this.replayProgress = 0;
+      this.applyStabReplayAtProgress(0);
+    }
+    this.replayPlaying = true;
+    this.startReplayObserver();
+    this.emitReplayState();
+  }
+
+  replayLastStab(): boolean {
+    if (!this.replaySnapshot || !this.replayWound || this.replayWound.isDisposed() || this.isAnimating) {
+      return false;
+    }
+    this.stopReplayObserver();
+    this.replayProgress = 0;
+    this.replayPlaying = true;
+    this.applyStabReplayAtProgress(0);
+    this.startReplayObserver();
+    this.emitReplayState();
+    return true;
+  }
+
+  clearReplayState(restoreFinalPose: boolean): void {
+    this.stopReplayObserver();
+    const prevSnap = this.replaySnapshot;
+    const prevWound = this.replayWound;
+    this.replaySnapshot = null;
+    this.replayWound = null;
+    this.replayProgress = 0;
+    this.replayPlaying = false;
+
+    if (restoreFinalPose && prevSnap && prevWound && !prevWound.isDisposed()) {
+      const ch = prevWound.woundChannel;
+      if (ch && !ch.isDisposed()) {
+        ch.scaling.z = 1;
+      }
+      if (prevWound.isEmbedded) {
+        prevWound.blade.setVisible(true);
+        this.applyBladeTransformZeroAlloc(
+          prevWound.blade.root,
+          prevSnap,
+          prevSnap.clampedEmbedDepthWorld
+        );
+      } else if (this.latestWithdrawnDisplayWound === prevWound) {
+        this.parkWithdrawnBladeForDisplay(prevWound);
+      } else {
+        prevWound.blade.setVisible(false);
+      }
+    }
+
+    this.emitReplayState();
+  }
+
+  private stopReplayObserver(): void {
+    if (this.replayObserver) {
+      this.scene.onBeforeRenderObservable.remove(this.replayObserver);
+      this.replayObserver = null;
+    }
+  }
+
+  private startReplayObserver(): void {
+    this.stopReplayObserver();
+    this.replayObserver = this.scene.onBeforeRenderObservable.add(() => {
+      if (!this.replayPlaying || !this.replaySnapshot || !this.replayWound || this.replayWound.isDisposed()) {
+        this.stopReplayObserver();
+        this.replayPlaying = false;
+        return;
+      }
+      const dtSec = Math.min(this.scene.getEngine().getDeltaTime() / 1000, 0.05);
+      const durSec = MELEE_REPLAY_DURATIONS_SEC[this.replaySpeed];
+      this.replayProgress = Math.min(1, this.replayProgress + dtSec / durSec);
+      this.applyStabReplayAtProgress(this.replayProgress);
+      if (this.replayProgress >= 1) {
+        this.replayPlaying = false;
+        this.stopReplayObserver();
+      }
+      this.emitReplayState();
+    });
+  }
+
+  private recordReplaySnapshot(
+    wound: CommittedStabWound,
+    bladeLenWorld: number,
+    targetVisualEmbedWorld: number
+  ): StabReplaySnapshot {
+    const basis = wound.result.basis;
+    Matrix.FromXYZAxesToRef(
+      basis.widthAxis,
+      basis.thicknessAxis,
+      basis.forward,
+      this.replayScratchRotMat
+    );
+    const orientation = Quaternion.FromRotationMatrix(this.replayScratchRotMat);
+    return {
+      kind: 'stab',
+      woundId: wound.woundId,
+      weaponId: wound.result.preset.id,
+      entryPoint: wound.result.entryPoint.clone(),
+      forward: basis.forward.clone(),
+      orientation,
+      bladeLengthWorld: bladeLenWorld,
+      clampedEmbedDepthWorld: Math.min(targetVisualEmbedWorld, bladeLenWorld),
+      approachPullbackWorld: THRUST_PULLBACK_WORLD,
+      severed: false,
+      phases: STAB_REPLAY_PHASES,
+    };
+  }
+
+  private activateReplaySnapshot(wound: CommittedStabWound, snapshot: StabReplaySnapshot): void {
+    this.stopReplayObserver();
+    this.replayWound = wound;
+    this.replaySnapshot = snapshot;
+    this.replayProgress = 1;
+    this.replayPlaying = false;
+    this.emitReplayState();
+  }
+
+  /**
+   * Zero-allocation blade transform enforcing strict z = 0 hilt-stop clamp
+   * (`actualEmbed <= bladeLengthWorld`, so guard/handle never clips into skin).
+   */
+  private applyBladeTransformZeroAlloc(
+    bladeRoot: TransformNode,
+    snap: StabReplaySnapshot,
+    embedDepthWorld: number
+  ): void {
+    const clampedEmbed = Math.min(embedDepthWorld, snap.bladeLengthWorld);
+    const offset = snap.bladeLengthWorld - clampedEmbed;
+    this.replayScratchPos.set(
+      snap.entryPoint.x - snap.forward.x * offset,
+      snap.entryPoint.y - snap.forward.y * offset,
+      snap.entryPoint.z - snap.forward.z * offset
+    );
+    bladeRoot.position.copyFrom(this.replayScratchPos);
+    if (!bladeRoot.rotationQuaternion) {
+      bladeRoot.rotationQuaternion = snap.orientation.clone();
+    } else {
+      bladeRoot.rotationQuaternion.copyFrom(snap.orientation);
+    }
+  }
+
+  /**
+   * Pure kinematic stab replay driven solely by normalized progress t in [0, 1]:
+   * - 0.00–0.25: Approach to entry point
+   * - 0.25–0.75: Linear penetration along exact entry vector up to strict z = 0 hilt-stop
+   * - 0.75–1.00: Hold / embedded finish
+   */
+  private applyStabReplayAtProgress(progress01: number): void {
+    const snap = this.replaySnapshot;
+    const wound = this.replayWound;
+    if (!snap || !wound || wound.isDisposed()) return;
+
+    wound.blade.setVisible(true);
+    let embedDepthWorld: number;
+    let channelScaleZ: number;
+
+    if (progress01 < 0.25) {
+      const u = progress01 / 0.25;
+      embedDepthWorld = -snap.approachPullbackWorld * (1 - u);
+      channelScaleZ = 0.01;
+    } else if (progress01 < 0.75) {
+      const u = (progress01 - 0.25) / 0.5;
+      embedDepthWorld = snap.clampedEmbedDepthWorld * u;
+      channelScaleZ = Math.max(0.02, Math.min(1, u));
+    } else {
+      embedDepthWorld = snap.clampedEmbedDepthWorld;
+      channelScaleZ = 1;
+    }
+
+    this.applyBladeTransformZeroAlloc(wound.blade.root, snap, embedDepthWorld);
+    const ch = wound.woundChannel;
+    if (ch && !ch.isDisposed()) {
+      ch.scaling.z = channelScaleZ;
+    }
+  }
+
   /** Explicit full session reset (invoked ONLY by user Reset button or character swap) */
   resetSession(): void {
+    this.clearReplayState(false);
     this.isAnimating = false;
     this.callbacks.onAnimationStateChanged?.(false);
     this.resetPointerTracking();
@@ -776,6 +1043,9 @@ export class StabController {
       return null;
     }
 
+    // Stop any previous slow-mo replay & restore previous blade before executing a new stab
+    this.clearReplayState(true);
+
     // Consume currentAimTarget immediately so Execute disables until user taps a fresh validated skin point
     this.currentAimTarget = null;
     this.clearPreviewOnly();
@@ -926,6 +1196,9 @@ export class StabController {
       damagedBones: Array.from(boneSet),
       boneTraumaMarks: boneMarks,
       disposeVisuals: () => {
+        if (this.replayWound === committed) {
+          this.clearReplayState(false);
+        }
         const idx = this.committedWounds.indexOf(committed);
         if (idx >= 0) this.committedWounds.splice(idx, 1);
         if (this.latestCommitted === committed) {
@@ -1001,6 +1274,7 @@ export class StabController {
     let punctureAudioPlayed = false;
     let arterialAudioPlayed = false;
     let withdrawAudioPlayed = false;
+    let recordedSnapshot: StabReplaySnapshot | null = null;
 
     const placeAtEmbedDepth = (embedDepthWorld: number, lateralJitterWorld = 0) => {
       const hiltPos = computeHiltPosForEmbedDepth(
@@ -1019,6 +1293,7 @@ export class StabController {
       }
       if (punctureEmitted) return;
       punctureEmitted = true;
+      recordedSnapshot = this.recordReplaySnapshot(wound, bladeLenWorld, targetVisualEmbedWorld);
       this.callbacks.onStabPuncture?.({
         woundId: wound.woundId,
         result,
@@ -1080,6 +1355,9 @@ export class StabController {
       wound.clearActiveAnimation();
       this.isAnimating = false;
       this.callbacks.onAnimationStateChanged?.(false);
+      if (this.enabled && recordedSnapshot && !wound.isDisposed()) {
+        this.activateReplaySnapshot(wound, recordedSnapshot);
+      }
       if (!completionEmitted) {
         completionEmitted = true;
         this.callbacks.onStabCompleted?.(result.report);

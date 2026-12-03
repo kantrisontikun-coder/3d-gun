@@ -111,6 +111,7 @@ export class BallisticsHudController {
   private scrubberCollapsedBtn!: HTMLButtonElement;
   private scrubberModeBtn!: HTMLButtonElement;
   private scrubberPlayBtn!: HTMLButtonElement;
+  private scrubberReplayBtn!: HTMLButtonElement;
   private scrubberSlider!: HTMLInputElement;
   private scrubberPhaseEl!: HTMLElement;
   private scrubberSpeedBtn!: HTMLButtonElement;
@@ -427,8 +428,9 @@ export class BallisticsHudController {
         <!-- Collapsible Dual-Mode Replay Scrubber & Blood Time-Lapse Bar (Single Bar) -->
         <div id="replay-scrubber-wrap" class="replay-scrubber-wrap hidden">
           <div id="replay-scrubber-bar" class="replay-scrubber glass-panel hud-interactive">
-            <button type="button" id="btn-scrubber-mode" class="scrubber-mode-btn" title="สลับระหว่าง ภาพช้าวิถีกระสุน กับ ไทม์แลปส์เลือดและชีพจร (+เวลา)">⏱ วิถี</button>
+            <button type="button" id="btn-scrubber-mode" class="scrubber-mode-btn" title="สลับระหว่าง ภาพช้า กับ ไทม์แลปส์เลือดและชีพจร (+เวลา)">⏱ วิถี</button>
             <button type="button" id="btn-scrubber-play" class="scrubber-icon-btn" title="เล่น / หยุด">▶</button>
+            <button type="button" id="btn-scrubber-replay" class="scrubber-icon-btn" title="เล่นซ้ำตั้งแต่ต้น">↺</button>
             <div class="scrubber-track-col">
               <div class="scrubber-meta-row">
                 <span id="scrubber-phase" class="scrubber-phase">1/3 พุ่งผ่านอากาศ</span>
@@ -441,7 +443,7 @@ export class BallisticsHudController {
                 max="1000"
                 step="1"
                 value="0"
-                aria-label="เลื่อนดูวิถีกระสุนหรือไทม์แลปส์การเสียเลือด"
+                aria-label="เลื่อนดูภาพช้าหรือไทม์แลปส์การเสียเลือด"
               />
             </div>
             <button type="button" id="btn-scrubber-speed" class="scrubber-speed-btn" title="สลับความเร็วภาพช้า / ข้ามเวลา">2.0 วิ</button>
@@ -618,6 +620,7 @@ export class BallisticsHudController {
     this.scrubberCollapsedBtn = this.root.querySelector('#btn-scrubber-expand')!;
     this.scrubberModeBtn = this.root.querySelector('#btn-scrubber-mode')!;
     this.scrubberPlayBtn = this.root.querySelector('#btn-scrubber-play')!;
+    this.scrubberReplayBtn = this.root.querySelector('#btn-scrubber-replay')!;
     this.scrubberSlider = this.root.querySelector('#slider-scrubber')!;
     this.scrubberPhaseEl = this.root.querySelector('#scrubber-phase')!;
     this.scrubberSpeedBtn = this.root.querySelector('#btn-scrubber-speed')!;
@@ -967,10 +970,17 @@ export class BallisticsHudController {
     this.scrubberModeBtn.addEventListener('click', () => {
       const next = this.scrubberMode === 'slowmo' ? 'timelapse' : 'slowmo';
       this.setScrubberMode(next);
+      const simMode = this.sceneManager.getSimulatorMode();
+      const slowMoLabel =
+        simMode === 'stab'
+          ? 'โหมดภาพช้าการแทง (Slow-Mo Replay)'
+          : simMode === 'slash'
+            ? 'โหมดภาพช้าการฟัน (Slow-Mo Replay)'
+            : 'โหมดภาพช้าวิถีกระสุน (Slow-Mo Replay)';
       this.showToast(
         next === 'timelapse'
           ? 'โหมดไทม์แลปส์เลือด (+0 ถึง +30 นาที) — กด ▶ หรือเลื่อนสไลเดอร์'
-          : 'โหมดภาพช้าวิถีกระสุน (Slow-Mo Replay)'
+          : slowMoLabel
       );
     });
     this.scrubberPlayBtn.addEventListener('click', () => {
@@ -986,6 +996,14 @@ export class BallisticsHudController {
       } else {
         this.sceneManager.setPlaybackPlaying(!st.playing);
       }
+    });
+    this.scrubberReplayBtn.addEventListener('click', () => {
+      if (this.scrubberMode === 'timelapse') {
+        this.sceneManager.setTimeLapseMinutes(0);
+        this.sceneManager.setTimeLapsePlaying(true);
+        return;
+      }
+      this.sceneManager.replayLastShot();
     });
     this.scrubberSlider.addEventListener('input', () => {
       const u01 = Number(this.scrubberSlider.value) / 1000;
@@ -1080,12 +1098,22 @@ export class BallisticsHudController {
       this.sceneManager.meleeAudio.setMuted(muted);
     });
 
-    // Replay last shot inside Menu
+    // Replay last attack inside Menu (Firearm / Stab / Slash)
     this.root.querySelector('#btn-replay')?.addEventListener('click', () => {
       this.closeAllPopups();
+      if (this.scrubberMode !== 'slowmo') {
+        this.setScrubberMode('slowmo');
+      }
       const ok = this.sceneManager.replayLastShot();
       if (!ok) {
-        this.showToast('ยังไม่มีนัดที่ยิงให้ดูซ้ำ');
+        const simMode = this.sceneManager.getSimulatorMode();
+        this.showToast(
+          simMode === 'stab'
+            ? 'ยังไม่มีการแทงให้ดูซ้ำ'
+            : simMode === 'slash'
+              ? 'ยังไม่มีการฟันให้ดูซ้ำ'
+              : 'ยังไม่มีนัดที่ยิงให้ดูซ้ำ'
+        );
       }
     });
 
@@ -1440,7 +1468,11 @@ export class BallisticsHudController {
     this.weaponPillBtn.classList.toggle('hidden', !isFirearm);
     this.weaponSheetEl.classList.add('hidden');
     this.weaponPillBtn.classList.remove('active');
-    this.scrubberWrapEl.classList.toggle('hidden', !isFirearm || !this.sceneManager.getScrubberState().hasShot);
+    if (this.scrubberMode !== 'slowmo') {
+      this.setScrubberMode('slowmo');
+    } else {
+      this.syncScrubberUi(this.sceneManager.getScrubberState());
+    }
     this.stabControlsPanelEl.classList.toggle('hidden', !isStab);
     this.slashControlsPanelEl.classList.toggle('hidden', !isSlash);
 
