@@ -5,8 +5,13 @@ import type {
   VitalsSnapshot,
   VitalsTimeframeMin,
 } from '../types';
+import type { SlashTraumaReport } from '../scene/slashEngine';
+import type { StabTraumaReport } from '../scene/stabEngine';
 
 const TOTAL_BLOOD_VOLUME_ML = 5000;
+
+/** Tamponade multiplier while a blade remains embedded in tissue (25% bleed rate) */
+export const STAB_TAMPONADE_BLEED_FACTOR = 0.25;
 
 /** Estimated baseline bleeding rate (mL/min) for direct penetrating injury per organ */
 const ORGAN_BLEED_RATE_ML_MIN: Record<OrganId, number> = {
@@ -47,33 +52,73 @@ const ZONE_BLEED_RATE_ML_MIN: Record<AnatomicalZoneId, number> = {
   abdomen_wall: 32,
 };
 
+interface StabBleedEntry {
+  readonly woundId: string;
+  readonly baseBleedRateMlPerMin: number;
+  isEmbedded: boolean;
+  withdrawalSurgeApplied: boolean;
+}
+
+export interface CumulativeWoundCounts {
+  readonly firearm: number;
+  readonly stab: number;
+  readonly slash: number;
+  readonly total: number;
+  readonly embeddedBlades: number;
+}
+
 /**
  * Cumulative ATLS Hemorrhagic Shock & Physiological Vitals Simulator.
- * Accumulates injuries across multiple shots until reset() is invoked.
+ * Accumulates injuries across Firearm, Stab (with Tamponade effect), and Slash modes
+ * until reset() is invoked.
  */
 export class CumulativeVitalsSimulator {
-  private totalShots = 0;
-  private bleedRateMlPerMin = 0;
+  private firearmCount = 0;
+  private stabCount = 0;
+  private slashCount = 0;
+  private nonStabBleedRateMlPerMin = 0;
   private immediateBurstLossMl = 0;
+  private realtimeSurgeLossMl = 0;
   private pulmonaryImpairment = 0; // 0..1 (pneumothorax/hemothorax/airway)
   private cnsFailureSeverity = 0; // 0..1 (brainstem/high-spine catastrophic hit)
   private cardiacCollapseSeverity = 0; // 0..1 (direct heart/aorta)
   private readonly organHitCounts = new Map<OrganId, number>();
   private readonly zoneHitCounts = new Map<AnatomicalZoneId, number>();
+  private readonly stabEntries = new Map<string, StabBleedEntry>();
 
   reset(): void {
-    this.totalShots = 0;
-    this.bleedRateMlPerMin = 0;
+    this.firearmCount = 0;
+    this.stabCount = 0;
+    this.slashCount = 0;
+    this.nonStabBleedRateMlPerMin = 0;
     this.immediateBurstLossMl = 0;
+    this.realtimeSurgeLossMl = 0;
     this.pulmonaryImpairment = 0;
     this.cnsFailureSeverity = 0;
     this.cardiacCollapseSeverity = 0;
     this.organHitCounts.clear();
     this.zoneHitCounts.clear();
+    this.stabEntries.clear();
+  }
+
+  private addOrganPhysiology(organId: OrganId, typeMult: number): void {
+    if (organId === 'lungs') {
+      this.pulmonaryImpairment = Math.min(1, this.pulmonaryImpairment + 0.42 * typeMult);
+    } else if (organId === 'ribcage') {
+      this.pulmonaryImpairment = Math.min(1, this.pulmonaryImpairment + 0.14 * typeMult);
+    } else if (organId === 'brain') {
+      this.cnsFailureSeverity = Math.min(1, this.cnsFailureSeverity + 0.92 * typeMult);
+    } else if (organId === 'spine') {
+      this.cnsFailureSeverity = Math.min(1, this.cnsFailureSeverity + 0.36 * typeMult);
+    } else if (organId === 'heart') {
+      this.cardiacCollapseSeverity = Math.min(1, this.cardiacCollapseSeverity + 0.95 * typeMult);
+    } else if (organId === 'aorta') {
+      this.cardiacCollapseSeverity = Math.min(1, this.cardiacCollapseSeverity + 0.9 * typeMult);
+    }
   }
 
   recordShot(report: ShotReport): void {
-    this.totalShots++;
+    this.firearmCount += 1;
 
     // Energy & ammo scaling: expanding/fragmenting/slug rounds cause heavier vascular tearing
     const baseEnergyFactor =
@@ -92,22 +137,9 @@ export class CumulativeVitalsSimulator {
       // Repeated hits to the same organ still increase bleeding, with realistic diminishing factor
       const repeatMult = prevCount === 0 ? 1.0 : Math.pow(0.55, prevCount);
       const rate = ORGAN_BLEED_RATE_ML_MIN[organId] * typeMult * energyFactor * repeatMult;
-      this.bleedRateMlPerMin += rate;
+      this.nonStabBleedRateMlPerMin += rate;
       this.immediateBurstLossMl += rate * 0.22;
-
-      if (organId === 'lungs') {
-        this.pulmonaryImpairment = Math.min(1, this.pulmonaryImpairment + 0.42 * typeMult);
-      } else if (organId === 'ribcage') {
-        this.pulmonaryImpairment = Math.min(1, this.pulmonaryImpairment + 0.14 * typeMult);
-      } else if (organId === 'brain') {
-        this.cnsFailureSeverity = Math.min(1, this.cnsFailureSeverity + 0.92 * typeMult);
-      } else if (organId === 'spine') {
-        this.cnsFailureSeverity = Math.min(1, this.cnsFailureSeverity + 0.36 * typeMult);
-      } else if (organId === 'heart') {
-        this.cardiacCollapseSeverity = Math.min(1, this.cardiacCollapseSeverity + 0.95 * typeMult);
-      } else if (organId === 'aorta') {
-        this.cardiacCollapseSeverity = Math.min(1, this.cardiacCollapseSeverity + 0.9 * typeMult);
-      }
+      this.addOrganPhysiology(organId, typeMult);
     };
 
     for (const id of report.directOrgans) {
@@ -127,7 +159,7 @@ export class CumulativeVitalsSimulator {
         this.zoneHitCounts.set(z, prev + 1);
         const repeatMult = prev === 0 ? 1.0 : Math.pow(0.6, prev);
         const rate = ZONE_BLEED_RATE_ML_MIN[z] * energyFactor * repeatMult;
-        this.bleedRateMlPerMin += rate;
+        this.nonStabBleedRateMlPerMin += rate;
         this.immediateBurstLossMl += rate * 0.18;
         if (z === 'neck') {
           this.pulmonaryImpairment = Math.min(1, this.pulmonaryImpairment + 0.45);
@@ -136,8 +168,141 @@ export class CumulativeVitalsSimulator {
     }
   }
 
+  /**
+   * Records a penetrating stab wound. While `isEmbedded` is true, Tamponade effect
+   * reduces active bleeding rate from this wound to 25%.
+   */
+  recordStab(report: StabTraumaReport, woundId: string, isEmbedded: boolean): void {
+    this.stabCount += 1;
+
+    const bladeWidthFactor = Math.max(0.55, Math.min(1.45, 0.65 + report.entrySlitWidthCm * 0.18));
+    const perfMult = report.woundType === 'Perforating' ? 1.35 : 1.0;
+    let baseRate = 0;
+
+    const hitOrgans = new Set<OrganId>();
+    for (const s of report.penetratedStructures) {
+      if (s.organId && !s.isBoneStopImpact) {
+        hitOrgans.add(s.organId);
+      }
+    }
+
+    if (hitOrgans.size > 0) {
+      for (const organId of hitOrgans) {
+        const prevCount = this.organHitCounts.get(organId) ?? 0;
+        this.organHitCounts.set(organId, prevCount + 1);
+        const repeatMult = prevCount === 0 ? 1.0 : Math.pow(0.6, prevCount);
+        baseRate += ORGAN_BLEED_RATE_ML_MIN[organId] * 0.85 * bladeWidthFactor * perfMult * repeatMult;
+        this.addOrganPhysiology(organId, 0.9);
+      }
+    } else {
+      // Soft-tissue stab scaled by depth & width
+      const depthFactor = Math.max(0.35, Math.min(2.2, report.actualDepthCm / 8));
+      baseRate = (38 + depthFactor * 48) * bladeWidthFactor * perfMult;
+    }
+
+    // Immediate puncture blood loss (reduced while embedded due to Tamponade)
+    const effectiveInitialMult = isEmbedded ? STAB_TAMPONADE_BLEED_FACTOR : 1.0;
+    this.immediateBurstLossMl += baseRate * 0.18 * effectiveInitialMult;
+
+    this.stabEntries.set(woundId, {
+      woundId,
+      baseBleedRateMlPerMin: baseRate,
+      isEmbedded,
+      withdrawalSurgeApplied: !isEmbedded,
+    });
+  }
+
+  /**
+   * Updates embedded/withdrawn Tamponade state for a stab wound.
+   * Transitioning from embedded -> withdrawn releases Tamponade (25% -> 100%)
+   * and triggers a 2.5s acute bleeding surge contribution.
+   */
+  setStabEmbedded(woundId: string, isEmbedded: boolean): boolean {
+    const entry = this.stabEntries.get(woundId);
+    if (!entry) return false;
+    const wasEmbedded = entry.isEmbedded;
+    entry.isEmbedded = isEmbedded;
+
+    if (wasEmbedded && !isEmbedded && !entry.withdrawalSurgeApplied) {
+      entry.withdrawalSurgeApplied = true;
+      // Acute un-plugged bleeding surge upon blade removal
+      this.immediateBurstLossMl += entry.baseBleedRateMlPerMin * 0.2;
+      return true;
+    }
+    return false;
+  }
+
+  /** Records a slash or chop wound into the cumulative hemorrhage and vitals model */
+  recordSlash(report: SlashTraumaReport): void {
+    this.slashCount += 1;
+
+    const lengthFactor = Math.max(0.55, Math.min(1.9, report.incisionLengthCm / 14));
+    const depthFactor = Math.max(0.4, Math.min(2.1, report.maxDepthCm / 5.5));
+    const chopMult = report.woundType === 'Chop Wound' ? 1.25 : 1.0;
+
+    const hitOrgans = new Set<OrganId>();
+    for (const s of report.damagedStructures) {
+      if (s.organId) hitOrgans.add(s.organId);
+    }
+
+    let slashRate = 0;
+    if (hitOrgans.size > 0) {
+      for (const organId of hitOrgans) {
+        const prevCount = this.organHitCounts.get(organId) ?? 0;
+        this.organHitCounts.set(organId, prevCount + 1);
+        const repeatMult = prevCount === 0 ? 1.0 : Math.pow(0.62, prevCount);
+        const organMult =
+          organId === 'heart' || organId === 'aorta' ? 0.95 : 0.72 * Math.min(1.35, depthFactor);
+        slashRate += ORGAN_BLEED_RATE_ML_MIN[organId] * organMult * chopMult * repeatMult;
+        this.addOrganPhysiology(organId, organId === 'heart' || organId === 'aorta' ? 0.95 : 0.75);
+      }
+    }
+
+    // Incised / chop skin & muscular vascular bed contribution
+    const muscularBleed = (34 + 52 * lengthFactor * depthFactor) * chopMult;
+    const totalAddedRate = slashRate + muscularBleed;
+    this.nonStabBleedRateMlPerMin += totalAddedRate;
+    this.immediateBurstLossMl += totalAddedRate * 0.2;
+  }
+
+  /** Adds real-time incremental blood loss (e.g. during 2.5s stab withdrawal surge) */
+  addRealtimeBloodLossMl(deltaMl: number): void {
+    if (!Number.isFinite(deltaMl) || deltaMl <= 0) return;
+    this.realtimeSurgeLossMl = Math.min(TOTAL_BLOOD_VOLUME_ML * 0.35, this.realtimeSurgeLossMl + deltaMl);
+  }
+
+  private getEffectiveBleedRateMlPerMin(): number {
+    let total = this.nonStabBleedRateMlPerMin;
+    for (const entry of this.stabEntries.values()) {
+      total += entry.baseBleedRateMlPerMin * (entry.isEmbedded ? STAB_TAMPONADE_BLEED_FACTOR : 1.0);
+    }
+    return total;
+  }
+
+  getEmbeddedBladeCount(): number {
+    let count = 0;
+    for (const entry of this.stabEntries.values()) {
+      if (entry.isEmbedded) count += 1;
+    }
+    return count;
+  }
+
   getTotalShots(): number {
-    return this.totalShots;
+    return this.getTotalWounds();
+  }
+
+  getTotalWounds(): number {
+    return this.firearmCount + this.stabCount + this.slashCount;
+  }
+
+  getWoundCounts(): CumulativeWoundCounts {
+    return {
+      firearm: this.firearmCount,
+      stab: this.stabCount,
+      slash: this.slashCount,
+      total: this.getTotalWounds(),
+      embeddedBlades: this.getEmbeddedBladeCount(),
+    };
   }
 
   computeAtTime(timeframeMin: VitalsTimeframeMin): VitalsSnapshot {
@@ -148,8 +313,9 @@ export class CumulativeVitalsSimulator {
     const minutes = Math.max(0, Math.min(30, minutesRaw));
     const nearestDiscrete: VitalsTimeframeMin =
       minutes < 2.5 ? 0 : minutes < 10 ? 5 : minutes < 22.5 ? 15 : 30;
+    const totalWounds = this.getTotalWounds();
 
-    if (this.totalShots === 0) {
+    if (totalWounds === 0) {
       return {
         timeframeMin: nearestDiscrete,
         totalShotsAccumulated: 0,
@@ -169,16 +335,19 @@ export class CumulativeVitalsSimulator {
       };
     }
 
+    const effectiveBleedRate = this.getEffectiveBleedRateMlPerMin();
+
     // Non-linear bleeding deceleration as blood pressure falls (severe hypotension slows flow slightly)
     const rawLossMl =
       minutes <= 0.05
-        ? this.immediateBurstLossMl
+        ? this.immediateBurstLossMl + this.realtimeSurgeLossMl
         : this.immediateBurstLossMl +
-          this.bleedRateMlPerMin * minutes * (1 - 0.14 * Math.min(1, minutes / 30));
+          this.realtimeSurgeLossMl +
+          effectiveBleedRate * minutes * (1 - 0.14 * Math.min(1, minutes / 30));
 
     const bloodLossMl = Math.round(Math.min(TOTAL_BLOOD_VOLUME_ML * 0.65, rawLossMl));
     const bloodLossPct = Number(((bloodLossMl / TOTAL_BLOOD_VOLUME_ML) * 100).toFixed(1));
-    const bleedRateRounded = Math.round(this.bleedRateMlPerMin);
+    const bleedRateRounded = Math.round(effectiveBleedRate);
 
     // Check catastrophic arrest / irreversible collapse
     const catastrophicCardiac =
@@ -194,9 +363,9 @@ export class CumulativeVitalsSimulator {
       const rr = hr === 0 ? 0 : Math.max(4, Math.round(8 - this.cnsFailureSeverity * 4));
       return {
         timeframeMin: nearestDiscrete,
-        totalShotsAccumulated: this.totalShots,
+        totalShotsAccumulated: totalWounds,
         atlsClass: 4,
-        atlsLabelTh: 'ATLS Class IV • วิกฤตหัวใจหยุดเต้น/ช็อกขั้นสุดท้าย',
+        atlsLabelTh: 'ภาวะช็อกจากการเสียเลือดระดับ IV (Class IV • วิกฤตหัวใจหยุดเต้น)',
         statusColor: 'black',
         hrBpm: hr,
         bpSys,
@@ -209,14 +378,14 @@ export class CumulativeVitalsSimulator {
         consciousnessTh: 'หมดสติ ไม่ตอบสนอง (Unresponsive, GCS 3)',
         clinicalSummaryTh:
           catastrophicBrain
-            ? 'สมองบาดเจ็บรุนแรงและสูญเสียการควบคุมการหายใจ/ไหลเวียนโลหิต (Agonal / Arrest)'
-            : 'เสียเลือดฉับพลันหรือหัวใจ/Aorta ฉีกขาด ความดันโลหิตล้มเหลวไม่สามารถเลี้ยงอวัยวะได้หากไม่ผ่าตัดกู้ชีพทันที',
+            ? 'สมองบาดเจ็บรุนแรงและสูญเสียการควบคุมการหายใจและระบบไหลเวียนโลหิต (Agonal / Arrest)'
+            : 'เสียเลือดฉับพลันหรือหัวใจ/หลอดเลือดแดงใหญ่ฉีกขาด ความดันโลหิตล้มเหลวไม่สามารถเลี้ยงอวัยวะได้หากไม่ผ่าตัดกู้ชีพทันที',
       };
     }
 
     // Standard ATLS Hemorrhagic Shock Classes I – IV
     let atlsClass: 1 | 2 | 3 | 4 = 1;
-    let atlsLabelTh = 'ATLS Class I (<15% เสียเลือด)';
+    let atlsLabelTh = 'ภาวะช็อกจากการเสียเลือดระดับ I (Class I • <15%)';
     let statusColor: VitalsSnapshot['statusColor'] = 'green';
     let hrBpm = 88;
     let bpSys = 118;
@@ -229,7 +398,7 @@ export class CumulativeVitalsSimulator {
     if (bloodLossPct < 15) {
       const f = bloodLossPct / 15;
       atlsClass = 1;
-      atlsLabelTh = 'ATLS Class I (<15% เสียเลือด)';
+      atlsLabelTh = 'ภาวะช็อกจากการเสียเลือดระดับ I (Class I • <15%)';
       statusColor = 'green';
       hrBpm = Math.round(82 + f * 16); // 82..98
       bpSys = Math.round(120 - f * 5); // 120..115
@@ -238,19 +407,19 @@ export class CumulativeVitalsSimulator {
     } else if (bloodLossPct < 30) {
       const f = (bloodLossPct - 15) / 15;
       atlsClass = 2;
-      atlsLabelTh = 'ATLS Class II (15–30% ช็อกระยะชดเชย)';
+      atlsLabelTh = 'ภาวะช็อกจากการเสียเลือดระดับ II (Class II • 15–30%)';
       statusColor = 'yellow';
       hrBpm = Math.round(102 + f * 18); // 102..120
       bpSys = Math.round(112 - f * 12); // 112..100
-      bpDia = Math.round(78 - f * 4); // Narrowed pulse pressure!
+      bpDia = Math.round(78 - f * 4); // Narrowed pulse pressure
       rrPerMin = Math.round(21 + f * 8); // 21..29
       consciousnessTh = 'กระสับกระส่าย เหงื่อแตก ตัวเย็น (Restless)';
       clinicalSummaryTh =
-        'เริ่มเข้าสู่ภาวะช็อกระยะชดเชย (Compensated Shock) หัวใจเต้นเร็วเกิน 100 bpm และความต่างความดัน (Pulse Pressure) แคบลง';
+        'เข้าสู่ภาวะช็อกระยะชดเชย (Compensated Shock) หัวใจเต้นเร็วเกิน 100 ครั้ง/นาที และความต่างความดัน (Pulse Pressure) แคบลง';
     } else if (bloodLossPct < 40) {
       const f = (bloodLossPct - 30) / 10;
       atlsClass = 3;
-      atlsLabelTh = 'ATLS Class III (30–40% ช็อกความดันตก)';
+      atlsLabelTh = 'ภาวะช็อกจากการเสียเลือดระดับ III (Class III • 30–40%)';
       statusColor = 'orange';
       hrBpm = Math.round(122 + f * 18); // 122..140
       bpSys = Math.round(96 - f * 18); // 96..78
@@ -258,11 +427,11 @@ export class CumulativeVitalsSimulator {
       rrPerMin = Math.round(30 + f * 8); // 30..38
       consciousnessTh = 'สับสน มึนงง พูดไม่ชัด (Confused)';
       clinicalSummaryTh =
-        'ภาวะช็อกระยะไม่ชดเชย (Decompensated Shock) ความดันตกชัดเจน อวัยวะขาดเลือด ต้องการเลือดและห้ามเลือดด่วน';
+        'ภาวะช็อกระยะไม่ชดเชย (Decompensated Shock) ความดันโลหิตตกชัดเจน อวัยวะขาดเลือด ต้องการเติมเลือดและห้ามเลือดด่วน';
     } else {
       const f = Math.min(1, (bloodLossPct - 40) / 10);
       atlsClass = 4;
-      atlsLabelTh = 'ATLS Class IV (>40% ช็อกวิกฤตอันตรายถึงชีวิต)';
+      atlsLabelTh = 'ภาวะช็อกจากการเสียเลือดระดับ IV (Class IV • >40%)';
       statusColor = 'red';
       hrBpm = Math.round(142 + f * 16); // 142..158
       bpSys = Math.round(74 - f * 18); // 74..56
@@ -270,12 +439,11 @@ export class CumulativeVitalsSimulator {
       rrPerMin = Math.round(36 + f * 6);
       consciousnessTh = 'ซึมมาก ใกล้หมดสติ (Lethargic / Obtunded)';
       clinicalSummaryTh =
-        'เสียเลือดเกิน 40% เสี่ยงหัวใจหยุดเต้นเฉียบพลัน ต้องเติมเลือด Massive Transfusion และผ่าตัดห้ามเลือดทันที';
+        'เสียเลือดเกิน 40% เสี่ยงหัวใจหยุดเต้นเฉียบพลัน ต้องเติมเลือดเร่งด่วน (Massive Transfusion) และผ่าตัดห้ามเลือดทันที';
     }
 
     // Immediate acute sympathetic spike / spine neurogenic bradycardia modulation
     if (this.cnsFailureSeverity >= 0.3 && this.cnsFailureSeverity < 0.85) {
-      // Neurogenic shock from spinal cord injury can blunt tachycardia and drop BP
       hrBpm = Math.max(54, Math.round(hrBpm - 26 * this.cnsFailureSeverity));
       bpSys = Math.max(62, Math.round(bpSys - 18 * this.cnsFailureSeverity));
     }
@@ -292,13 +460,18 @@ export class CumulativeVitalsSimulator {
         statusColor = 'orange';
       }
       if (spo2Pct < 88) {
-        clinicalSummaryTh += ' ร่วมกับภาวะออกซิเจนในเลือดต่ำ (Hypoxemia) จากลม/เลือดรั่วในช่องอก';
+        clinicalSummaryTh += ' ร่วมกับภาวะออกซิเจนในเลือดต่ำ (Hypoxemia) จากลมหรือเลือดรั่วในช่องอก';
       }
+    }
+
+    const embeddedCount = this.getEmbeddedBladeCount();
+    if (embeddedCount > 0) {
+      clinicalSummaryTh += ` • มีใบมีดปักคา ${embeddedCount} เล่ม (กลไกกดอุดเลือดชั่วคราว Tamponade ลดอัตราเสียเลือดเหลือ 25% — หากดึงออกเลือดจะพุ่งทะลักทันที)`;
     }
 
     return {
       timeframeMin: nearestDiscrete,
-      totalShotsAccumulated: this.totalShots,
+      totalShotsAccumulated: totalWounds,
       atlsClass,
       atlsLabelTh,
       statusColor,
@@ -315,3 +488,4 @@ export class CumulativeVitalsSimulator {
     };
   }
 }
+

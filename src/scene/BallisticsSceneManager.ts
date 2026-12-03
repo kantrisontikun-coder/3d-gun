@@ -53,6 +53,8 @@ import { StabController } from './stabController';
 import type { StabTraumaReport } from './stabEngine';
 import { SlashController, type SlashUiState } from './slashController';
 import type { SlashTraumaReport } from './slashEngine';
+import { createProceduralStudioEnvironment } from './studioEnvironment';
+import { TraumaRegistry } from './traumaRegistry';
 import { WeaponRigController } from './weaponBuilder';
 
 export function getDefaultCalibration(charId: CharacterId = 'char1'): CalibrationConfig {
@@ -141,6 +143,7 @@ export class BallisticsSceneManager {
   public readonly glowLayer: GlowLayer;
   public readonly audio: GunshotAudioSynth;
   public readonly vitals: CumulativeVitalsSimulator;
+  public readonly traumaRegistry: TraumaRegistry;
   public readonly subjectRig: TransformNode;
 
   private readonly canvas: HTMLCanvasElement;
@@ -212,6 +215,7 @@ export class BallisticsSceneManager {
     this.calibration = loadStoredCalibration(this.activeCharacterId);
     this.audio = new GunshotAudioSynth();
     this.vitals = new CumulativeVitalsSimulator();
+    this.traumaRegistry = new TraumaRegistry();
 
     this.engine = new Engine(canvas, true, {
       preserveDrawingBuffer: true,
@@ -221,6 +225,8 @@ export class BallisticsSceneManager {
     });
 
     this.scene = new Scene(this.engine);
+    this.scene.environmentTexture = createProceduralStudioEnvironment(this.scene);
+    this.scene.environmentIntensity = 1.05;
     this.subjectRig = new TransformNode('subject_unified_rig', this.scene);
     this.scene.clearColor = new Color4(0.043, 0.067, 0.086, 1.0);
     this.scene.imageProcessingConfiguration.toneMappingEnabled = true;
@@ -470,12 +476,17 @@ export class BallisticsSceneManager {
           this.callbacks.onScrubberChanged?.(state);
         },
       },
-      this.subjectRig
+      this.subjectRig,
+      this.traumaRegistry
     );
     this.bloodSystem = new BloodSimulationSystem(
       this.scene,
       this.subjectRig,
-      (meshName) => this.resolveSurfaceType(meshName)
+      (meshName) => this.resolveSurfaceType(meshName),
+      (deltaMl) => {
+        this.vitals.addRealtimeBloodLossMl(deltaMl);
+        this.emitTimeLapseState();
+      }
     );
     this.livingAnatomy = new LivingAnatomyController(
       this.scene,
@@ -498,7 +509,49 @@ export class BallisticsSceneManager {
       this.subjectRig,
       {
         onAimChanged: (hasTarget) => this.callbacks.onStabAimChanged?.(hasTarget),
-        onStabCompleted: (report) => this.callbacks.onStabCompleted?.(report),
+        onStabPuncture: (ev) => {
+          this.vitals.recordStab(ev.result.report, ev.woundId, ev.isEmbedded);
+          this.bloodSystem?.recordStabBlood({
+            woundId: ev.woundId,
+            entryPoint: ev.result.entryPoint,
+            entryNormal: ev.result.entryNormal,
+            entryMeshName: ev.result.entryMesh.name,
+            exitPoint: null,
+            exitNormal: null,
+            exitMeshName: null,
+            isArterial: ev.result.report.isArterialHit,
+            isEmbedded: ev.isEmbedded,
+            depthCm: ev.result.actualDepthCm,
+            hiltBruise: ev.result.hiltBruise,
+            zOffsetSlot: ev.zOffsetSlot,
+          });
+          this.debugState.totalShots = this.vitals.getTotalWounds();
+          this.debugState.lastHitSummary = `แทง: ${ev.result.preset.shortNameTh} ลึก ${ev.result.actualDepthCm.toFixed(1)} ซม.`;
+          this.callbacks.onDebugUpdated?.({ ...this.debugState });
+          this.emitTimeLapseState();
+        },
+        onStabExitPuncture: (ev) => {
+          if (!ev.result.exitPoint || !ev.result.exitNormal) return;
+          this.bloodSystem?.recordStabExitBlood({
+            woundId: ev.woundId,
+            exitPoint: ev.result.exitPoint,
+            exitNormal: ev.result.exitNormal,
+            exitMeshName: ev.result.exitMesh?.name ?? ev.result.entryMesh.name,
+            isArterial: ev.result.report.isArterialHit,
+            isEmbedded: ev.isEmbedded,
+            depthCm: ev.result.actualDepthCm,
+            zOffsetSlot: ev.zOffsetSlot,
+          });
+        },
+        onStabEmbeddedChanged: (woundId, isEmbedded) => {
+          this.vitals.setStabEmbedded(woundId, isEmbedded);
+          this.bloodSystem?.setStabEmbedded(woundId, isEmbedded);
+          this.emitTimeLapseState();
+        },
+        onStabCompleted: (report) => {
+          this.emitTimeLapseState();
+          this.callbacks.onStabCompleted?.(report);
+        },
         onAnimationStateChanged: (anim) => this.callbacks.onStabAnimatingChanged?.(anim),
         onAutoXRayRequest: () => {
           if (!this.autoXRayOnShot) return;
@@ -507,7 +560,9 @@ export class BallisticsSceneManager {
             this.setXRayMode(true, Math.max(0.26, xray.opacity));
           }
         },
-      }
+      },
+      this.traumaRegistry,
+      this.bloodSystem
     );
 
     this.slashController = new SlashController(
@@ -519,7 +574,25 @@ export class BallisticsSceneManager {
       () => this.character?.worldBounds ?? null,
       {
         onStateChanged: (state) => this.callbacks.onSlashStateChanged?.(state),
-        onSlashCompleted: (report) => this.callbacks.onSlashCompleted?.(report),
+        onSlashCommitted: (ev) => {
+          this.vitals.recordSlash(ev.result.report);
+          this.bloodSystem?.recordSlashBlood({
+            woundId: ev.woundId,
+            arcPoints: ev.result.arcPoints,
+            arcNormals: ev.result.arcNormals,
+            isArterial: ev.result.hasMajorVesselOrHeartHit,
+            maxDepthCm: ev.result.maxDepthCm,
+            zOffsetSlot: ev.zOffsetSlot,
+          });
+          this.debugState.totalShots = this.vitals.getTotalWounds();
+          this.debugState.lastHitSummary = `ฟัน: ${ev.result.preset.shortNameTh} ${ev.result.incisionLengthCm.toFixed(1)}×${ev.result.maxDepthCm.toFixed(1)} ซม.`;
+          this.callbacks.onDebugUpdated?.({ ...this.debugState });
+          this.emitTimeLapseState();
+        },
+        onSlashCompleted: (report) => {
+          this.emitTimeLapseState();
+          this.callbacks.onSlashCompleted?.(report);
+        },
         onAnimationStateChanged: (anim) => this.callbacks.onSlashAnimatingChanged?.(anim),
         onMessage: (msg) => this.callbacks.onSlashMessage?.(msg),
         onAutoXRayRequest: () => {
@@ -529,7 +602,9 @@ export class BallisticsSceneManager {
             this.setXRayMode(true, Math.max(0.26, xray.opacity));
           }
         },
-      }
+      },
+      this.traumaRegistry,
+      this.bloodSystem
     );
 
     this.applyCalibration(this.calibration, false);
@@ -836,7 +911,7 @@ export class BallisticsSceneManager {
 
     const report = this.ballistics.fireRay(ray, weapon, this.firingDistanceMeters, muzzleOrigin);
     if (!report) {
-      this.debugState.lastHitSummary = 'Missed character silhouette';
+      this.debugState.lastHitSummary = 'ยิงพลาดเป้าหมายตัวละคร';
       this.callbacks.onDebugUpdated?.({ ...this.debugState });
       this.callbacks.onShotMissed();
       return null;
@@ -873,7 +948,7 @@ export class BallisticsSceneManager {
     }
 
     // Update mobile debug telemetry
-    this.debugState.totalShots = this.ballistics.getShotCount();
+    this.debugState.totalShots = this.vitals.getTotalWounds();
     this.debugState.lastMeshName = report.hitMeshNames[0] || '-';
     this.debugState.lastOrganId =
       report.directOrgans.length > 0
@@ -882,7 +957,7 @@ export class BallisticsSceneManager {
     this.debugState.lastWorldPoint = report.primaryHitWorldPos
       ? `(${report.primaryHitWorldPos.x.toFixed(3)}, ${report.primaryHitWorldPos.y.toFixed(3)}, ${report.primaryHitWorldPos.z.toFixed(3)})`
       : '-';
-    this.debugState.lastHitSummary = `${weapon.shortName} @ ${this.firingDistanceMeters}m | Direct:${report.directOrgans.length} Frag:${report.fragmentOrgans.length} Shock:${report.shockwaveOrgans.length}`;
+    this.debugState.lastHitSummary = `${weapon.shortName} ระยะ ${this.firingDistanceMeters} ม. | โดนตรง:${report.directOrgans.length} สะเก็ด:${report.fragmentOrgans.length} ช็อกเวฟ:${report.shockwaveOrgans.length}`;
     this.callbacks.onDebugUpdated?.({ ...this.debugState });
 
     this.callbacks.onShotFired(report);
@@ -1022,6 +1097,7 @@ export class BallisticsSceneManager {
 
   resetAllShots(): void {
     this.pendingImpactRecoil = null;
+    this.traumaRegistry.resetAll();
     this.ballistics?.clearAllShots();
     this.stabController?.resetSession();
     this.slashController?.resetSession();
@@ -1035,7 +1111,7 @@ export class BallisticsSceneManager {
     this.timeLapsePlaying = false;
     this.emitTimeLapseState();
     this.debugState.totalShots = 0;
-    this.debugState.lastHitSummary = 'ล้างรอยกระสุนทั้งหมดแล้ว';
+    this.debugState.lastHitSummary = 'ล้างบาดแผลทั้งหมดและรีเซ็ตแล้ว';
     this.callbacks.onDebugUpdated?.({ ...this.debugState });
   }
 
@@ -1094,6 +1170,7 @@ export class BallisticsSceneManager {
     const st = this.getXRayState();
     this.stabController?.setXRayState(st.enabled, st.opacity);
     this.slashController?.setXRayMode(st.enabled);
+    this.traumaRegistry.setXRayVisible(st.enabled);
     this.callbacks.onXRayChanged?.(st.enabled, st.opacity);
   }
 
@@ -1127,18 +1204,21 @@ export class BallisticsSceneManager {
     this.backgroundPreset = preset;
     if (preset === 'light') {
       this.scene.clearColor = new Color4(0.935, 0.948, 0.96, 1.0);
+      this.scene.environmentIntensity = 1.22;
       this.floorMat.albedoColor = new Color3(0.84, 0.87, 0.9);
       this.floorMat.alpha = 0.75;
       this.ringMat.albedoColor = new Color3(0.75, 0.2, 0.28);
       this.ringMat.emissiveColor = new Color3(0.2, 0.04, 0.08);
     } else if (preset === 'neutral') {
       this.scene.clearColor = new Color4(0.24, 0.27, 0.305, 1.0);
+      this.scene.environmentIntensity = 1.12;
       this.floorMat.albedoColor = new Color3(0.18, 0.21, 0.25);
       this.floorMat.alpha = 0.85;
       this.ringMat.albedoColor = new Color3(0.92, 0.26, 0.38);
       this.ringMat.emissiveColor = new Color3(0.35, 0.08, 0.14);
     } else {
       this.scene.clearColor = new Color4(0.043, 0.067, 0.086, 1.0);
+      this.scene.environmentIntensity = 1.05;
       this.floorMat.albedoColor = new Color3(0.08, 0.12, 0.16);
       this.floorMat.alpha = 0.85;
       this.ringMat.albedoColor = new Color3(0.95, 0.25, 0.37);
