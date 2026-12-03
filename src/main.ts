@@ -56,6 +56,18 @@ async function bootstrap(): Promise<void> {
     onModeChanged: (mode) => {
       hud?.syncModeUi(mode);
     },
+    onSimulatorModeChanged: (mode) => {
+      hud?.syncSimulatorModeUi(mode);
+    },
+    onStabAimChanged: (hasTarget) => {
+      hud?.syncStabAimUi(hasTarget);
+    },
+    onStabCompleted: (report) => {
+      hud?.showStabReport(report);
+    },
+    onStabAnimatingChanged: (isAnimating) => {
+      hud?.syncStabAnimatingUi(isAnimating);
+    },
     onDebugUpdated: (telemetry) => {
       hud?.updateDebugPanel(telemetry);
     },

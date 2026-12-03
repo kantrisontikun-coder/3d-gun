@@ -34,6 +34,7 @@ import type {
   OrganId,
   ReplayScrubberState,
   ShotReport,
+  SimulatorMode,
   SlowMoSpeed,
   SurfaceType,
   TimeLapseState,
@@ -48,6 +49,8 @@ import { loadCharacterModel, type LoadedCharacter } from './characterLoader';
 import { AnatomicalLandmarksRig } from './landmarks';
 import { LivingAnatomyController } from './livingAnatomy';
 import { buildFullBodyOrgansRig, type BuiltOrgansRig } from './organBuilder';
+import { StabController } from './stabController';
+import type { StabTraumaReport } from './stabEngine';
 import { WeaponRigController } from './weaponBuilder';
 
 export function getDefaultCalibration(charId: CharacterId = 'char1'): CalibrationConfig {
@@ -118,6 +121,10 @@ export interface BallisticsSceneCallbacks {
   onCharacterChanged?: (charId: CharacterId) => void;
   onBackgroundChanged?: (preset: BackgroundPreset) => void;
   onModeChanged?: (mode: InteractionMode) => void;
+  onSimulatorModeChanged?: (mode: SimulatorMode) => void;
+  onStabAimChanged?: (hasTarget: boolean) => void;
+  onStabCompleted?: (report: StabTraumaReport) => void;
+  onStabAnimatingChanged?: (isAnimating: boolean) => void;
   onDebugUpdated?: (telemetry: DebugTelemetry) => void;
 }
 
@@ -141,12 +148,16 @@ export class BallisticsSceneManager {
   private livingAnatomy: LivingAnatomyController | null = null;
   private landmarksRig: AnatomicalLandmarksRig | null = null;
   private weaponRig: WeaponRigController | null = null;
+  private stabController: StabController | null = null;
 
   private floorMat: PBRMaterial;
   private ringMat: PBRMaterial;
   private calibration: CalibrationConfig;
 
   private backgroundPreset: BackgroundPreset = 'dark';
+  private simulatorMode: SimulatorMode = 'firearm';
+  private savedFirearmInteractionMode: InteractionMode = 'orbit';
+  private savedFirearmPinsVisible = true;
   private interactionMode: InteractionMode = 'orbit';
   private activeWeaponId: WeaponId = 'glock19_fmj';
   private activeAmmoId: AmmoTypeId = 'pistol_fmj';
@@ -326,6 +337,7 @@ export class BallisticsSceneManager {
     };
 
     this.canvas.addEventListener('pointerdown', (ev) => {
+      if (this.simulatorMode === 'stab') return;
       this.camLerpTarget = null;
       if (activePointers.size === 0) {
         downMode = this.interactionMode;
@@ -342,6 +354,7 @@ export class BallisticsSceneManager {
     });
 
     this.canvas.addEventListener('pointermove', (ev) => {
+      if (this.simulatorMode === 'stab') return;
       if (!activePointers.has(ev.pointerId)) return;
       activePointers.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
 
@@ -372,6 +385,7 @@ export class BallisticsSceneManager {
     });
 
     const handlePointerEnd = (ev: PointerEvent, isCancel: boolean) => {
+      if (this.simulatorMode === 'stab') return;
       const wasActive = activePointers.delete(ev.pointerId);
 
       // Re-anchor if going from 3+ fingers down to 2
@@ -469,6 +483,25 @@ export class BallisticsSceneManager {
     this.weaponRig = new WeaponRigController(this.scene);
     this.weaponRig.setWeapon(this.activeWeaponId);
     this.weaponRig.setVisible(this.interactionMode === 'aim');
+
+    this.stabController = new StabController(
+      this.scene,
+      this.canvas,
+      this.organsRig,
+      this.subjectRig,
+      {
+        onAimChanged: (hasTarget) => this.callbacks.onStabAimChanged?.(hasTarget),
+        onStabCompleted: (report) => this.callbacks.onStabCompleted?.(report),
+        onAnimationStateChanged: (anim) => this.callbacks.onStabAnimatingChanged?.(anim),
+        onAutoXRayRequest: () => {
+          if (!this.autoXRayOnShot) return;
+          const xray = this.getXRayState();
+          if (!xray.enabled) {
+            this.setXRayMode(true, Math.max(0.26, xray.opacity));
+          }
+        },
+      }
+    );
 
     this.applyCalibration(this.calibration, false);
   }
@@ -673,6 +706,37 @@ export class BallisticsSceneManager {
 
   getInteractionMode(): InteractionMode {
     return this.interactionMode;
+  }
+
+  // --- Simulator Mode (Firearm vs Standalone Stab Mode) ---
+  setSimulatorMode(mode: SimulatorMode): void {
+    if (this.simulatorMode === mode) return;
+    this.simulatorMode = mode;
+
+    if (mode === 'stab') {
+      this.savedFirearmInteractionMode = this.interactionMode;
+      this.savedFirearmPinsVisible = this.isPinsVisible();
+      this.weaponRig?.setVisible(false);
+      this.ballistics?.setPinsVisible(false);
+      this.camera.attachControl(this.canvas, true);
+      const xray = this.getXRayState();
+      this.stabController?.setXRayState(xray.enabled, xray.opacity);
+      this.stabController?.setEnabled(true);
+    } else {
+      this.stabController?.setEnabled(false);
+      this.ballistics?.setPinsVisible(this.savedFirearmPinsVisible);
+      this.setInteractionMode(this.savedFirearmInteractionMode);
+    }
+
+    this.callbacks.onSimulatorModeChanged?.(mode);
+  }
+
+  getSimulatorMode(): SimulatorMode {
+    return this.simulatorMode;
+  }
+
+  getStabController(): StabController | null {
+    return this.stabController;
   }
 
   // --- Weapon, Ammo & Distance ---
@@ -912,6 +976,7 @@ export class BallisticsSceneManager {
   resetAllShots(): void {
     this.pendingImpactRecoil = null;
     this.ballistics?.clearAllShots();
+    this.stabController?.resetSession();
     this.bloodSystem?.clearAll();
     this.livingAnatomy?.reset();
     this.character?.setSkinPallor(0);
@@ -979,6 +1044,7 @@ export class BallisticsSceneManager {
   setXRayMode(enabled: boolean, opacity?: number): void {
     this.character?.setXRayMode(enabled, opacity);
     const st = this.getXRayState();
+    this.stabController?.setXRayState(st.enabled, st.opacity);
     this.callbacks.onXRayChanged?.(st.enabled, st.opacity);
   }
 

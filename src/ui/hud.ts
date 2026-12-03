@@ -2,7 +2,10 @@ import { CHARACTER_LIST, CHARACTER_PROFILES } from '../config/characters';
 import { AMMO_TYPES, getCompatibleAmmoForCategory } from '../data/ammoTypes';
 import { ORGAN_MEDICAL_DATA, ZONE_MEDICAL_DATA } from '../data/medicalData';
 import { computeBallisticsAtDistance, WEAPON_LIST, WEAPONS } from '../data/weapons';
+import { BLADE_PRESET_LIST, type BladePresetId } from '../scene/bladePresets';
 import type { BallisticsSceneManager } from '../scene/BallisticsSceneManager';
+import type { StabAimDirectionMode } from '../scene/stabController';
+import type { StabTraumaReport } from '../scene/stabEngine';
 import type {
   AmmoTypeId,
   BackgroundPreset,
@@ -15,6 +18,7 @@ import type {
   OrganId,
   ReplayScrubberState,
   ShotReport,
+  SimulatorMode,
   SlowMoSpeed,
   TimeLapseState,
   VitalsTimeframeMin,
@@ -56,10 +60,24 @@ export class BallisticsHudController {
   private readonly sceneManager: BallisticsSceneManager;
 
   // Mode & Crosshair
+  private simFirearmBtn!: HTMLButtonElement;
+  private simStabBtn!: HTMLButtonElement;
+  private firearmModeSwitcherEl!: HTMLElement;
   private modeOrbitBtn!: HTMLButtonElement;
   private modeAimBtn!: HTMLButtonElement;
   private crosshairEl!: HTMLElement;
   private hitPulseEl!: HTMLElement;
+
+  // Standalone Stab Mode Controls
+  private stabControlsPanelEl!: HTMLElement;
+  private stabForceSlider!: HTMLInputElement;
+  private stabForceValEl!: HTMLElement;
+  private stabRollSlider!: HTMLInputElement;
+  private stabRollValEl!: HTMLElement;
+  private stabAimCameraBtn!: HTMLButtonElement;
+  private stabAimNormalBtn!: HTMLButtonElement;
+  private stabWithdrawBtn!: HTMLButtonElement;
+  private stabExecuteBtn!: HTMLButtonElement;
 
   // Minimal Top Bar
   private resetBtn!: HTMLButtonElement;
@@ -113,6 +131,7 @@ export class BallisticsHudController {
   private selectedVitalsTime: VitalsTimeframeMin = 0;
   private toastTimer: number | null = null;
   private latestReport: ShotReport | null = null;
+  private latestStabReport: StabTraumaReport | null = null;
 
   constructor(root: HTMLElement, sceneManager: BallisticsSceneManager) {
     this.root = root;
@@ -140,13 +159,20 @@ export class BallisticsHudController {
 
       <!-- Minimal Single-Row Floating Top Bar -->
       <header class="hud-topbar glass-panel hud-interactive">
-        <div class="mode-switcher" role="group" aria-label="โหมดการควบคุม">
-          <button type="button" id="btn-mode-orbit" class="mode-btn active">🔄 หมุนดู</button>
-          <button type="button" id="btn-mode-aim" class="mode-btn mode-aim">🎯 เล็งยิง</button>
+        <div class="topbar-left-group">
+          <div class="mode-switcher sim-mode-switcher" role="group" aria-label="Simulator Mode">
+            <button type="button" id="btn-sim-firearm" class="mode-btn active">🔫 Firearm</button>
+            <button type="button" id="btn-sim-stab" class="mode-btn mode-stab">🗡 Stab</button>
+          </div>
+
+          <div id="firearm-mode-switcher" class="mode-switcher" role="group" aria-label="โหมดการควบคุม">
+            <button type="button" id="btn-mode-orbit" class="mode-btn active">🔄 หมุนดู</button>
+            <button type="button" id="btn-mode-aim" class="mode-btn mode-aim">🎯 เล็งยิง</button>
+          </div>
         </div>
 
         <div class="topbar-actions">
-          <button type="button" id="btn-reset-shots" class="btn btn-danger" title="ล้างรอยกระสุนทั้งหมด">🗑 ล้าง</button>
+          <button type="button" id="btn-reset-shots" class="btn btn-danger" title="ล้างรอยแผลทั้งหมด">🗑 ล้าง</button>
           <button type="button" id="btn-menu" class="btn" title="เมนูตั้งค่าฉาก มุมกล้อง และเครื่องมือ">☰ เมนู</button>
         </div>
       </header>
@@ -383,6 +409,50 @@ export class BallisticsHudController {
           </button>
         </div>
 
+        <!-- Standalone Stab Mode Controls (shown ONLY in Stab Mode) -->
+        <section id="stab-controls-panel" class="stab-controls-panel glass-panel hud-interactive hidden" aria-label="Stab Mode Controls">
+          <div class="stab-preset-grid" role="radiogroup" aria-label="Blade Weapon Preset">
+            ${BLADE_PRESET_LIST.map(
+              (b) => `
+              <button
+                type="button"
+                class="stab-preset-btn ${b.id === 'chef_knife' ? 'active' : ''}"
+                data-blade="${b.id}"
+                title="${b.name} (${b.bladeLengthCm} cm)"
+              >
+                <span class="stab-preset-name">${b.shortName}</span>
+                <span class="stab-preset-len">${b.bladeLengthCm}cm</span>
+              </button>`
+            ).join('')}
+          </div>
+
+          <div class="stab-sliders-row">
+            <div class="stab-slider-cell">
+              <div class="stab-slider-hdr">
+                <label for="slider-stab-force">Thrust Force</label>
+                <span id="val-stab-force" class="slider-num">260 N</span>
+              </div>
+              <input id="slider-stab-force" type="range" min="50" max="600" step="5" value="260" />
+            </div>
+            <div class="stab-slider-cell">
+              <div class="stab-slider-hdr">
+                <label for="slider-stab-roll">Blade Roll</label>
+                <span id="val-stab-roll" class="slider-num">0°</span>
+              </div>
+              <input id="slider-stab-roll" type="range" min="-180" max="180" step="1" value="0" />
+            </div>
+          </div>
+
+          <div class="stab-actions-row">
+            <div class="segmented-group stab-aim-group" role="group" aria-label="Aim Direction">
+              <button type="button" id="btn-stab-aim-camera" class="btn btn-xs active">Camera Angle</button>
+              <button type="button" id="btn-stab-aim-normal" class="btn btn-xs">Surface Normal</button>
+            </div>
+            <button type="button" id="btn-stab-withdraw" class="btn btn-xs stab-withdraw-btn" title="Toggle Leave Embedded vs. Withdraw Blade">Embedded</button>
+            <button type="button" id="btn-stab-execute" class="btn stab-execute-btn" disabled>🗡 Execute Stab</button>
+          </div>
+        </section>
+
         <!-- Minimal Single-Row Bottom Floating Bar -->
         <footer class="bottom-compact-bar glass-panel hud-interactive">
           <button type="button" id="btn-weapon-sheet" class="compact-weapon-btn" title="แตะเพื่อเปลี่ยนปืนและปรับระยะยิง">
@@ -413,10 +483,23 @@ export class BallisticsHudController {
       <div id="hud-toast" class="toast"></div>
     `;
 
+    this.simFirearmBtn = this.root.querySelector('#btn-sim-firearm')!;
+    this.simStabBtn = this.root.querySelector('#btn-sim-stab')!;
+    this.firearmModeSwitcherEl = this.root.querySelector('#firearm-mode-switcher')!;
     this.modeOrbitBtn = this.root.querySelector('#btn-mode-orbit')!;
     this.modeAimBtn = this.root.querySelector('#btn-mode-aim')!;
     this.crosshairEl = this.root.querySelector('#aim-crosshair')!;
     this.hitPulseEl = this.root.querySelector('#hit-pulse')!;
+
+    this.stabControlsPanelEl = this.root.querySelector('#stab-controls-panel')!;
+    this.stabForceSlider = this.root.querySelector('#slider-stab-force')!;
+    this.stabForceValEl = this.root.querySelector('#val-stab-force')!;
+    this.stabRollSlider = this.root.querySelector('#slider-stab-roll')!;
+    this.stabRollValEl = this.root.querySelector('#val-stab-roll')!;
+    this.stabAimCameraBtn = this.root.querySelector('#btn-stab-aim-camera')!;
+    this.stabAimNormalBtn = this.root.querySelector('#btn-stab-aim-normal')!;
+    this.stabWithdrawBtn = this.root.querySelector('#btn-stab-withdraw')!;
+    this.stabExecuteBtn = this.root.querySelector('#btn-stab-execute')!;
 
     this.resetBtn = this.root.querySelector('#btn-reset-shots')!;
     this.menuBtn = this.root.querySelector('#btn-menu')!;
@@ -483,6 +566,67 @@ export class BallisticsHudController {
   }
 
   private bindEvents(): void {
+    // Simulator Mode switcher (Firearm vs Standalone Stab Mode)
+    this.simFirearmBtn.addEventListener('click', () => {
+      this.closeAllPopups();
+      this.sceneManager.setSimulatorMode('firearm');
+      this.showToast('โหมดอาวุธปืน (Firearm Ballistics)');
+    });
+    this.simStabBtn.addEventListener('click', () => {
+      this.closeAllPopups();
+      this.sceneManager.setSimulatorMode('stab');
+      this.showToast('โหมดอาวุธมีคม (Stab Mode): หมุนมุมกล้องแล้วแตะบนร่างกายเพื่อเล็งจุดแทง');
+    });
+
+    // Standalone Stab Mode controls
+    this.root.querySelectorAll<HTMLButtonElement>('.stab-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const bladeId = btn.dataset.blade as BladePresetId;
+        this.sceneManager.getStabController()?.setPresetId(bladeId);
+        this.root.querySelectorAll('.stab-preset-btn').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+      });
+    });
+
+    this.stabForceSlider.addEventListener('input', () => {
+      const val = Number(this.stabForceSlider.value);
+      this.stabForceValEl.textContent = `${val} N`;
+      this.sceneManager.getStabController()?.setThrustForceN(val);
+    });
+
+    this.stabRollSlider.addEventListener('input', () => {
+      const val = Number(this.stabRollSlider.value);
+      this.stabRollValEl.textContent = `${val}°`;
+      this.sceneManager.getStabController()?.setRollAngleDeg(val);
+    });
+
+    const setStabAim = (mode: StabAimDirectionMode) => {
+      this.sceneManager.getStabController()?.setAimDirectionMode(mode);
+      this.stabAimCameraBtn.classList.toggle('active', mode === 'camera');
+      this.stabAimNormalBtn.classList.toggle('active', mode === 'normal');
+    };
+    this.stabAimCameraBtn.addEventListener('click', () => setStabAim('camera'));
+    this.stabAimNormalBtn.addEventListener('click', () => setStabAim('normal'));
+
+    this.stabWithdrawBtn.addEventListener('click', () => {
+      const ctrl = this.sceneManager.getStabController();
+      if (!ctrl) return;
+      const next = !ctrl.isWithdrawMode();
+      ctrl.setWithdrawMode(next);
+      this.stabWithdrawBtn.classList.toggle('active', next);
+      this.stabWithdrawBtn.textContent = next ? 'Withdraw' : 'Embedded';
+    });
+
+    this.stabExecuteBtn.addEventListener('click', () => {
+      const ctrl = this.sceneManager.getStabController();
+      if (!ctrl) return;
+      if (!ctrl.hasAimTarget()) {
+        this.showToast('แตะบนร่างกายตัวละครเพื่อเลือกจุดแทงก่อน');
+        return;
+      }
+      ctrl.executeStab();
+    });
+
     // Mode switcher
     this.modeOrbitBtn.addEventListener('click', () => {
       this.sceneManager.setInteractionMode('orbit');
@@ -496,6 +640,7 @@ export class BallisticsHudController {
 
     // Crosshair tracking (desktop mouse) & tap pulse
     window.addEventListener('pointermove', (ev) => {
+      if (this.sceneManager.getSimulatorMode() === 'stab') return;
       if (this.sceneManager.getInteractionMode() !== 'aim') return;
       if (ev.pointerType === 'mouse') {
         this.crosshairEl.style.left = `${ev.clientX}px`;
@@ -514,7 +659,10 @@ export class BallisticsHudController {
           this.menuDrawerEl.classList.add('hidden');
           this.menuBtn.classList.remove('active');
         }
-        if (this.sceneManager.getInteractionMode() === 'aim') {
+        if (
+          this.sceneManager.getSimulatorMode() === 'firearm' &&
+          this.sceneManager.getInteractionMode() === 'aim'
+        ) {
           this.triggerHitPulse(ev.clientX, ev.clientY);
         }
       }
@@ -525,7 +673,11 @@ export class BallisticsHudController {
       this.sceneManager.resetAllShots();
       this.sceneManager.setXRayMode(false);
       this.resetReportUi();
-      this.showToast('ล้างรอยกระสุนทั้งหมดแล้ว');
+      this.showToast(
+        this.sceneManager.getSimulatorMode() === 'stab'
+          ? 'ล้างรอยแผลแทงและรีเซ็ตแล้ว'
+          : 'ล้างรอยกระสุนทั้งหมดแล้ว'
+      );
     });
 
     // Menu Drawer toggle
@@ -554,7 +706,7 @@ export class BallisticsHudController {
 
     // Report Bottom Sheet toggle
     this.reportTriggerBtn.addEventListener('click', () => {
-      if (!this.latestReport) return;
+      if (!this.latestReport && !this.latestStabReport) return;
       const willOpen = this.reportSheetEl.classList.contains('hidden');
       this.closeAllPopups(willOpen ? this.reportSheetEl : undefined);
       this.reportSheetEl.classList.toggle('hidden', !willOpen);
@@ -791,6 +943,7 @@ export class BallisticsHudController {
         this.sceneManager.resetAllShots();
         this.resetReportUi();
       } else if (e.key === ' ') {
+        if (this.sceneManager.getSimulatorMode() === 'stab') return;
         e.preventDefault();
         const nextMode = this.sceneManager.getInteractionMode() === 'aim' ? 'orbit' : 'aim';
         this.sceneManager.setInteractionMode(nextMode);
@@ -1014,7 +1167,8 @@ export class BallisticsHudController {
 
   // --- Sync UI from Scene Callbacks ---
   syncModeUi(mode: InteractionMode): void {
-    const isAim = mode === 'aim';
+    const isStab = this.sceneManager.getSimulatorMode() === 'stab';
+    const isAim = !isStab && mode === 'aim';
     this.modeOrbitBtn.classList.toggle('active', !isAim);
     this.modeAimBtn.classList.toggle('active', isAim);
     this.crosshairEl.classList.toggle('hidden', !isAim);
@@ -1023,6 +1177,46 @@ export class BallisticsHudController {
       this.crosshairEl.style.left = `${window.innerWidth * 0.5}px`;
       this.crosshairEl.style.top = `${window.innerHeight * 0.48}px`;
     }
+  }
+
+  syncSimulatorModeUi(mode: SimulatorMode): void {
+    const isStab = mode === 'stab';
+    this.simFirearmBtn.classList.toggle('active', !isStab);
+    this.simStabBtn.classList.toggle('active', isStab);
+
+    // Hide firearm controls cleanly when in Stab Mode; restore on switch back
+    this.firearmModeSwitcherEl.classList.toggle('hidden', isStab);
+    this.weaponPillBtn.classList.toggle('hidden', isStab);
+    this.weaponSheetEl.classList.add('hidden');
+    this.weaponPillBtn.classList.remove('active');
+    this.scrubberWrapEl.classList.toggle('hidden', isStab || !this.sceneManager.getScrubberState().hasShot);
+    this.stabControlsPanelEl.classList.toggle('hidden', !isStab);
+
+    if (isStab) {
+      this.crosshairEl.classList.add('hidden');
+      document.body.classList.remove('mode-aim-cursor');
+      this.reportSheetEl.classList.add('hidden');
+      this.reportTriggerBtn.classList.toggle('hidden', !this.latestStabReport);
+      this.syncStabAimUi(this.sceneManager.getStabController()?.hasAimTarget() ?? false);
+    } else {
+      this.syncModeUi(this.sceneManager.getInteractionMode());
+      this.reportSheetEl.classList.add('hidden');
+      this.reportTriggerBtn.classList.toggle('hidden', !this.latestReport);
+      if (this.latestReport) {
+        this.showShotReport(this.latestReport);
+      }
+    }
+  }
+
+  syncStabAimUi(hasTarget: boolean): void {
+    const anim = this.sceneManager.getStabController()?.getIsAnimating() ?? false;
+    this.stabExecuteBtn.disabled = !hasTarget || anim;
+  }
+
+  syncStabAnimatingUi(isAnimating: boolean): void {
+    const hasTarget = this.sceneManager.getStabController()?.hasAimTarget() ?? false;
+    this.stabExecuteBtn.disabled = isAnimating || !hasTarget;
+    this.stabExecuteBtn.textContent = isAnimating ? '⏳ Thrusting...' : '🗡 Execute Stab';
   }
 
   syncXRayUi(enabled: boolean, opacity: number): void {
@@ -1178,6 +1372,7 @@ export class BallisticsHudController {
 
   private resetReportUi(): void {
     this.latestReport = null;
+    this.latestStabReport = null;
     this.selectedVitalsTime = 0;
     this.scrubberMode = 'slowmo';
     this.scrubberModeBtn.classList.remove('mode-timelapse');
@@ -1659,6 +1854,106 @@ export class BallisticsHudController {
 
     // Show brief toast summarizing what was hit; user taps the glowing Report button to open full sheet
     this.showToast(`โดน: ${hitTargetsSummary || 'เนื้อเยื่ออ่อน'} — แตะปุ่ม "รายงาน" ด้านล่าง`);
+  }
+
+  showStabReport(report: StabTraumaReport): void {
+    this.latestStabReport = report;
+
+    const triageShortMap = { green: 'เขียว', yellow: 'เหลือง', red: 'แดง', black: 'ดำ' };
+    const triageDotMap = { green: '🟢', yellow: '🟡', red: '🔴', black: '⚫' };
+
+    this.reportTriggerBtn.className = `report-trigger-btn report-btn-${report.triageLevel} pop-in`;
+    this.reportTriggerBtn.textContent = `${triageDotMap[report.triageLevel]} Stab #${report.stabNumber} ▲`;
+
+    this.reportHeaderBadgeEl.className = `triage-pill triage-${report.triageLevel}`;
+    this.reportHeaderBadgeEl.textContent = `Stab #${report.stabNumber} • ${report.woundType} • Triage ${triageShortMap[report.triageLevel]}`;
+
+    const hitSummary =
+      report.penetratedStructures.length > 0
+        ? report.penetratedStructures.map((s) => s.name).join(' → ')
+        : 'Soft Tissue Only';
+    this.reportHeaderSubEl.textContent = `${report.weaponName} (${report.actualDepthCm.toFixed(1)} cm) → ${hitSummary}`;
+
+    const edgeMorphologyLabel: Record<StabTraumaReport['edgeType'], string> = {
+      single: 'Single-Edge (Sharp + Blunt/Fishtail corner)',
+      double: 'Double-Edge (Both ends sharply tapered)',
+      serrated: 'Serrated Spine (Sharp + Abraded blunt corner)',
+      round: 'Round Shaft (Pinpoint circular puncture)',
+    };
+
+    const structuresHtml =
+      report.penetratedStructures.length > 0
+        ? report.penetratedStructures
+            .map(
+              (s, idx) => `
+              <div class="flow-organ-pill ${s.isBoneStopImpact ? 'flow-step-shock' : 'flow-step-direct'}">
+                <span class="flow-step-idx">${idx + 1}</span>
+                <span>${s.name} (${s.nameTh})</span>
+                <span class="flow-step-meta">
+                  ${s.isBoneStopImpact ? `Bone Arrest @ ${s.entryDepthCm.toFixed(1)} cm` : `Depth ${s.entryDepthCm.toFixed(1)}–${s.exitDepthCm.toFixed(1)} cm · Thick ${s.thicknessCm.toFixed(1)} cm`}
+                </span>
+              </div>`
+            )
+            .join('')
+        : `<div class="flow-organ-pill flow-step-soft">Subcutaneous Fat &amp; Skeletal Muscle (${report.actualDepthCm.toFixed(1)} cm tract)</div>`;
+
+    const boneBanner = report.boneStop
+      ? `<div class="flow-bone-note">🦴 Cortical Bone Stop: arrested at <strong>${report.boneImpactName ?? 'Bone'}</strong> (${report.boneImpactMesh ?? '-'}) @ ${report.actualDepthCm.toFixed(1)} cm</div>`
+      : '';
+
+    const hiltBanner = report.hiltBruise
+      ? `<div class="forensic-note" style="margin-top:6px;"><strong>Hilt / Guard Contusion:</strong> Full blade immersion (${report.bladeLengthCm} cm) + ${report.tissueCompressionCm.toFixed(1)} cm tissue compression produced a guard bruise ring around the entry slit.</div>`
+      : '';
+
+    this.reportBodyEl.innerHTML = `
+      <div class="triage-banner triage-banner-${report.triageLevel}">
+        <div class="triage-banner-title">${report.triageLabelTh}</div>
+        <div class="triage-banner-window">⏱ Survival Window: ${report.survivalWindowTh}</div>
+      </div>
+
+      <div class="report-section">
+        <h3>🗡 Forensic Sharp-Force Wound Summary</h3>
+        <div class="forensic-grid">
+          <div><span>Wound Type</span><strong>${report.woundType} Wound${report.exitSlitWidthCm !== null ? ' (Entry + Exit)' : ''}</strong></div>
+          <div><span>Weapon</span><strong>${report.weaponName}</strong></div>
+          <div><span>Penetration Depth</span><strong>${report.actualDepthCm.toFixed(1)} cm / ${report.bladeLengthCm} cm${report.tissueCompressionCm > 0 ? ` (+${report.tissueCompressionCm.toFixed(1)} cm comp.)` : ''}</strong></div>
+          <div><span>Entry Slit Width</span><strong>${report.entrySlitWidthCm.toFixed(2)} cm${report.exitSlitWidthCm !== null ? ` • Exit ${report.exitSlitWidthCm.toFixed(2)} cm` : ''}</strong></div>
+          <div><span>Edge Morphology</span><strong>${edgeMorphologyLabel[report.edgeType]}</strong></div>
+          <div><span>Thrust / Roll</span><strong>${report.thrustForceN} N • ${report.rollAngleDeg}°</strong></div>
+          <div><span>Hilt Bruise</span><strong>${report.hiltBruise ? 'Present (Guard Impact)' : 'Absent'}</strong></div>
+          <div><span>Bone Stop</span><strong>${report.boneStop ? `Yes (${report.boneImpactName ?? 'Bone'})` : 'No'}</strong></div>
+        </div>
+        ${hiltBanner}
+      </div>
+
+      <div class="report-section">
+        <h3>🧬 Ordered Penetrated Structures (Depth &amp; True Thickness)</h3>
+        <div class="flow-organ-list">${structuresHtml}</div>
+        ${boneBanner}
+      </div>
+
+      <div class="report-section">
+        <h3>🩸 Estimated Hemorrhage Severity: ${report.hemorrhageSeverity}</h3>
+        <ul class="medical-list">
+          ${report.hemorrhageNotes.map((n) => `<li>${n}</li>`).join('')}
+        </ul>
+      </div>
+
+      <div class="report-section">
+        <h3>🚑 ATLS Sharp-Force First Aid &amp; Management</h3>
+        <ul class="medical-list list-atls">
+          ${report.firstAidAtlsTh.map((a) => `<li>${a}</li>`).join('')}
+        </ul>
+      </div>
+
+      <p class="disclaimer-note">
+        ⚠️ Sharp-force forensic simulation for medical &amp; anatomical education only. No ballistic temporary cavitation is modeled in Stab Mode.
+      </p>
+    `;
+
+    this.showToast(
+      `${report.woundType}: ${report.actualDepthCm.toFixed(1)} cm${report.boneStop ? ' (Bone Stop)' : ''} — แตะปุ่ม "Stab #${report.stabNumber}" ด้านล่าง`
+    );
   }
 
   showToast(message: string): void {
