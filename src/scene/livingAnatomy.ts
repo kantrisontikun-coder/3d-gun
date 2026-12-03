@@ -253,18 +253,19 @@ export class LivingAnatomyController {
           this.cardiacTamponadeSeverity = Math.min(1, this.cardiacTamponadeSeverity + 0.85);
         }
 
-        // 4. GI Perforation: yellow-green bile / gastric leak cloud around exact hit point
+        // 4. GI Perforation: yellow-green bile / gastric leak cloud strictly inside abdominal cavity
         if (GI_PERFORATION_ORGANS.has(oh.organId) && isDirectOrFrag && this.dynamicMeshes.length < 28) {
           const leak = MeshBuilder.CreateSphere(
             `fx_gi_leak_${Date.now()}_${this.dynamicMeshes.length}`,
-            { diameterX: 0.044, diameterY: 0.032, diameterZ: 0.038, segments: 12 },
+            { diameterX: 0.024, diameterY: 0.019, diameterZ: 0.021, segments: 10 },
             this.scene
           );
           leak.material = this.matGiBileLeak;
           leak.parent = this.bodyFXRoot;
-          leak.position.copyFrom(pt);
+          // Nudge slightly inward along Z so bile leak stays strictly behind anterior abdominal wall
+          leak.position.set(pt.x * 0.85, pt.y, pt.z * 0.65);
           leak.isPickable = false;
-          leak.metadata = { isGiLeak: true, basePos: pt.clone() };
+          leak.metadata = { isGiLeak: true, basePos: leak.position.clone() };
           this.dynamicMeshes.push(leak);
         }
 
@@ -272,7 +273,7 @@ export class LivingAnatomyController {
         if (FRACTURE_MARK_ORGANS.has(oh.organId) && isDirectOrFrag && this.dynamicMeshes.length < 32) {
           const mark = MeshBuilder.CreateSphere(
             `fx_organ_laceration_${Date.now()}_${this.dynamicMeshes.length}`,
-            { diameter: 0.022, segments: 8 },
+            { diameter: 0.018, segments: 8 },
             this.scene
           );
           mark.material = this.matFractureMark;
@@ -402,11 +403,11 @@ export class LivingAnatomyController {
       this.hemoperitoneumMesh.setEnabled(false);
     }
 
-    // 4. GI Perforation leak gentle spreading over Time-Lapse
+    // 4. GI Perforation leak gentle spreading over Time-Lapse (strictly inside abdomen)
     for (const m of this.dynamicMeshes) {
       if (m.metadata?.isGiLeak) {
-        const s = 0.75 + 0.95 * progress;
-        m.scaling.set(s, s * 0.85, s);
+        const s = 0.72 + 0.52 * progress;
+        m.scaling.set(s, s * 0.85, s * 0.85);
       }
     }
 

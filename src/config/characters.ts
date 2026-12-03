@@ -67,16 +67,16 @@ export const CHARACTER_PROFILES: Record<CharacterId, CharacterProfileConfig> = {
       ],
     },
     calibration: {
-      version: 2,
+      version: 3,
       notes:
-        'Visually verified across Front, Side, and Back X-Ray views: centered brain in upper cranium and shifted organRoot anteriorly (+0.012) to tuck lumbar spine inside lower back curve.',
+        'Visually verified across Front, Side, and Back Normal + X-Ray views: brain tucked cleanly inside posterior cranium, lumbar spine inside lower back curve, and detached outer jacket/bag straps hidden by default.',
       spineReferenceBone: '上半身',
       organRoot: {
         position: { x: 0, y: 1.06, z: 0.012 },
         rotation: { x: 0, y: 0, z: 0 },
         scale: { x: 0.65, y: 0.96, z: 0.76 },
       },
-      brainScale: { x: 0.86, y: 0.86, z: 0.86 },
+      brainScale: { x: 0.78, y: 0.8, z: 0.72 },
       landmarksNormalizedY: {
         xiphoid: 1.215,
         costalMargin: 1.145,
@@ -84,7 +84,7 @@ export const CHARACTER_PROFILES: Record<CharacterId, CharacterProfileConfig> = {
         umbilicus: 1.045,
       },
       perOrganOffsets: {
-        brain: { x: 0, y: 0.048, z: 0.022 },
+        brain: { x: 0, y: 0.048, z: 0.042 },
         heart: { x: 0, y: 0, z: 0 },
         lungs: { x: 0, y: 0, z: 0 },
         aorta: { x: 0, y: 0, z: 0 },
@@ -104,10 +104,13 @@ export const CHARACTER_PROFILES: Record<CharacterId, CharacterProfileConfig> = {
       hiddenMeshesByDefault: [
         'Hair Back',
         'Glass Shirt',
+        'Glass Belt',
         'Cloth Sleeve',
         'Cloth',
+        'Up Belt',
         'Down',
         'Down Bag',
+        'Down Belt',
         'Down Sticker',
         'Star',
       ],
