@@ -208,20 +208,16 @@ export async function loadCharacterModel(
   // and never transform the same shared POSITION buffer more than once!
   const isStaticRig = result.animationGroups.length === 0;
   if (isStaticRig) {
-    const bakedPosBuffers = new Set<unknown>();
+    // Use explicit per-profile bakeStaticSkeleton flag (zero fragile heuristics):
+    // - character.glb (bakeStaticSkeleton: true): Z-up static rig where EVERY skinned sub-mesh MUST run
+    //   applySkeleton() before detaching skeleton (exact proven behavior from 8a05d40). Note: glTF sub-meshes
+    //   may share the same underlying ArrayBuffer view, so never skip by posData identity here!
+    // - lynae.glb (bakeStaticSkeleton: false): upright Y-up MMD shared-VertexBuffer rig where detaching
+    //   skeleton directly preserves the exact standing geometry without collapsing shared buffers.
     for (const abstractMesh of allRenderMeshes) {
       if (abstractMesh instanceof Mesh && abstractMesh.skeleton) {
         abstractMesh.computeWorldMatrix(true);
-        const rawBb = abstractMesh.getBoundingInfo().boundingBox;
-        const rawSizeY = rawBb.maximum.y - rawBb.minimum.y;
-        const rawSizeZ = rawBb.maximum.z - rawBb.minimum.z;
-        const posVb = abstractMesh.getVertexBuffer('position');
-        const posData = posVb?.getData();
-
-        // Only bake skeleton if raw geometry is lying down (Z-up like character.glb) and buffer not yet baked
-        const needsPoseBake = rawSizeZ > rawSizeY * 1.15;
-        if (needsPoseBake && posData && !bakedPosBuffers.has(posData)) {
-          bakedPosBuffers.add(posData);
+        if (profile.normalize.bakeStaticSkeleton) {
           abstractMesh.applySkeleton(abstractMesh.skeleton);
         }
         abstractMesh.skeleton = null;

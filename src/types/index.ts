@@ -96,6 +96,8 @@ export interface CharacterProfileConfig {
   normalize: {
     targetHeight: number;
     rotateYRad: number;
+    /** True for Z-up static rigged GLBs (e.g. character.glb) whose sub-meshes need CPU applySkeleton() bake; false for already-upright MMD shared-buffer GLBs (e.g. lynae.glb) */
+    bakeStaticSkeleton: boolean;
     /** Material/layer substrings excluded from height & ground calculation (e.g. long back hair) */
     boundsExcludePatterns: string[];
   };
