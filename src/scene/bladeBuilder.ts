@@ -69,9 +69,23 @@ export function disposeStabMeshSafely(mesh: AbstractMesh | null | undefined): vo
   mesh.dispose(false, true);
 }
 
+const _scratchNegWidth = new Vector3();
+const _scratchRotMat = Matrix.Identity();
+const _scratchBladeWidthWorld = new Vector3();
+const _scratchSlitAxis = new Vector3();
+const _scratchCuttingAxis = new Vector3();
+const _scratchNorm = new Vector3();
+const _scratchBaseMat = Matrix.Identity();
+const _scratchBaseX = new Vector3();
+const _scratchBaseY = new Vector3();
+const _scratchPlaneY = new Vector3();
+
 /**
- * Aligns a TransformNode so local (0,0,0) sits at `originWorld`,
- * local +X = basis.widthAxis, local +Y = basis.thicknessAxis, local +Z = basis.forward.
+ * Aligns a TransformNode in the canonical HD blade coordinate frame so local (0,0,0) sits at `originWorld`:
+ * - local +X = basis.thicknessAxis (blade flat normal)
+ * - local +Y = -basis.widthAxis (blade width / spine; cutting edge is -Y -> +basis.widthAxis)
+ * - local +Z = basis.forward (penetration axis hilt -> tip)
+ * Determinant is strictly +1 (proper rotation) with zero per-frame allocations.
  */
 export function alignNodeToBladeBasis(
   node: TransformNode,
@@ -80,12 +94,12 @@ export function alignNodeToBladeBasis(
 ): void {
   if (!isFiniteVector3(originWorld)) return;
   node.position.copyFrom(originWorld);
-  const rotMat = Matrix.Identity();
-  Matrix.FromXYZAxesToRef(basis.widthAxis, basis.thicknessAxis, basis.forward, rotMat);
+  _scratchNegWidth.set(-basis.widthAxis.x, -basis.widthAxis.y, -basis.widthAxis.z);
+  Matrix.FromXYZAxesToRef(basis.thicknessAxis, _scratchNegWidth, basis.forward, _scratchRotMat);
   if (!node.rotationQuaternion) {
     node.rotationQuaternion = new Quaternion();
   }
-  Quaternion.FromRotationMatrixToRef(rotMat, node.rotationQuaternion);
+  Quaternion.FromRotationMatrixToRef(_scratchRotMat, node.rotationQuaternion);
 }
 
 function tagNonPickable(mesh: AbstractMesh, isWoundDecal = false): void {
@@ -278,22 +292,19 @@ export function getCachedWoundDecalTexture(
 }
 
 /**
- * Computes the decal roll angle around `surfaceNormal` so the slit texture's local +X
- * matches `basis.widthAxis` projected onto the skin tangent plane.
+ * Computes the exact Babylon.js `MeshBuilder.CreateDecal` roll angle around `surfaceNormal`
+ * so the projected decal's local +X (+U texture axis, long axis of the wound slit) aligns
+ * with `cuttingEdgeTangent` (`dot === +1.0` for all normals and roll angles).
  */
-function computeDecalAngle(surfaceNormal: Vector3, widthAxis: Vector3): number {
-  const n = surfaceNormal.clone().normalize();
-  const refUp = Math.abs(Vector3.Dot(n, Vector3.Up())) > 0.98 ? Vector3.Right() : Vector3.Up();
-  const tangentX = Vector3.Cross(refUp, n).normalize();
-  const tangentY = Vector3.Cross(n, tangentX).normalize();
-
-  const projected = widthAxis.subtract(n.scale(Vector3.Dot(widthAxis, n)));
-  if (projected.lengthSquared() < 1e-6) {
-    return 0;
-  }
-  projected.normalize();
-  const px = Vector3.Dot(projected, tangentX);
-  const py = Vector3.Dot(projected, tangentY);
+function computeDecalAngleForSlit(surfaceNormal: Vector3, cuttingEdgeTangent: Vector3): number {
+  const yaw = -Math.atan2(surfaceNormal.z, surfaceNormal.x) - Math.PI / 2;
+  const len = Math.sqrt(surfaceNormal.x * surfaceNormal.x + surfaceNormal.z * surfaceNormal.z);
+  const pitch = Math.atan2(surfaceNormal.y, len);
+  Matrix.RotationYawPitchRollToRef(yaw, pitch, 0, _scratchBaseMat);
+  Vector3.TransformNormalToRef(Vector3.Right(), _scratchBaseMat, _scratchBaseX);
+  Vector3.TransformNormalToRef(Vector3.Up(), _scratchBaseMat, _scratchBaseY);
+  const px = Vector3.Dot(cuttingEdgeTangent, _scratchBaseX);
+  const py = Vector3.Dot(cuttingEdgeTangent, _scratchBaseY);
   return Math.atan2(py, px);
 }
 
@@ -303,6 +314,8 @@ export interface WoundDecalOptions {
   readonly position: Vector3;
   readonly worldNormal: Vector3;
   readonly basis: BladeBasis;
+  /** Actual world matrix of the blade at impact (preferred source of world-space +Y blade-width axis) */
+  readonly bladeWorldMatrix?: Matrix;
   readonly slitWidthCm: number;
   readonly edgeType: BladeEdgeType;
   readonly hiltBruise: boolean;
@@ -312,9 +325,9 @@ export interface WoundDecalOptions {
 }
 
 /**
- * Projects a skin-conforming wound decal with world-space normal and incremental zOffset.
- * Falls back cleanly to `cullBackFaces = false` and a tangent-aligned non-pickable plane
- * so entry and exit wounds NEVER silently fail on thin or curved back torso meshes.
+ * Projects a skin-conforming wound decal oriented directly from the blade's ACTUAL world-space +Y
+ * (blade-width) vector projected onto the skin tangent plane.
+ * Re-centers projected vertices around `position` so slow-mo scaling (`0.15 -> 1.0`) scales in place.
  */
 export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
   const {
@@ -323,6 +336,7 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
     position,
     worldNormal,
     basis,
+    bladeWorldMatrix,
     slitWidthCm,
     edgeType,
     hiltBruise,
@@ -335,8 +349,34 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
     return null;
   }
 
-  const norm = worldNormal.clone().normalize();
-  const angle = computeDecalAngle(norm, basis.widthAxis);
+  _scratchNorm.copyFrom(worldNormal).normalize();
+  const norm = _scratchNorm.clone();
+
+  // Compute blade's ACTUAL world-space +Y (blade-width axis: spine direction, -Y is cutting edge)
+  if (bladeWorldMatrix) {
+    Vector3.TransformNormalToRef(Vector3.Up(), bladeWorldMatrix, _scratchBladeWidthWorld);
+  } else {
+    _scratchBladeWidthWorld.set(-basis.widthAxis.x, -basis.widthAxis.y, -basis.widthAxis.z);
+  }
+
+  // Project bladeWidthWorld onto the skin tangent plane: slitAxis = normalize(w - n * dot(w, n))
+  const dotWN = Vector3.Dot(_scratchBladeWidthWorld, norm);
+  _scratchSlitAxis.set(
+    _scratchBladeWidthWorld.x - norm.x * dotWN,
+    _scratchBladeWidthWorld.y - norm.y * dotWN,
+    _scratchBladeWidthWorld.z - norm.z * dotWN
+  );
+  if (_scratchSlitAxis.lengthSquared() < 1e-6) {
+    // Rare degenerate case: blade width axis nearly parallel to skin normal -> orthogonal fallback
+    const refUp = Math.abs(Vector3.Dot(norm, Vector3.Up())) > 0.95 ? Vector3.Right() : Vector3.Up();
+    Vector3.CrossToRef(refUp, norm, _scratchSlitAxis);
+  }
+  _scratchSlitAxis.normalize();
+
+  // Wound texture places sharp cutting-edge apex at +U and blunt/serrated spine at -U.
+  // Since canonical blade +Y points toward spine and -Y toward cutting edge, +U aligns with -slitAxis.
+  _scratchCuttingAxis.set(-_scratchSlitAxis.x, -_scratchSlitAxis.y, -_scratchSlitAxis.z);
+  const angle = computeDecalAngleForSlit(norm, _scratchCuttingAxis);
 
   // Size decal slightly larger than slit width to include wet crimson margin / hilt bruise halo
   const baseExtentWorld = Math.max(
@@ -367,6 +407,8 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
         m.dispose(false, true);
         return null;
       }
+      // Non-skinned CreateDecal already centers vertices around local (0,0,0) with m.position === position,
+      // so replay scaling (0.15 -> 1.0) scales cleanly in place around the exact skin hit point.
       return m;
     } catch {
       return null;
@@ -375,22 +417,14 @@ export function createWoundDecalMesh(opts: WoundDecalOptions): Mesh | null {
 
   decal = tryProjectFrontOnly();
 
-  // Tangent-aligned surface plane fallback guarantees entry/exit wounds stay strictly at exact skin point
+  // Tangent-aligned surface plane fallback built directly from (cuttingEdgeAxis, surfaceNormal)
   if (!decal) {
     const plane = MeshBuilder.CreatePlane(name, { size: baseExtentWorld }, scene);
     plane.position.copyFrom(position.add(norm.scale(0.0024)));
-    const projectedX = basis.widthAxis.subtract(norm.scale(Vector3.Dot(basis.widthAxis, norm)));
-    const xAxis =
-      projectedX.lengthSquared() > 1e-6
-        ? projectedX.normalize()
-        : Vector3.Cross(
-            Math.abs(Vector3.Dot(norm, Vector3.Up())) > 0.95 ? Vector3.Right() : Vector3.Up(),
-            norm
-          ).normalize();
-    const yAxis = Vector3.Cross(norm, xAxis).normalize();
-    const rotMat = Matrix.Identity();
-    Matrix.FromXYZAxesToRef(xAxis, yAxis, norm, rotMat);
-    plane.rotationQuaternion = Quaternion.FromRotationMatrix(rotMat);
+    Vector3.CrossToRef(norm, _scratchCuttingAxis, _scratchPlaneY);
+    _scratchPlaneY.normalize();
+    Matrix.FromXYZAxesToRef(_scratchCuttingAxis, _scratchPlaneY, norm, _scratchRotMat);
+    plane.rotationQuaternion = Quaternion.FromRotationMatrix(_scratchRotMat);
     decal = plane;
   }
 
@@ -424,12 +458,11 @@ export interface BuiltBladeAssembly {
 
 /**
  * Generates high-detail 3D blade + guard + hilt geometry via `hdWeaponMeshes.ts`.
- * STRICT LOCAL ORIGIN (calibrated to organBuilder.ts 1 unit = 1 m = 100 cm):
+ * STRICT CANONICAL LOCAL FRAME (calibrated to organBuilder.ts 1 unit = 1 m = 100 cm):
  * - z = 0 is the guard / ricasso (base of the blade — handles never clip inside body)
- * - Blade spans strictly [0, +bladeLength] (tip at z = +bladeLength)
- * - Handle / hilt spans strictly [-handleLength, 0]
- * - Rotated +90 deg around Z so HD weapon's -Y primary cutting edge maps to +X
- *   and ±X blade flats map to ±Y (matching `stabEngine.ts` BladeBasis).
+ * - +Z: penetration axis (blade spans strictly [0, +bladeLength], handle spans [-handleLength, 0])
+ * - +Y: blade width axis (spine +Y, cutting edge -Y, long axis of wound slit)
+ * - +X: blade thickness normal (blade flats)
  * All created meshes are strictly non-pickable (`isPickable = false`).
  */
 export function buildBladeAssembly(
@@ -445,8 +478,7 @@ export function buildBladeAssembly(
     preset.bladeLengthCm,
     CM_TO_WORLD
   );
-  // Map HD canonical frame (-Y cutting edge, ±X flats, +Z tip) -> Stab frame (+X cutting edge, ±Y flats, +Z tip)
-  hdRoot.rotation.z = Math.PI / 2;
+  // Keep canonical HD coordinate frame untouched (+Z tip, ±Y width, ±X thickness)
   hdRoot.parent = root;
 
   const bladeLen = preset.bladeLengthCm * CM_TO_WORLD;
@@ -516,17 +548,17 @@ export function buildBladeAssembly(
       tipAccent.position.z = shaftLen + tipLen * 0.52;
       registerAccent(tipAccent);
     } else {
-      // Measure transformed +X blade edge extents along z in root local space
+      // Measure canonical ±Y blade width extents along z in root local space (-Y = cutting edge, +Y = spine/top edge)
       hdRoot.computeWorldMatrix(true);
-      let bladeMaxX = maxW * 0.5;
-      let bladeMinX = -maxW * 0.5;
+      let bladeMaxY = maxW * 0.5;
+      let bladeMinY = -maxW * 0.5;
       for (const m of meshes) {
         if (m.isDisposed()) continue;
         m.computeWorldMatrix(true);
         const bb = m.getBoundingInfo().boundingBox;
         if (bb.maximumWorld.z > 0.002) {
-          bladeMaxX = Math.max(bladeMaxX, bb.maximumWorld.x);
-          bladeMinX = Math.min(bladeMinX, bb.minimumWorld.x);
+          bladeMaxY = Math.max(bladeMaxY, bb.maximumWorld.y);
+          bladeMinY = Math.min(bladeMinY, bb.minimumWorld.y);
         }
       }
 
@@ -540,13 +572,13 @@ export function buildBladeAssembly(
         const z = (1 - u) * bladeLen;
         const taperU = Math.min(1, u / taperSpan);
         const widthScale = u === 0 ? 0.02 : 0.06 + 0.94 * Math.pow(taperU, 0.72);
-        const soriOffset = preset.id === 'katana' ? -0.015 * Math.sin(u * Math.PI) : 0;
-        const edgeX = bladeMaxX * widthScale + soriOffset + 0.0008;
-        primaryEdgePath.push(new Vector3(edgeX, 0, z));
+        const soriOffset = preset.id === 'katana' ? 0.015 * Math.sin(u * Math.PI) : 0;
+        const edgeY = bladeMinY * widthScale + soriOffset - 0.0008;
+        primaryEdgePath.push(new Vector3(0, edgeY, z));
 
         if (preset.edgeType === 'double') {
-          const secX = bladeMinX * widthScale + soriOffset - 0.0008;
-          secondaryEdgePath.push(new Vector3(secX, 0, z));
+          const secY = bladeMaxY * widthScale + soriOffset + 0.0008;
+          secondaryEdgePath.push(new Vector3(0, secY, z));
         }
       }
 
@@ -626,7 +658,7 @@ export function buildBladeAssembly(
 /**
  * Builds the X-Ray internal wound channel:
  * - Thin cylinder for `ice_pick` (round shaft)
- * - Tapered flat wedge (`ExtrudeShapeCustom`) aligned to `rollAngleRad` and `channelLengthCm` for bladed weapons
+ * - Tapered flat wedge (`ExtrudeShapeCustom`) aligned to canonical blade frame (±Y width, ±X thickness, +Z depth)
  * Never builds a thick ballistic tube. Assigned dedicated `renderingGroupId` with proper alpha.
  */
 export function buildWoundChannelMesh(
@@ -660,13 +692,13 @@ export function buildWoundChannelMesh(
     const halfW = Math.max(0.004, preset.maxWidthCm * 0.5 * CM_TO_WORLD);
     const halfT = Math.max(0.0012, preset.thicknessCm * 0.55 * CM_TO_WORLD);
 
-    // Sharp flat blade wedge cross-section in XY plane (wide along X, thin along Y)
+    // Sharp flat blade wedge cross-section in canonical XY plane (wide along ±Y, thin along ±X)
     const shape: Vector3[] = [
-      new Vector3(halfW, 0, 0),
-      new Vector3(0, halfT, 0),
-      new Vector3(-halfW, 0, 0),
-      new Vector3(0, -halfT, 0),
-      new Vector3(halfW, 0, 0),
+      new Vector3(0, halfW, 0),
+      new Vector3(halfT, 0, 0),
+      new Vector3(0, -halfW, 0),
+      new Vector3(-halfT, 0, 0),
+      new Vector3(0, halfW, 0),
     ];
 
     const segs = 12;

@@ -56,9 +56,9 @@ export const HD_WEAPON_DIMENSIONS_M: Readonly<Record<HDWeaponArchetype, HDWeapon
     spineThicknessM: 0.0072,
   },
   chef_knife: {
-    bladeLengthM: 0.205,
+    bladeLengthM: 0.20,
     handleLengthM: 0.13,
-    totalLengthM: 0.335,
+    totalLengthM: 0.33,
     bladeWidthM: 0.046,
     spineThicknessM: 0.0029,
   },
@@ -1221,9 +1221,10 @@ function buildChefKnife(ctx: BuildContext, bladeLen: number): void {
     const z = u * bladeLen;
 
     // Straight spine dropping gently near tip
-    const spineY = spineBaseY - 0.007 * Math.pow(u, 2.4);
-    // Tall heel sweeping smoothly upward along a classic French/Gyuto belly curve to fine tip
-    const edgeY = spineBaseY - heelHeight + heelHeight * Math.pow(u, 1.38);
+    const spineDropTip = 0.007;
+    const spineY = spineBaseY - spineDropTip * Math.pow(u, 2.4);
+    // Tall heel sweeping smoothly upward along a classic French/Gyuto belly curve to meet spine cleanly at tip
+    const edgeY = spineBaseY - heelHeight + (heelHeight - spineDropTip) * Math.pow(u, 1.38);
     const localH = Math.max(0.0005, spineY - edgeY);
     const bevelY = edgeY + Math.min(0.0055, localH * 0.22);
 
