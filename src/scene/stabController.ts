@@ -36,9 +36,9 @@ import {
 } from './stabEngine';
 import type { ReplayScrubberState, SlowMoSpeed } from '../types';
 import {
+  createStabReplayPhases,
   getMeleePhaseLabel,
   MELEE_REPLAY_DURATIONS_SEC,
-  STAB_REPLAY_PHASES,
   type StabReplaySnapshot,
 } from './meleeReplayTypes';
 import type { CommittedOrganDamage, TraumaRegistry } from './traumaRegistry';
@@ -237,6 +237,7 @@ export class StabController {
   private replaySpeed: SlowMoSpeed = 'ultra';
   private replayObserver: Observer<Scene> | null = null;
   private readonly replayScratchPos = new Vector3();
+  private readonly replayScratchNegWidth = new Vector3();
   private readonly replayScratchRotMat = Matrix.Identity();
 
   // Mobile Tap vs. Drag & Multi-Touch pointer state
@@ -414,8 +415,7 @@ export class StabController {
       this.replayPlaying = false;
       this.replayProgress = 1;
       if (this.replayWound && !this.replayWound.isDisposed()) {
-        const ch = this.replayWound.woundChannel;
-        if (ch && !ch.isDisposed()) ch.scaling.z = 1;
+        this.restoreStabReplayVisuals(this.replaySnapshot, this.replayWound);
       }
       this.emitReplayState();
     }
@@ -532,6 +532,24 @@ export class StabController {
     return true;
   }
 
+  private restoreStabReplayVisuals(snap: StabReplaySnapshot, wound: CommittedStabWound): void {
+    if (snap.latestEntryWound && !snap.latestEntryWound.isDisposed()) {
+      snap.latestEntryWound.isVisible = true;
+      snap.latestEntryWound.scaling.set(1, 1, 1);
+    }
+    if (snap.latestExitWound && !snap.latestExitWound.isDisposed()) {
+      snap.latestExitWound.isVisible = true;
+      snap.latestExitWound.scaling.set(1, 1, 1);
+    }
+    const ch = wound.woundChannel;
+    if (ch && !ch.isDisposed()) {
+      ch.scaling.z = 1;
+      ch.isVisible = this.xrayEnabled;
+    }
+    wound.blade.applyBloodStain(snap.stainTarget, snap.maxDepthRatio);
+    this.bloodSystem?.restoreWoundReplayVisuals(snap.woundId);
+  }
+
   clearReplayState(restoreFinalPose: boolean): void {
     this.stopReplayObserver();
     const prevSnap = this.replaySnapshot;
@@ -542,10 +560,7 @@ export class StabController {
     this.replayPlaying = false;
 
     if (restoreFinalPose && prevSnap && prevWound && !prevWound.isDisposed()) {
-      const ch = prevWound.woundChannel;
-      if (ch && !ch.isDisposed()) {
-        ch.scaling.z = 1;
-      }
+      this.restoreStabReplayVisuals(prevSnap, prevWound);
       if (prevWound.isEmbedded) {
         prevWound.blade.setVisible(true);
         this.applyBladeTransformZeroAlloc(
@@ -593,16 +608,33 @@ export class StabController {
   private recordReplaySnapshot(
     wound: CommittedStabWound,
     bladeLenWorld: number,
-    targetVisualEmbedWorld: number
+    targetVisualEmbedWorld: number,
+    stainTarget: number,
+    maxDepthRatio: number
   ): StabReplaySnapshot {
     const basis = wound.result.basis;
+    this.replayScratchNegWidth.set(-basis.widthAxis.x, -basis.widthAxis.y, -basis.widthAxis.z);
     Matrix.FromXYZAxesToRef(
-      basis.widthAxis,
       basis.thicknessAxis,
+      this.replayScratchNegWidth,
       basis.forward,
       this.replayScratchRotMat
     );
     const orientation = Quaternion.FromRotationMatrix(this.replayScratchRotMat);
+    const clampedEmbed = Math.min(targetVisualEmbedWorld, bladeLenWorld);
+    const isHiltStopped = clampedEmbed >= bladeLenWorld * 0.95;
+
+    let exitProgress = 1.1;
+    if (
+      wound.exitDecal &&
+      wound.result.isPerforating &&
+      wound.result.bodyThicknessCm !== null &&
+      wound.result.actualDepthCm > 0
+    ) {
+      const exitFrac = Math.max(0.05, Math.min(1, wound.result.bodyThicknessCm / wound.result.actualDepthCm));
+      exitProgress = 0.25 + 0.5 * exitFrac;
+    }
+
     return {
       kind: 'stab',
       woundId: wound.woundId,
@@ -611,10 +643,16 @@ export class StabController {
       forward: basis.forward.clone(),
       orientation,
       bladeLengthWorld: bladeLenWorld,
-      clampedEmbedDepthWorld: Math.min(targetVisualEmbedWorld, bladeLenWorld),
+      clampedEmbedDepthWorld: clampedEmbed,
       approachPullbackWorld: THRUST_PULLBACK_WORLD,
+      exitProgress,
+      stainTarget,
+      maxDepthRatio,
+      latestEntryWound: wound.entryDecal,
+      latestExitWound: wound.exitDecal,
+      latestBloodMeshes: this.bloodSystem?.getWoundBloodMeshes(wound.woundId) ?? [],
       severed: false,
-      phases: STAB_REPLAY_PHASES,
+      phases: createStabReplayPhases(isHiltStopped, wound.result.actualDepthCm),
     };
   }
 
@@ -653,9 +691,10 @@ export class StabController {
 
   /**
    * Pure kinematic stab replay driven solely by normalized progress t in [0, 1]:
-   * - 0.00–0.25: Approach to entry point
-   * - 0.25–0.75: Linear penetration along exact entry vector up to strict z = 0 hilt-stop
-   * - 0.75–1.00: Hold / embedded finish
+   * - t < 0.25: Approach before touching skin — hide ONLY latest entry/exit wound & latest blood meshes
+   * - 0.25 <= t <= 0.75: Penetration — smoothly scale entry wound (0.15 -> 1.0), reveal exit wound at exitProgress,
+   *   and reveal blood progressively after t >= 0.30
+   * - t > 0.75: Full visibility at full scale on all latest wound/blood meshes
    */
   private applyStabReplayAtProgress(progress01: number): void {
     const snap = this.replaySnapshot;
@@ -666,21 +705,74 @@ export class StabController {
     let embedDepthWorld: number;
     let channelScaleZ: number;
 
+    const entryWound = snap.latestEntryWound;
+    const exitWound = snap.latestExitWound;
+    const ch = wound.woundChannel;
+
     if (progress01 < 0.25) {
       const u = progress01 / 0.25;
       embedDepthWorld = -snap.approachPullbackWorld * (1 - u);
       channelScaleZ = 0.01;
-    } else if (progress01 < 0.75) {
+      if (entryWound && !entryWound.isDisposed()) {
+        entryWound.isVisible = false;
+      }
+      if (exitWound && !exitWound.isDisposed()) {
+        exitWound.isVisible = false;
+      }
+      for (let i = 0; i < snap.latestBloodMeshes.length; i++) {
+        const bm = snap.latestBloodMeshes[i];
+        if (!bm.isDisposed()) bm.isVisible = false;
+      }
+      if (ch && !ch.isDisposed()) {
+        ch.isVisible = false;
+      }
+      wound.blade.applyBloodStain(0, 0.1);
+    } else if (progress01 <= 0.75) {
       const u = (progress01 - 0.25) / 0.5;
       embedDepthWorld = snap.clampedEmbedDepthWorld * u;
       channelScaleZ = Math.max(0.02, Math.min(1, u));
+
+      if (entryWound && !entryWound.isDisposed()) {
+        entryWound.isVisible = true;
+        const entryScale = 0.15 + 0.85 * Math.min(1, u / 0.35);
+        entryWound.scaling.set(entryScale, entryScale, entryScale);
+      }
+      if (exitWound && !exitWound.isDisposed()) {
+        if (progress01 >= snap.exitProgress) {
+          exitWound.isVisible = true;
+          const exitSpan = Math.max(0.05, Math.min(0.18, 0.75 - snap.exitProgress));
+          const exitScale = 0.2 + 0.8 * Math.min(1, (progress01 - snap.exitProgress) / exitSpan);
+          exitWound.scaling.set(exitScale, exitScale, exitScale);
+        } else {
+          exitWound.isVisible = false;
+        }
+      }
+      if (ch && !ch.isDisposed()) {
+        ch.isVisible = this.xrayEnabled;
+      }
+      wound.blade.applyBloodStain(
+        snap.stainTarget * Math.min(1, u * 1.2),
+        Math.max(0.12, Math.min(1, u * snap.maxDepthRatio))
+      );
     } else {
       embedDepthWorld = snap.clampedEmbedDepthWorld;
       channelScaleZ = 1;
+      if (entryWound && !entryWound.isDisposed()) {
+        entryWound.isVisible = true;
+        entryWound.scaling.set(1, 1, 1);
+      }
+      if (exitWound && !exitWound.isDisposed()) {
+        exitWound.isVisible = true;
+        exitWound.scaling.set(1, 1, 1);
+      }
+      if (ch && !ch.isDisposed()) {
+        ch.isVisible = this.xrayEnabled;
+      }
+      wound.blade.applyBloodStain(snap.stainTarget, snap.maxDepthRatio);
     }
 
+    this.bloodSystem?.syncStabReplayProgress(snap.woundId, progress01, snap.exitProgress);
     this.applyBladeTransformZeroAlloc(wound.blade.root, snap, embedDepthWorld);
-    const ch = wound.woundChannel;
     if (ch && !ch.isDisposed()) {
       ch.scaling.z = channelScaleZ;
     }
@@ -1063,8 +1155,11 @@ export class StabController {
     this.isAnimating = true;
     this.callbacks.onAnimationStateChanged?.(true);
 
-    // Build active solid 3D blade with blood stain overlay support
+    // Build active solid 3D blade with blood stain overlay support and orient at impact pose
     const blade = buildBladeAssembly(this.scene, preset, false, `stab_active_${slot.sequenceNumber}`);
+    alignNodeToBladeBasis(blade.root, result.entryPoint, result.basis);
+    blade.root.computeWorldMatrix(true);
+    const bladeImpactWorldMatrix = blade.root.getWorldMatrix().clone();
 
     // Build X-Ray wound channel (revealed progressively during thrust)
     const channel = buildWoundChannelMesh(
@@ -1080,13 +1175,14 @@ export class StabController {
       channel.scaling.z = 0.01;
     }
 
-    // Pre-create entry & validated exit decals with incremental zOffset (zero Z-fighting on overlapping stabs)
+    // Pre-create entry & validated exit decals oriented directly from the blade's ACTUAL world-space +Y
     const entryDecal = createWoundDecalMesh({
       scene: this.scene,
       sourceMesh: result.entryMesh,
       position: result.entryPoint,
       worldNormal: result.entryNormal,
       basis: result.basis,
+      bladeWorldMatrix: bladeImpactWorldMatrix,
       slitWidthCm: result.report.entrySlitWidthCm,
       edgeType: preset.edgeType,
       hiltBruise: result.hiltBruise,
@@ -1106,6 +1202,7 @@ export class StabController {
         position: result.exitPoint,
         worldNormal: result.exitNormal,
         basis: result.basis,
+        bladeWorldMatrix: bladeImpactWorldMatrix,
         slitWidthCm: result.report.exitSlitWidthCm ?? result.report.entrySlitWidthCm * 0.75,
         edgeType: preset.edgeType,
         hiltBruise: false,
@@ -1293,13 +1390,19 @@ export class StabController {
       }
       if (punctureEmitted) return;
       punctureEmitted = true;
-      recordedSnapshot = this.recordReplaySnapshot(wound, bladeLenWorld, targetVisualEmbedWorld);
       this.callbacks.onStabPuncture?.({
         woundId: wound.woundId,
         result,
         isEmbedded: true,
         zOffsetSlot,
       });
+      recordedSnapshot = this.recordReplaySnapshot(
+        wound,
+        bladeLenWorld,
+        targetVisualEmbedWorld,
+        stainTarget,
+        maxDepthRatio
+      );
     };
 
     const emitExitPunctureOnce = () => {
@@ -1312,6 +1415,9 @@ export class StabController {
         isEmbedded: wound.isEmbedded,
         zOffsetSlot,
       });
+      if (recordedSnapshot) {
+        recordedSnapshot.latestBloodMeshes = this.bloodSystem?.getWoundBloodMeshes(wound.woundId) ?? [];
+      }
     };
 
     const triggerWithdrawalOnce = (withAudio: boolean) => {
@@ -1356,6 +1462,7 @@ export class StabController {
       this.isAnimating = false;
       this.callbacks.onAnimationStateChanged?.(false);
       if (this.enabled && recordedSnapshot && !wound.isDisposed()) {
+        recordedSnapshot.latestBloodMeshes = this.bloodSystem?.getWoundBloodMeshes(wound.woundId) ?? [];
         this.activateReplaySnapshot(wound, recordedSnapshot);
       }
       if (!completionEmitted) {

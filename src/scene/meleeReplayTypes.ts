@@ -1,4 +1,4 @@
-import type { Quaternion, Vector3 } from '@babylonjs/core';
+import type { Mesh, Quaternion, Vector3 } from '@babylonjs/core';
 import type { SlowMoSpeed } from '../types';
 import type { BladePresetId } from './bladePresets';
 import type { SlashWeaponId } from './slashWeapons';
@@ -22,6 +22,19 @@ export const STAB_REPLAY_PHASES: MeleeReplayPhaseLabels = {
   phase3: '3/3 สุดด้าม / ปักคา',
 };
 
+export function createStabReplayPhases(
+  isHiltStopped: boolean,
+  actualDepthCm: number
+): MeleeReplayPhaseLabels {
+  return {
+    phase1: STAB_REPLAY_PHASES.phase1,
+    phase2: STAB_REPLAY_PHASES.phase2,
+    phase3: isHiltStopped
+      ? '3/3 สุดด้าม / ปักคา'
+      : `3/3 ปักคา (ลึก ${actualDepthCm.toFixed(1)} ซม.)`,
+  };
+}
+
 export const SLASH_REPLAY_PHASES: MeleeReplayPhaseLabels = {
   phase1: '1/3 เงื้ออาวุธ',
   phase2: '2/3 คมมีดกรีดผ่านเนื้อเยื่อ',
@@ -29,8 +42,8 @@ export const SLASH_REPLAY_PHASES: MeleeReplayPhaseLabels = {
 };
 
 /**
- * Lightweight immutable snapshot recorded once at stab impact commit time.
- * Drives pure visual/kinematic playback without re-running trauma, blood, or audio.
+ * Lightweight snapshot recorded at stab impact commit time.
+ * Drives pure visual/kinematic playback and latest-attack wound/blood visibility without touching earlier wounds.
  */
 export interface StabReplaySnapshot {
   readonly kind: 'stab';
@@ -43,13 +56,25 @@ export interface StabReplaySnapshot {
   /** Strictly clamped <= bladeLengthWorld so guard/ricasso z = 0 never passes entryPoint */
   readonly clampedEmbedDepthWorld: number;
   readonly approachPullbackWorld: number;
+  /** Normalized progress t in [0.25, 0.75] when blade tip reaches exit skin (> 1 if non-perforating) */
+  readonly exitProgress: number;
+  readonly stainTarget: number;
+  readonly maxDepthRatio: number;
+  readonly latestEntryWound: Mesh | null;
+  readonly latestExitWound: Mesh | null;
+  latestBloodMeshes: readonly Mesh[];
   readonly severed: false;
   readonly phases: MeleeReplayPhaseLabels;
 }
 
+export interface SlashReplayBoneMarker {
+  readonly mesh: Mesh;
+  readonly stepIndex: number;
+}
+
 /**
- * Lightweight immutable snapshot recorded once at slash impact commit time.
- * Drives pure visual/kinematic playback along the exact recorded cut path & blade pitch.
+ * Lightweight snapshot recorded at slash impact commit time.
+ * Drives pure visual/kinematic playback and latest-attack cut/blood visibility without touching earlier wounds.
  */
 export interface SlashReplaySnapshot {
   readonly kind: 'slash';
@@ -65,6 +90,14 @@ export interface SlashReplaySnapshot {
   readonly tangents: readonly Vector3[];
   readonly stainIntensity: number;
   readonly stainContactRatio: number;
+  readonly woundRibbon: Mesh | null;
+  readonly woundIdxPerSeg: number;
+  readonly sliceRibbon: Mesh | null;
+  readonly sliceIdxPerSeg: number;
+  readonly totalSegs: number;
+  readonly boneMarkers: readonly SlashReplayBoneMarker[];
+  readonly latestSlashCutMeshes: readonly Mesh[];
+  latestBloodMeshes: readonly Mesh[];
   readonly severed: boolean;
   readonly phases: MeleeReplayPhaseLabels;
 }

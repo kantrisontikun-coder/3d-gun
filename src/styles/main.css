@@ -2276,3 +2276,212 @@ body.mode-aim-cursor #render-canvas {
     max-height: 50dvh;
   }
 }
+
+/* FIX 2: Compact Mobile Melee Controls (Bottom Weapon <select>, ⚙ ปรับแต่ง Popover, Compact Execute Strip) */
+.compact-weapon-select.hidden,
+.compact-melee-settings-btn.hidden,
+.melee-quick-action-strip.hidden,
+.melee-quick-exec-btn.hidden,
+.melee-quick-clear-btn.hidden {
+  display: none;
+}
+
+.compact-weapon-select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: rgba(56, 189, 248, 0.16);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath fill='%23e2e8f0' d='M1 1l4 4 4-4'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 9px 6px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+  font-family: var(--font-sans);
+  font-size: 0.71rem;
+  font-weight: 600;
+  min-height: 36px;
+  padding: 5px 22px 5px 8px;
+  border-radius: 9px;
+  cursor: pointer;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 36%;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: auto;
+  outline: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.compact-weapon-select option {
+  background: #0f172a;
+  color: #f1f5f9;
+}
+
+.compact-weapon-select.mode-slash {
+  background-color: rgba(245, 158, 11, 0.17);
+  border-color: rgba(245, 158, 11, 0.48);
+  color: #fef3c7;
+}
+
+.compact-melee-settings-btn {
+  appearance: none;
+  background: rgba(148, 179, 198, 0.14);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 0.7rem;
+  font-weight: 600;
+  min-height: 36px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  pointer-events: auto;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.compact-melee-settings-btn:hover {
+  background: rgba(148, 179, 198, 0.24);
+}
+
+.compact-melee-settings-btn.mode-stab.active {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(56, 189, 248, 0.72);
+  color: #f0f9ff;
+}
+
+.compact-melee-settings-btn.mode-slash.active {
+  background: rgba(245, 158, 11, 0.24);
+  border-color: rgba(245, 158, 11, 0.72);
+  color: #fffbeb;
+}
+
+.melee-settings-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+.melee-quick-action-strip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  pointer-events: none;
+}
+
+.melee-quick-exec-btn {
+  pointer-events: auto;
+  margin-left: 0;
+  min-height: 34px;
+  padding: 5px 14px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+}
+
+.melee-quick-clear-btn {
+  pointer-events: auto;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  border-color: rgba(148, 163, 184, 0.36);
+  color: var(--text-secondary);
+}
+
+@media (max-width: 480px) {
+  .compact-weapon-select {
+    font-size: 0.67rem;
+    max-width: 34%;
+    padding: 5px 18px 5px 6px;
+    background-position: right 6px center;
+  }
+
+  .compact-melee-settings-btn {
+    font-size: 0.66rem;
+    padding: 5px 6px;
+  }
+
+  .bottom-compact-bar .compact-bg-btn span:last-child {
+    display: none;
+  }
+
+  .bottom-compact-bar .compact-bg-btn {
+    padding: 5px 7px;
+  }
+}
+
+/* FIX 3: Unobtrusive 3D Viewport Screenshot Button & Shutter Flash */
+.viewport-screenshot-btn {
+  position: absolute;
+  top: 6px;
+  right: 2px;
+  z-index: 6;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: 11px;
+  border: 1px solid rgba(148, 179, 198, 0.32);
+  background: rgba(10, 16, 24, 0.62);
+  color: #f1f5f9;
+  font-size: 1rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  pointer-events: auto;
+  opacity: 0.86;
+  transition: opacity 0.15s ease, transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.viewport-screenshot-btn:hover {
+  opacity: 1;
+  background: rgba(15, 24, 36, 0.82);
+  border-color: rgba(56, 189, 248, 0.56);
+}
+
+.viewport-screenshot-btn:active {
+  transform: scale(0.93);
+}
+
+.viewport-screenshot-btn:disabled {
+  opacity: 0.45;
+  cursor: wait;
+}
+
+.floating-drawer {
+  z-index: 15;
+}
+
+.screenshot-flash {
+  position: fixed;
+  inset: 0;
+  background: #ffffff;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 60;
+}
+
+.screenshot-flash.active {
+  animation: screenshotShutterFlash 0.24s ease-out forwards;
+}
+
+@keyframes screenshotShutterFlash {
+  0% {
+    opacity: 0.48;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+

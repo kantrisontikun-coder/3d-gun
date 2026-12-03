@@ -11,6 +11,7 @@ import {
   PBRMaterial,
   PointLight,
   Scene,
+  Tools,
   TransformNode,
   Vector3,
 } from '@babylonjs/core';
@@ -1775,6 +1776,40 @@ export class BallisticsSceneManager {
     const defaults = getDefaultCalibration(this.activeCharacterId);
     this.applyCalibration(defaults, false);
     return defaults;
+  }
+
+  /**
+   * Captures a crisp PNG data URL of the 3D Babylon.js canvas immediately after a fresh `scene.render()`
+   * so it never produces a blank/black frame even if `preserveDrawingBuffer` is false.
+   */
+  captureScreenshotDataUrl(): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      if (this.scene.isDisposed) {
+        reject(new Error('Scene is disposed'));
+        return;
+      }
+      this.scene.onAfterRenderObservable.addOnce(() => {
+        try {
+          const dataUrl = this.canvas.toDataURL('image/png');
+          if (dataUrl && dataUrl.startsWith('data:image/png;base64,') && dataUrl.length > 100) {
+            resolve(dataUrl);
+            return;
+          }
+        } catch {
+          // Fall through to render-target capture below
+        }
+        const width = Math.max(1, this.canvas.width || this.engine.getRenderWidth());
+        const height = Math.max(1, this.canvas.height || this.engine.getRenderHeight());
+        Tools.CreateScreenshotUsingRenderTarget(
+          this.engine,
+          this.camera,
+          { width, height },
+          (data) => resolve(data),
+          'image/png'
+        );
+      });
+      this.scene.render();
+    });
   }
 
   /** Clean teardown of organ physics, weapon controllers, character, scene, and engine */

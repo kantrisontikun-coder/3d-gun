@@ -175,10 +175,12 @@ interface ManagedParticleEntry {
   readonly capacity: number;
   readonly woundId: string;
   readonly role: 'stab_drip' | 'stab_arterial' | 'slash_drip' | 'slash_arterial' | 'transient';
+  readonly isExit: boolean;
   isEmbedded: boolean;
   withdrawalSurgeRemainingSec: number;
   baseEmitRate: number;
   isArterial: boolean;
+  replayMuted: boolean;
 }
 
 function hashSeed(str: string, salt: number): number {
@@ -602,7 +604,7 @@ export class BloodSimulationSystem {
     capacity: number,
     woundId: string,
     role: ManagedParticleEntry['role'],
-    opts?: { isEmbedded?: boolean; baseEmitRate?: number; isArterial?: boolean }
+    opts?: { isEmbedded?: boolean; baseEmitRate?: number; isArterial?: boolean; isExit?: boolean }
   ): void {
     const safeCap = Math.max(10, Math.min(180, Math.round(capacity)));
     const getTotalParticles = (): number =>
@@ -624,10 +626,12 @@ export class BloodSimulationSystem {
       capacity: safeCap,
       woundId,
       role,
+      isExit: opts?.isExit ?? false,
       isEmbedded: opts?.isEmbedded ?? false,
       withdrawalSurgeRemainingSec: 0,
       baseEmitRate: opts?.baseEmitRate ?? ps.emitRate,
       isArterial: opts?.isArterial ?? false,
+      replayMuted: false,
     });
   }
 
@@ -1045,6 +1049,7 @@ export class BloodSimulationSystem {
       isEmbedded: input.isEmbedded,
       baseEmitRate: baseExitDripRate,
       isArterial: input.isArterial,
+      isExit: true,
     });
 
     this.pruneExcessWoundSites();
@@ -1130,12 +1135,15 @@ export class BloodSimulationSystem {
       0.0052
     );
 
+    const denom = Math.max(1, n - 1);
     for (const idx of sampleIndices) {
+      // Exact normalized sweep progress in [0.25, 0.75] when the blade tip passes this point
+      const appearAtU = 0.25 + (idx / denom) * 0.5;
       this.createWoundSite({
         woundId: input.woundId,
         sourceMode: 'slash',
         shotNumber: 0,
-        appearAtU: 0,
+        appearAtU,
         worldPos: input.arcPoints[idx],
         normal: input.arcNormals[idx],
         isArterial: input.isArterial,
@@ -1152,6 +1160,162 @@ export class BloodSimulationSystem {
 
     this.pruneExcessWoundSites();
     this.applyTimeLapseToWoundSites();
+  }
+
+  /** Returns all non-disposed blood meshes strictly belonging to a single committed woundId */
+  getWoundBloodMeshes(woundId: string): Mesh[] {
+    const out: Mesh[] = [];
+    for (let i = 0; i < this.woundSites.length; i++) {
+      const site = this.woundSites[i];
+      if (site.woundId !== woundId) continue;
+      for (let j = 0; j < site.meshes.length; j++) {
+        const m = site.meshes[j];
+        if (!m.isDisposed()) {
+          out.push(m);
+        }
+      }
+    }
+    return out;
+  }
+
+  private setWoundSiteMeshesVisible(site: WoundBloodSite, visible: boolean): void {
+    site.root.setEnabled(visible);
+    for (let i = 0; i < site.meshes.length; i++) {
+      const m = site.meshes[i];
+      if (!m.isDisposed()) {
+        m.isVisible = visible;
+      }
+    }
+  }
+
+  private applyReplayRevealToSite(site: WoundBloodSite, reveal01: number): void {
+    const t01 = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.62);
+    const fullTarget = Math.max(t01, site.liveDripProgress, 0.35);
+    const clampedReveal = Math.max(0.05, Math.min(1, reveal01));
+    const effective = fullTarget * clampedReveal;
+
+    for (let i = 0; i < site.streakRibbons.length; i++) {
+      const streak = site.streakRibbons[i];
+      if (streak.mesh.isDisposed() || streak.mesh.subMeshes.length === 0) continue;
+      const span = Math.max(0.05, streak.endProgress - streak.startProgress);
+      const localU = Math.max(0, Math.min(1, (effective - streak.startProgress) / span));
+      if (localU <= 0.005) {
+        streak.mesh.subMeshes[0].indexCount = 0;
+      } else {
+        const revealedSegs = Math.max(
+          1,
+          Math.min(streak.segmentCount, Math.ceil(localU * streak.segmentCount))
+        );
+        streak.mesh.subMeshes[0].indexCount = revealedSegs * streak.indicesPerSeg;
+      }
+    }
+
+    if (site.clothStainMesh && !site.clothStainMesh.isDisposed()) {
+      const curSize =
+        site.clothBaseScale * (0.35 + 0.65 * clampedReveal) +
+        (site.clothMaxScale - site.clothBaseScale) * effective;
+      site.clothStainMesh.scaling.set(curSize, curSize * 1.08, 1);
+    }
+
+    if (site.hematomaMesh && !site.hematomaMesh.isDisposed()) {
+      const curSize = site.hematomaMaxScale * (0.25 + 0.75 * clampedReveal);
+      site.hematomaMesh.scaling.set(curSize, curSize, 1);
+      site.hematomaMesh.visibility =
+        (0.18 + 0.72 * Math.max(t01, clampedReveal * 0.45)) * site.hematomaIntensity;
+    }
+  }
+
+  /**
+   * Synchronizes ONLY the specified stab wound's blood streaks/decals/particles to replay progress t in [0, 1].
+   * NEVER touches or hides earlier persistent wounds from previous attacks.
+   */
+  syncStabReplayProgress(woundId: string, progress01: number, exitProgress: number): void {
+    const t = Math.max(0, Math.min(1, progress01));
+    const timeLapseT01 = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.62);
+
+    for (let i = 0; i < this.woundSites.length; i++) {
+      const site = this.woundSites[i];
+      if (site.woundId !== woundId) continue;
+
+      const threshold = site.isExit ? exitProgress : 0.30;
+      if (t < threshold) {
+        this.setWoundSiteMeshesVisible(site, false);
+      } else if (t <= 0.75) {
+        this.setWoundSiteMeshesVisible(site, true);
+        const span = Math.max(0.05, 0.75 - threshold);
+        this.applyReplayRevealToSite(site, (t - threshold) / span);
+      } else {
+        this.setWoundSiteMeshesVisible(site, true);
+        this.applyWoundSiteScale(site, timeLapseT01);
+      }
+    }
+
+    for (let i = 0; i < this.activeParticleSystems.length; i++) {
+      const psEntry = this.activeParticleSystems[i];
+      if (psEntry.woundId !== woundId) continue;
+      const threshold = psEntry.isExit ? exitProgress : 0.30;
+      const shouldMute = t < threshold;
+      psEntry.replayMuted = shouldMute;
+      if (shouldMute) {
+        psEntry.ps.emitRate = 0;
+      }
+    }
+  }
+
+  /**
+   * Synchronizes ONLY the specified slash wound's blood trails/particles to replay progress t in [0, 1].
+   * Progressively reveals blood along the sweep path [0.25, 0.75] without touching earlier wounds.
+   */
+  syncSlashReplayProgress(woundId: string, progress01: number): void {
+    const t = Math.max(0, Math.min(1, progress01));
+    const timeLapseT01 = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.62);
+
+    for (let i = 0; i < this.woundSites.length; i++) {
+      const site = this.woundSites[i];
+      if (site.woundId !== woundId) continue;
+
+      if (t < 0.25) {
+        this.setWoundSiteMeshesVisible(site, false);
+      } else if (t <= 0.75) {
+        const appearAt = Math.max(0.25, Math.min(0.74, site.appearAtU > 0 ? site.appearAtU : 0.28));
+        if (t < appearAt) {
+          this.setWoundSiteMeshesVisible(site, false);
+        } else {
+          this.setWoundSiteMeshesVisible(site, true);
+          const span = Math.max(0.08, Math.min(0.22, 0.75 - appearAt));
+          this.applyReplayRevealToSite(site, (t - appearAt) / span);
+        }
+      } else {
+        this.setWoundSiteMeshesVisible(site, true);
+        this.applyWoundSiteScale(site, timeLapseT01);
+      }
+    }
+
+    for (let i = 0; i < this.activeParticleSystems.length; i++) {
+      const psEntry = this.activeParticleSystems[i];
+      if (psEntry.woundId !== woundId) continue;
+      const shouldMute = t < 0.28;
+      psEntry.replayMuted = shouldMute;
+      if (shouldMute) {
+        psEntry.ps.emitRate = 0;
+      }
+    }
+  }
+
+  /** Restores a wound's blood sites and particles to their final t = 1 visible state */
+  restoreWoundReplayVisuals(woundId: string): void {
+    const timeLapseT01 = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.62);
+    for (let i = 0; i < this.woundSites.length; i++) {
+      const site = this.woundSites[i];
+      if (site.woundId !== woundId) continue;
+      this.setWoundSiteMeshesVisible(site, true);
+      this.applyWoundSiteScale(site, timeLapseT01);
+    }
+    for (let i = 0; i < this.activeParticleSystems.length; i++) {
+      const psEntry = this.activeParticleSystems[i];
+      if (psEntry.woundId !== woundId) continue;
+      psEntry.replayMuted = false;
+    }
   }
 
   /**
@@ -2084,6 +2248,10 @@ export class BloodSimulationSystem {
     const systolicPulse = beatPhase < 0.25 ? Math.sin((beatPhase / 0.25) * Math.PI) : 0.08;
 
     for (const psEntry of this.activeParticleSystems) {
+      if (psEntry.replayMuted) {
+        psEntry.ps.emitRate = 0;
+        continue;
+      }
       if (psEntry.role === 'stab_drip' || psEntry.role === 'stab_arterial') {
         if (psEntry.withdrawalSurgeRemainingSec > 0) {
           psEntry.withdrawalSurgeRemainingSec = Math.max(0, psEntry.withdrawalSurgeRemainingSec - dt);

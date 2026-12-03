@@ -78,7 +78,8 @@ export class BallisticsHudController {
   private crosshairEl!: HTMLElement;
   private hitPulseEl!: HTMLElement;
 
-  // Standalone Stab Mode Controls
+  // Standalone Stab Mode Controls (collapsible popover + bottom select)
+  private stabWeaponSelect!: HTMLSelectElement;
   private stabControlsPanelEl!: HTMLElement;
   private stabForceSlider!: HTMLInputElement;
   private stabForceValEl!: HTMLElement;
@@ -89,10 +90,12 @@ export class BallisticsHudController {
   private stabWithdrawBtn!: HTMLButtonElement;
   private stabExecuteBtn!: HTMLButtonElement;
 
-  // Standalone Slash Mode Controls
+  // Standalone Slash Mode Controls (collapsible popover + bottom select)
+  private slashWeaponSelect!: HTMLSelectElement;
   private slashControlsPanelEl!: HTMLElement;
   private slashDrawBtn!: HTMLButtonElement;
   private slashClearBtn!: HTMLButtonElement;
+  private slashQuickClearBtn!: HTMLButtonElement;
   private slashForceSlider!: HTMLInputElement;
   private slashForceValEl!: HTMLElement;
   private slashPitchSlider!: HTMLInputElement;
@@ -100,6 +103,15 @@ export class BallisticsHudController {
   private slashDismemberBtn!: HTMLButtonElement;
   private slashSeverHintEl!: HTMLElement;
   private slashExecuteBtn!: HTMLButtonElement;
+
+  // Compact Melee Quick Execute Strip & Settings Toggle
+  private meleeQuickStripEl!: HTMLElement;
+  private meleeSettingsBtn!: HTMLButtonElement;
+
+  // 3D Viewport Screenshot Button & Shutter Flash
+  private screenshotBtn!: HTMLButtonElement;
+  private screenshotFlashEl!: HTMLElement;
+  private screenshotBusy = false;
 
   // Minimal Top Bar
   private resetBtn!: HTMLButtonElement;
@@ -181,12 +193,13 @@ export class BallisticsHudController {
     const dist = this.sceneManager.getFiringDistance();
 
     this.root.innerHTML = `
-      <!-- Tactical Aim Reticle & Tap Pulse (behind HUD panels) -->
+      <!-- Tactical Aim Reticle, Tap Pulse & Screenshot Shutter Flash (behind HUD panels) -->
       <div id="aim-crosshair" class="aim-crosshair hidden" aria-hidden="true">
         <div class="crosshair-ring"></div>
         <div class="crosshair-dot"></div>
       </div>
       <div id="hit-pulse" class="hit-pulse" aria-hidden="true"></div>
+      <div id="screenshot-flash" class="screenshot-flash" aria-hidden="true"></div>
 
       <!-- Clean 2-Row Compact Top Bar (Zero Overlap on Narrow Mobile Viewports) -->
       <header class="hud-topbar glass-panel hud-interactive">
@@ -208,6 +221,14 @@ export class BallisticsHudController {
 
       <!-- Middle Floating Drawers (Hidden by default -> unobstructed 3D viewport) -->
       <main class="hud-middle">
+        <!-- Unobtrusive 3D Viewport Screenshot Button (Top-Right, cleanly below 2-row Top Bar) -->
+        <button
+          type="button"
+          id="btn-screenshot"
+          class="viewport-screenshot-btn glass-panel hud-interactive"
+          aria-label="ถ่ายภาพหน้าจอ"
+          title="ถ่ายภาพหน้าจอ 3 มิติ (PNG)"
+        >📷</button>
         <!-- Unified Menu Drawer -->
         <section id="menu-drawer" class="floating-drawer glass-panel hud-interactive hidden">
           <div class="card-header">
@@ -454,21 +475,14 @@ export class BallisticsHudController {
           </button>
         </div>
 
-        <!-- Standalone Stab Mode Controls (shown ONLY in Stab Mode) -->
-        <section id="stab-controls-panel" class="stab-controls-panel glass-panel hud-interactive hidden" aria-label="แผงควบคุมโหมดแทง">
-          <div class="stab-preset-grid" role="radiogroup" aria-label="เลือกอาวุธมีคม">
-            ${BLADE_PRESET_LIST.map(
-              (b) => `
-              <button
-                type="button"
-                class="stab-preset-btn ${b.id === 'chef_knife' ? 'active' : ''}"
-                data-blade="${b.id}"
-                title="${b.nameTh} (${b.bladeLengthCm} ซม.) — ${b.forensicSummaryTh}"
-              >
-                <span class="stab-preset-name">${b.shortNameTh}</span>
-                <span class="stab-preset-len">${b.bladeLengthCm} ซม.</span>
-              </button>`
-            ).join('')}
+        <!-- Collapsible Stab Settings Popover (Collapsed by default for unobstructed mobile 3D viewport) -->
+        <section id="stab-controls-panel" class="popup-sheet melee-settings-sheet glass-panel hud-interactive hidden" aria-label="ปรับแต่งโหมดแทง">
+          <div class="sheet-top-header">
+            <div>
+              <strong>ปรับแต่งการแทง</strong>
+              <span class="sheet-sub">แรงแทง มุมหมุนใบมีด ทิศทาง และภาวะปักคา</span>
+            </div>
+            <button type="button" id="btn-close-stab-settings" class="close-btn" aria-label="ปิด">×</button>
           </div>
 
           <div class="stab-sliders-row">
@@ -494,25 +508,17 @@ export class BallisticsHudController {
               <button type="button" id="btn-stab-aim-normal" class="btn btn-xs" title="แทงตั้งฉากกับพื้นผิวร่างกาย">ตั้งฉากผิว</button>
             </div>
             <button type="button" id="btn-stab-withdraw" class="btn btn-xs stab-withdraw-btn" title="สลับระหว่างปักมีดคาไว้ (กดอุดเลือด Tamponade 25%) กับดึงมีดออก (เลือดพุ่งทะลัก 2.5 วินาที)">ปักคาไว้</button>
-            <button type="button" id="btn-stab-execute" class="btn stab-execute-btn" disabled title="ดำเนินการแทงตามจุดที่เล็งไว้">🗡 แทงเป้าหมาย</button>
           </div>
         </section>
 
-        <!-- Standalone Slash Mode Controls (shown ONLY in Slash Mode) -->
-        <section id="slash-controls-panel" class="stab-controls-panel slash-controls-panel glass-panel hud-interactive hidden" aria-label="แผงควบคุมโหมดฟันและสับ">
-          <div class="stab-preset-grid" role="radiogroup" aria-label="เลือกอาวุธฟันและสับ">
-            ${SLASH_WEAPON_LIST.map(
-              (w) => `
-              <button
-                type="button"
-                class="stab-preset-btn slash-preset-btn ${w.id === 'katana' ? 'active' : ''}"
-                data-slash-weapon="${w.id}"
-                title="${w.nameTh} — ${w.summaryTh}"
-              >
-                <span class="stab-preset-name">${w.shortNameTh}</span>
-                <span class="stab-preset-len">${w.woundClass === 'chop' ? `สับ ≤${w.maxContactLengthCm}ซม.` : `ลึก ${w.maxBaseCutDepthCm}ซม.`}</span>
-              </button>`
-            ).join('')}
+        <!-- Collapsible Slash Settings Popover (Collapsed by default for unobstructed mobile 3D viewport) -->
+        <section id="slash-controls-panel" class="popup-sheet melee-settings-sheet slash-controls-panel glass-panel hud-interactive hidden" aria-label="ปรับแต่งโหมดฟันและสับ">
+          <div class="sheet-top-header">
+            <div>
+              <strong>ปรับแต่งการฟัน / สับ</strong>
+              <span class="sheet-sub">แรงเหวี่ยง มุมเอียงใบมีด แนวฟันด่วน และระบบตัดขาด</span>
+            </div>
+            <button type="button" id="btn-close-slash-settings" class="close-btn" aria-label="ปิด">×</button>
           </div>
 
           <div class="stab-sliders-row">
@@ -532,20 +538,26 @@ export class BallisticsHudController {
             </div>
           </div>
 
-          <div id="slash-sever-hint" class="slash-sever-hint hidden" role="status" aria-live="polite">⚡ แรงฟันถึงเกณฑ์ตัดขาดได้ (900 / 1500 นิวตัน)</div>
-
           <div class="stab-actions-row">
             <button type="button" id="btn-slash-draw" class="btn btn-xs slash-draw-btn" title="ลากนิ้วข้ามร่างกายเพื่อวาดแนวฟัน">✏️ วาดเส้นฟัน</button>
             <button type="button" id="btn-slash-clear" class="btn btn-xs" title="ล้างเฉพาะเส้นร่างแนวฟันที่ยังไม่ฟัน (แผลที่ฟันแล้วจะไม่หาย)">ล้างเส้นร่าง</button>
             <button type="button" id="btn-slash-dismember" class="btn btn-xs slash-dismember-btn active" title="เปิด/ปิดระบบตัดขาดแขน ขา ลำคอ หรือลำตัวตามหลักชีวกลศาสตร์">ตัดขาด: เปิด</button>
-            <div class="segmented-group slash-quick-group" role="group" aria-label="แนวฟันด่วน">
-              <button type="button" class="btn btn-xs slash-quick-btn active" data-quick-arc="horizontal" title="วางแนวฟันแนวนอนเมื่อแตะร่างกาย">แนวนอน</button>
-              <button type="button" class="btn btn-xs slash-quick-btn" data-quick-arc="diag_down" title="วางแนวฟันเฉียงลงเมื่อแตะร่างกาย">เฉียงลง</button>
-              <button type="button" class="btn btn-xs slash-quick-btn" data-quick-arc="diag_up" title="วางแนวฟันเฉียงขึ้นเมื่อแตะร่างกาย">เฉียงขึ้น</button>
-            </div>
-            <button type="button" id="btn-slash-execute" class="btn stab-execute-btn slash-execute-btn" disabled title="ดำเนินการฟันตามแนวที่กำหนด">⚔ ฟันเป้าหมาย</button>
+          </div>
+
+          <div class="segmented-group slash-quick-group" role="group" aria-label="แนวฟันด่วน">
+            <button type="button" class="btn btn-xs slash-quick-btn active" data-quick-arc="horizontal" title="วางแนวฟันแนวนอนเมื่อแตะร่างกาย">แนวนอน</button>
+            <button type="button" class="btn btn-xs slash-quick-btn" data-quick-arc="diag_down" title="วางแนวฟันเฉียงลงเมื่อแตะร่างกาย">เฉียงลง</button>
+            <button type="button" class="btn btn-xs slash-quick-btn" data-quick-arc="diag_up" title="วางแนวฟันเฉียงขึ้นเมื่อแตะร่างกาย">เฉียงขึ้น</button>
           </div>
         </section>
+
+        <!-- Ultra-Compact Floating Melee Execute Pill (Zero Multi-Row Clutter) -->
+        <div id="melee-quick-action-strip" class="melee-quick-action-strip hidden">
+          <div id="slash-sever-hint" class="slash-sever-hint hidden" role="status" aria-live="polite">⚡ ตัดขาดได้</div>
+          <button type="button" id="btn-stab-execute" class="btn melee-quick-exec-btn stab-execute-btn hidden" disabled title="ดำเนินการแทงตามจุดที่เล็งไว้">🗡 แทง</button>
+          <button type="button" id="btn-slash-quick-clear" class="btn btn-xs melee-quick-clear-btn hidden" title="ล้างเส้นร่างแนวฟัน">✕ ล้างเส้น</button>
+          <button type="button" id="btn-slash-execute" class="btn melee-quick-exec-btn stab-execute-btn slash-execute-btn hidden" disabled title="ดำเนินการฟันตามแนวที่กำหนด">⚔ ฟัน</button>
+        </div>
 
         <!-- Minimal Single-Row Bottom Floating Bar -->
         <footer class="bottom-compact-bar glass-panel hud-interactive">
@@ -553,6 +565,37 @@ export class BallisticsHudController {
             <span id="weapon-pill-label">G19 FMJ · 5 ม.</span>
             <span class="pill-caret">▾</span>
           </button>
+
+          <select
+            id="stab-weapon-select"
+            class="compact-weapon-select mode-stab hidden"
+            aria-label="เลือกอาวุธมีดแทง"
+            title="เลือกอาวุธมีดแทง (6 ชนิด)"
+          >
+            ${BLADE_PRESET_LIST.map(
+              (b) =>
+                `<option value="${b.id}" ${b.id === 'chef_knife' ? 'selected' : ''}>${b.shortNameTh} ${b.bladeLengthCm} ซม.</option>`
+            ).join('')}
+          </select>
+
+          <select
+            id="slash-weapon-select"
+            class="compact-weapon-select mode-slash hidden"
+            aria-label="เลือกอาวุธฟันและสับ"
+            title="เลือกอาวุธฟันและสับ (6 ชนิด)"
+          >
+            ${SLASH_WEAPON_LIST.map(
+              (w) =>
+                `<option value="${w.id}" ${w.id === 'katana' ? 'selected' : ''}>${w.shortNameTh} (${w.woundClass === 'chop' ? `สับ ≤${w.maxContactLengthCm}ซม.` : `ลึก ${w.maxBaseCutDepthCm}ซม.`})</option>`
+            ).join('')}
+          </select>
+
+          <button
+            type="button"
+            id="btn-melee-settings"
+            class="compact-melee-settings-btn hidden"
+            title="ปรับแต่งแรง มุมใบมีด และตัวเลือกเพิ่มเติม"
+          >⚙ ปรับแต่ง</button>
 
           <button type="button" id="btn-quick-bg" class="compact-bg-btn" title="สลับพื้นหลังฉาก (มืด / เทากลาง / สว่าง) — ใช้ได้ทุกโหมด">
             <span class="bg-swatch bg-swatch-dark"></span><span>มืด</span>
@@ -590,7 +633,10 @@ export class BallisticsHudController {
     this.topbarSlashActionBtn = this.root.querySelector('#btn-topbar-slash-action')!;
     this.crosshairEl = this.root.querySelector('#aim-crosshair')!;
     this.hitPulseEl = this.root.querySelector('#hit-pulse')!;
+    this.screenshotBtn = this.root.querySelector('#btn-screenshot')!;
+    this.screenshotFlashEl = this.root.querySelector('#screenshot-flash')!;
 
+    this.stabWeaponSelect = this.root.querySelector('#stab-weapon-select')!;
     this.stabControlsPanelEl = this.root.querySelector('#stab-controls-panel')!;
     this.stabForceSlider = this.root.querySelector('#slider-stab-force')!;
     this.stabForceValEl = this.root.querySelector('#val-stab-force')!;
@@ -601,9 +647,11 @@ export class BallisticsHudController {
     this.stabWithdrawBtn = this.root.querySelector('#btn-stab-withdraw')!;
     this.stabExecuteBtn = this.root.querySelector('#btn-stab-execute')!;
 
+    this.slashWeaponSelect = this.root.querySelector('#slash-weapon-select')!;
     this.slashControlsPanelEl = this.root.querySelector('#slash-controls-panel')!;
     this.slashDrawBtn = this.root.querySelector('#btn-slash-draw')!;
     this.slashClearBtn = this.root.querySelector('#btn-slash-clear')!;
+    this.slashQuickClearBtn = this.root.querySelector('#btn-slash-quick-clear')!;
     this.slashForceSlider = this.root.querySelector('#slider-slash-force')!;
     this.slashForceValEl = this.root.querySelector('#val-slash-force')!;
     this.slashPitchSlider = this.root.querySelector('#slider-slash-pitch')!;
@@ -611,6 +659,9 @@ export class BallisticsHudController {
     this.slashDismemberBtn = this.root.querySelector('#btn-slash-dismember')!;
     this.slashSeverHintEl = this.root.querySelector('#slash-sever-hint')!;
     this.slashExecuteBtn = this.root.querySelector('#btn-slash-execute')!;
+
+    this.meleeQuickStripEl = this.root.querySelector('#melee-quick-action-strip')!;
+    this.meleeSettingsBtn = this.root.querySelector('#btn-melee-settings')!;
 
     this.resetBtn = this.root.querySelector('#btn-reset-shots')!;
     this.menuBtn = this.root.querySelector('#btn-menu')!;
@@ -673,15 +724,64 @@ export class BallisticsHudController {
   }
 
   private closeAllPopups(except?: HTMLElement): void {
-    const panels = [this.menuDrawerEl, this.calibDrawerEl, this.weaponSheetEl, this.reportSheetEl];
+    const panels = [
+      this.menuDrawerEl,
+      this.calibDrawerEl,
+      this.weaponSheetEl,
+      this.reportSheetEl,
+      this.stabControlsPanelEl,
+      this.slashControlsPanelEl,
+    ];
     for (const p of panels) {
       if (p !== except) p.classList.add('hidden');
     }
     if (except !== this.menuDrawerEl) this.menuBtn.classList.remove('active');
     if (except !== this.weaponSheetEl) this.weaponPillBtn.classList.remove('active');
+    if (except !== this.stabControlsPanelEl && except !== this.slashControlsPanelEl) {
+      this.meleeSettingsBtn.classList.remove('active');
+    }
+  }
+
+  private async handleScreenshotCapture(): Promise<void> {
+    if (this.screenshotBusy) return;
+    this.screenshotBusy = true;
+    this.screenshotBtn.disabled = true;
+
+    // Brief subtle camera-shutter flash animation
+    this.screenshotFlashEl.classList.remove('active');
+    void this.screenshotFlashEl.offsetWidth;
+    this.screenshotFlashEl.classList.add('active');
+
+    try {
+      const dataUrl = await this.sceneManager.captureScreenshotDataUrl();
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, '0');
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+      const filename = `trauma-sim-${stamp}.png`;
+
+      const link = document.createElement('a');
+      link.href = dataUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+
+      this.showToast('บันทึกภาพหน้าจอแล้ว');
+    } catch (err) {
+      console.error('[Screenshot] Capture failed:', err);
+      this.showToast('ไม่สามารถบันทึกภาพหน้าจอได้');
+    } finally {
+      this.screenshotBusy = false;
+      this.screenshotBtn.disabled = false;
+    }
   }
 
   private bindEvents(): void {
+    // 3D Viewport Screenshot button
+    this.screenshotBtn.addEventListener('click', () => {
+      void this.handleScreenshotCapture();
+    });
+
     // Simulator Mode switcher (Firearm vs Standalone Stab Mode vs Slash Mode)
     this.simFirearmBtn.addEventListener('click', () => {
       this.closeAllPopups();
@@ -699,14 +799,48 @@ export class BallisticsHudController {
       this.showToast('โหมดฟัน/สับ (Slash): แตะร่างกายเพื่อวางแนวฟันด่วน หรือกด "วาดเส้นฟัน" (บาดแผลสะสมต่อเนื่อง)');
     });
 
-    // Standalone Slash Mode controls
-    this.root.querySelectorAll<HTMLButtonElement>('.slash-preset-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const wId = btn.dataset.slashWeapon as SlashWeaponId;
-        this.sceneManager.getSlashController()?.setPresetId(wId);
-        this.root.querySelectorAll('.slash-preset-btn').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-      });
+    // Collapsible Melee Settings Popover toggle (collapsed by default on mobile)
+    this.meleeSettingsBtn.addEventListener('click', () => {
+      const simMode = this.sceneManager.getSimulatorMode();
+      const targetPanel =
+        simMode === 'stab'
+          ? this.stabControlsPanelEl
+          : simMode === 'slash'
+            ? this.slashControlsPanelEl
+            : null;
+      if (!targetPanel) return;
+      const willOpen = targetPanel.classList.contains('hidden');
+      this.closeAllPopups(willOpen ? targetPanel : undefined);
+      targetPanel.classList.toggle('hidden', !willOpen);
+      this.meleeSettingsBtn.classList.toggle('active', willOpen);
+    });
+    this.root.querySelector('#btn-close-stab-settings')?.addEventListener('click', () => {
+      this.stabControlsPanelEl.classList.add('hidden');
+      this.meleeSettingsBtn.classList.remove('active');
+    });
+    this.root.querySelector('#btn-close-slash-settings')?.addEventListener('click', () => {
+      this.slashControlsPanelEl.classList.add('hidden');
+      this.meleeSettingsBtn.classList.remove('active');
+    });
+
+    // Compact bottom-bar Stab weapon <select>
+    this.stabWeaponSelect.addEventListener('change', () => {
+      const bladeId = this.stabWeaponSelect.value as BladePresetId;
+      this.sceneManager.getStabController()?.setPresetId(bladeId);
+      const selected = BLADE_PRESET_LIST.find((b) => b.id === bladeId);
+      if (selected) {
+        this.showToast(`เปลี่ยนอาวุธแทง: ${selected.nameTh}`);
+      }
+    });
+
+    // Compact bottom-bar Slash weapon <select>
+    this.slashWeaponSelect.addEventListener('change', () => {
+      const wId = this.slashWeaponSelect.value as SlashWeaponId;
+      this.sceneManager.getSlashController()?.setPresetId(wId);
+      const selected = SLASH_WEAPON_LIST.find((w) => w.id === wId);
+      if (selected) {
+        this.showToast(`เปลี่ยนอาวุธฟัน/สับ: ${selected.nameTh}`);
+      }
     });
 
     const toggleSlashDrawMode = () => {
@@ -715,7 +849,7 @@ export class BallisticsHudController {
       const next = !ctrl.isDrawMode();
       ctrl.setDrawMode(next);
       if (next) {
-        this.showToast('โหมดวาดเส้นฟัน: ลากนิ้วข้ามตัวละครเพื่อกำหนดแนวฟัน (ปล่อยนิ้วแล้วกด "ฟันเป้าหมาย")');
+        this.showToast('โหมดวาดเส้นฟัน: ลากนิ้วข้ามตัวละครเพื่อกำหนดแนวฟัน (ปล่อยนิ้วแล้วกด "ฟัน")');
       } else {
         this.showToast('กลับสู่โหมดหมุนดูรอบตัวละคร');
       }
@@ -727,10 +861,12 @@ export class BallisticsHudController {
       toggleSlashDrawMode();
     });
 
-    this.slashClearBtn.addEventListener('click', () => {
+    const clearSlashArcAction = () => {
       this.sceneManager.getSlashController()?.clearArc();
       this.showToast('ล้างเส้นร่างแนวฟันแล้ว (รอยแผลที่ฟันไว้ยังคงอยู่)');
-    });
+    };
+    this.slashClearBtn.addEventListener('click', clearSlashArcAction);
+    this.slashQuickClearBtn.addEventListener('click', clearSlashArcAction);
 
     this.root.querySelectorAll<HTMLButtonElement>('.slash-quick-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -773,19 +909,11 @@ export class BallisticsHudController {
         this.showToast('กรุณาวาดเส้นฟัน หรือแตะบนร่างกายเพื่อวางแนวฟันด่วนก่อน');
         return;
       }
+      this.closeAllPopups();
       ctrl.executeSlash();
     });
 
-    // Standalone Stab Mode controls
-    this.root.querySelectorAll<HTMLButtonElement>('.stab-preset-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const bladeId = btn.dataset.blade as BladePresetId;
-        this.sceneManager.getStabController()?.setPresetId(bladeId);
-        this.root.querySelectorAll('.stab-preset-btn').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-      });
-    });
-
+    // Standalone Stab Mode parameter controls (inside collapsible popover)
     this.stabForceSlider.addEventListener('input', () => {
       const val = Number(this.stabForceSlider.value);
       this.stabForceValEl.textContent = `${val} นิวตัน`;
@@ -827,6 +955,7 @@ export class BallisticsHudController {
         this.showToast('แตะบนร่างกายตัวละครเพื่อเลือกจุดแทงก่อน');
         return;
       }
+      this.closeAllPopups();
       ctrl.executeStab();
     };
 
@@ -875,6 +1004,14 @@ export class BallisticsHudController {
         if (!this.menuDrawerEl.classList.contains('hidden')) {
           this.menuDrawerEl.classList.add('hidden');
           this.menuBtn.classList.remove('active');
+        }
+        if (!this.stabControlsPanelEl.classList.contains('hidden')) {
+          this.stabControlsPanelEl.classList.add('hidden');
+          this.meleeSettingsBtn.classList.remove('active');
+        }
+        if (!this.slashControlsPanelEl.classList.contains('hidden')) {
+          this.slashControlsPanelEl.classList.add('hidden');
+          this.meleeSettingsBtn.classList.remove('active');
         }
         if (
           this.sceneManager.getSimulatorMode() === 'firearm' &&
@@ -1465,16 +1602,35 @@ export class BallisticsHudController {
     this.topbarStabActionBtn.classList.toggle('hidden', !isStab);
     this.topbarSlashActionBtn.classList.toggle('hidden', !isSlash);
 
+    // Swap bottom-left compact weapon control cleanly per mode
     this.weaponPillBtn.classList.toggle('hidden', !isFirearm);
+    this.stabWeaponSelect.classList.toggle('hidden', !isStab);
+    this.slashWeaponSelect.classList.toggle('hidden', !isSlash);
+    this.meleeSettingsBtn.classList.toggle('hidden', isFirearm);
+    this.meleeSettingsBtn.classList.remove('active');
+    this.meleeSettingsBtn.classList.toggle('mode-stab', isStab);
+    this.meleeSettingsBtn.classList.toggle('mode-slash', isSlash);
+
+    // Keep all popovers collapsed by default so the 3D character has maximum viewport space
     this.weaponSheetEl.classList.add('hidden');
     this.weaponPillBtn.classList.remove('active');
+    this.stabControlsPanelEl.classList.add('hidden');
+    this.slashControlsPanelEl.classList.add('hidden');
+
+    // Compact floating quick-execute strip (only visible for Stab / Slash)
+    this.meleeQuickStripEl.classList.toggle('hidden', isFirearm);
+    this.stabExecuteBtn.classList.toggle('hidden', !isStab);
+    this.slashExecuteBtn.classList.toggle('hidden', !isSlash);
+    if (!isSlash) {
+      this.slashQuickClearBtn.classList.add('hidden');
+      this.slashSeverHintEl.classList.add('hidden');
+    }
+
     if (this.scrubberMode !== 'slowmo') {
       this.setScrubberMode('slowmo');
     } else {
       this.syncScrubberUi(this.sceneManager.getScrubberState());
     }
-    this.stabControlsPanelEl.classList.toggle('hidden', !isStab);
-    this.slashControlsPanelEl.classList.toggle('hidden', !isSlash);
 
     const hasAnyReport = Boolean(this.latestReport || this.latestStabReport || this.latestSlashReport);
     this.reportSheetEl.classList.add('hidden');
@@ -1484,10 +1640,14 @@ export class BallisticsHudController {
       this.crosshairEl.classList.add('hidden');
       document.body.classList.remove('mode-aim-cursor');
       this.modeOrbitBtn.classList.add('active');
+      const stabCtrl = this.sceneManager.getStabController();
+      if (stabCtrl) {
+        this.stabWeaponSelect.value = stabCtrl.getPresetId();
+      }
       if (this.latestStabReport) {
         this.showStabReport(this.latestStabReport, true);
       }
-      this.syncStabAimUi(this.sceneManager.getStabController()?.hasAimTarget() ?? false);
+      this.syncStabAimUi(stabCtrl?.hasAimTarget() ?? false);
     } else if (isSlash) {
       this.crosshairEl.classList.add('hidden');
       document.body.classList.remove('mode-aim-cursor');
@@ -1516,7 +1676,7 @@ export class BallisticsHudController {
   syncStabAnimatingUi(isAnimating: boolean): void {
     const hasTarget = this.sceneManager.getStabController()?.hasAimTarget() ?? false;
     this.stabExecuteBtn.disabled = isAnimating || !hasTarget;
-    this.stabExecuteBtn.textContent = isAnimating ? '⏳ กำลังแทง...' : '🗡 แทงเป้าหมาย';
+    this.stabExecuteBtn.textContent = isAnimating ? '⏳ กำลังแทง...' : '🗡 แทง';
     this.topbarStabActionBtn.disabled = isAnimating;
     this.topbarStabActionBtn.classList.toggle('ready', hasTarget && !isAnimating);
     this.topbarStabActionBtn.textContent = isAnimating ? '⏳ กำลังแทง...' : '🗡 แทง';
@@ -1527,7 +1687,8 @@ export class BallisticsHudController {
     this.slashDrawBtn.textContent = state.drawMode ? '✏️ กำลังวาด...' : '✏️ วาดเส้นฟัน';
     this.topbarSlashActionBtn.classList.toggle('active', state.drawMode);
     this.topbarSlashActionBtn.textContent = state.drawMode ? '✏️ กำลังวาด...' : '✏️ วาดเส้นฟัน';
-    if (this.sceneManager.getSimulatorMode() === 'slash') {
+    const isSlashMode = this.sceneManager.getSimulatorMode() === 'slash';
+    if (isSlashMode) {
       this.modeOrbitBtn.classList.toggle('active', !state.drawMode);
     }
     this.slashDismemberBtn.classList.toggle('active', state.dismembermentEnabled);
@@ -1536,24 +1697,29 @@ export class BallisticsHudController {
       this.slashForceSlider.value = String(state.swingForceN);
     }
     this.slashForceValEl.textContent = `${state.swingForceN} นิวตัน`;
-    const showHint = Boolean(state.canSeverWithCurrentSettings && state.severHintTh);
+    const showHint = isSlashMode && Boolean(state.canSeverWithCurrentSettings && state.severHintTh);
     this.slashSeverHintEl.classList.toggle('hidden', !showHint);
     if (state.severHintTh) {
       this.slashSeverHintEl.textContent = `⚡ ${state.severHintTh}`;
     }
     this.slashExecuteBtn.disabled = !state.hasArc || state.isAnimating;
+    this.slashQuickClearBtn.classList.toggle('hidden', !isSlashMode || !state.hasArc || state.isAnimating);
     this.root.querySelectorAll<HTMLButtonElement>('.slash-quick-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.quickArc === state.activeQuickArc);
     });
-    this.root.querySelectorAll<HTMLButtonElement>('.slash-preset-btn').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.slashWeapon === state.presetId);
-    });
+    if (this.slashWeaponSelect.value !== state.presetId) {
+      this.slashWeaponSelect.value = state.presetId;
+    }
   }
 
   syncSlashAnimatingUi(isAnimating: boolean): void {
     const hasArc = this.sceneManager.getSlashController()?.hasValidArc() ?? false;
     this.slashExecuteBtn.disabled = isAnimating || !hasArc;
-    this.slashExecuteBtn.textContent = isAnimating ? '⏳ กำลังฟัน...' : '⚔ ฟันเป้าหมาย';
+    this.slashExecuteBtn.textContent = isAnimating ? '⏳ กำลังฟัน...' : '⚔ ฟัน';
+    this.slashQuickClearBtn.classList.toggle(
+      'hidden',
+      this.sceneManager.getSimulatorMode() !== 'slash' || !hasArc || isAnimating
+    );
   }
 
   syncXRayUi(enabled: boolean, opacity: number): void {

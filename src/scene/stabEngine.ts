@@ -40,11 +40,11 @@ export type HemorrhageSeverity =
   | 'Massive / Catastrophic';
 
 export interface BladeBasis {
-  /** Unit vector along blade thrust axis (+Z in blade local frame) */
+  /** Unit vector along blade thrust axis (+Z in blade local frame, hilt -> tip) */
   readonly forward: Vector3;
-  /** Unit vector across blade width (+X in blade local frame, cutting edge side) */
+  /** Unit vector along blade width / spine axis (+Y in blade local frame; cutting edge is -Y) */
   readonly widthAxis: Vector3;
-  /** Unit vector across blade flat thickness (+Y in blade local frame) */
+  /** Unit vector along blade flat thickness normal (+X in blade local frame) */
   readonly thicknessAxis: Vector3;
 }
 
@@ -143,7 +143,9 @@ interface MeshIntervalAggregate {
   entryDepthCm: number;
   rawExitDepthCm: number;
   boneNormal: Vector3 | null;
+  centerBoneNormal: Vector3 | null;
   hitCount: number;
+  centerHitCount: number;
 }
 
 interface MeshMetaLike {
@@ -715,6 +717,7 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
   for (let rIdx = 0; rIdx < offsetsCm.length; rIdx++) {
     const offsetWorld = offsetsCm[rIdx] * CM_TO_WORLD;
     const isCenterRay = Math.abs(offsetsCm[rIdx]) < 1e-4;
+    const isCoreRay = Math.abs(offsetsCm[rIdx]) <= 0.75;
 
     // Start ray slightly outside skin (-direction * epsilon) so skin/shallow organs are never skipped
     const rayOrigin = entryPoint
@@ -752,6 +755,15 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
       const entryDistCm = Math.max(0, fh.distance * WORLD_TO_CM - SURFACE_EPSILON_CM);
       if (entryDistCm > maxReachCm) continue;
 
+      // Lateral rays beyond the tapered blade's actual half-width at this depth cannot physically strike the structure
+      if (!isCenterRay) {
+        const distBehindTipCm = Math.max(0, preset.bladeLengthCm - entryDistCm);
+        const uFromTip = Math.min(1, distBehindTipCm / Math.max(0.1, preset.bladeLengthCm));
+        const taperU = Math.min(1, uFromTip / Math.max(0.18, preset.taperRatio));
+        const localHalfWidthCm = preset.maxWidthCm * 0.5 * (0.14 + 0.86 * Math.pow(taperU, 0.72));
+        if (Math.abs(offsetsCm[rIdx]) > localHalfWidthCm + 0.15) continue;
+      }
+
       const rh = revByMesh.get(mesh);
       let exitDistCm: number;
       if (rh) {
@@ -773,10 +785,18 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
           entryDepthCm: entryDistCm,
           rawExitDepthCm: exitDistCm,
           boneNormal: validHitNorm,
+          centerBoneNormal: isCoreRay ? validHitNorm : null,
           hitCount: 1,
+          centerHitCount: isCoreRay ? 1 : 0,
         });
       } else {
         existing.hitCount += 1;
+        if (isCoreRay) {
+          existing.centerHitCount += 1;
+          if (validHitNorm && (!existing.centerBoneNormal || entryDistCm < existing.entryDepthCm)) {
+            existing.centerBoneNormal = validHitNorm;
+          }
+        }
         if (entryDistCm < existing.entryDepthCm) {
           existing.entryDepthCm = entryDistCm;
           if (validHitNorm) existing.boneNormal = validHitNorm;
@@ -841,7 +861,7 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
     (a, b) => a.entryDepthCm - b.entryDepthCm
   );
 
-  // Penetration energy budget derived from thrustForceN, sharpness, tipFactor, massKg, and geometry
+  // Penetration energy budget derived from thrustForceN, sharpness, tipFactor, massKg, and tapered geometry
   const edgeFrictionFactor =
     preset.edgeType === 'round'
       ? 1.25
@@ -850,7 +870,10 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
         : preset.edgeType === 'serrated'
           ? 0.96
           : 1.0;
-  const widthDragFactor = 1 / (1 + Math.max(0, preset.maxWidthCm - 1.2) * 0.14);
+  // Tapered blades (e.g. sharp Chef Knife) slice soft tissue cleanly without excessive flat-width drag
+  const effectiveWidthCm =
+    preset.maxWidthCm * (1 - 0.45 * Math.max(0, Math.min(1, preset.taperRatio)));
+  const widthDragFactor = 1 / (1 + Math.max(0, effectiveWidthCm - 1.2) * 0.065);
   const massMomentumBonus = 1 + Math.min(0.65, preset.massKg * 0.45);
 
   const initialEnergy =
@@ -898,17 +921,31 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
         cursorCm = seg.entryDepthCm;
       }
 
-      // 2. Bone Stop Rule: cortical bone/rib halts immediately on insufficient energy or oblique impact
+      // 2. Bone Stop Rule: cortical bone/rib halts on direct core impact with insufficient energy or oblique deflection
       if (seg.classification.tissueClass === 'bone') {
-        const cosIncidence = seg.boneNormal
-          ? Math.abs(Vector3.Dot(basis.forward, seg.boneNormal))
-          : 0.7;
-        const isOblique = cosIncidence < 0.58; // > ~54 deg off surface normal
+        const isCoreBoneImpact =
+          seg.centerHitCount > 0 || seg.hitCount >= Math.ceil(offsetsCm.length * 0.35);
+
+        // An outer blade edge merely grazing a rib margin or spinal process deflects off bone with minor drag
+        // rather than arresting a full-force soft-tissue abdominal thrust
+        if (!isCoreBoneImpact) {
+          remainingEnergy = Math.max(0, remainingEnergy - Math.min(remainingEnergy * 0.12, 3.5));
+          continue;
+        }
+
+        const effectiveBoneNorm = seg.centerBoneNormal ?? seg.boneNormal;
+        const cosIncidence = effectiveBoneNorm
+          ? Math.abs(Vector3.Dot(basis.forward, effectiveBoneNorm))
+          : 0.72;
+        const isOblique = cosIncidence < 0.52; // > ~58 deg off bone surface normal
         // Thinner/lighter blades (e.g. pocket knife) have a higher effective bone-stop threshold
-        const bladeRigidityFactor = Math.min(1.35, 0.58 + preset.thicknessCm * 0.9 + preset.massKg * 0.55);
+        const bladeRigidityFactor = Math.min(1.4, 0.65 + preset.thicknessCm * 0.9 + preset.massKg * 0.55);
         const effectiveBoneThreshold = seg.classification.boneStopThreshold / bladeRigidityFactor;
 
-        if (isOblique || remainingEnergy < effectiveBoneThreshold) {
+        if (
+          remainingEnergy < effectiveBoneThreshold ||
+          (isOblique && remainingEnergy < effectiveBoneThreshold * 1.15)
+        ) {
           boneStop = true;
           boneImpactMesh = seg.mesh.name;
           boneImpactName = seg.classification.name;
@@ -919,7 +956,7 @@ export function simulateStab(input: StabSimulationInput): StabSimulationResult |
           break;
         }
 
-        // Direct high-force strike (e.g., katana or heavy combat knife): high bone drag deduction
+        // Direct high-force strike: high bone drag deduction
         const boneSegEnd = Math.min(seg.rawExitDepthCm, hardLimitCm);
         const boneThickness = Math.max(0.3, Math.min(2.4, boneSegEnd - cursorCm));
         const boneCost = boneThickness * seg.classification.resistancePerCm;

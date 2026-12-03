@@ -869,6 +869,7 @@ export class SlashController {
     this.replayPlaying = false;
     this.replayProgress = Math.max(0, Math.min(1, Number.isFinite(u01) ? u01 : 0));
     if (this.replayProgress >= 0.999) {
+      this.restoreSlashReplayVisuals(this.replaySnapshot);
       this.setReplayWeaponVisible(false);
     } else {
       this.applySlashReplayAtProgress(this.replayProgress);
@@ -882,6 +883,7 @@ export class SlashController {
       this.stopReplayObserver();
       this.replayPlaying = false;
       if (this.replayProgress >= 0.999) {
+        this.restoreSlashReplayVisuals(this.replaySnapshot);
         this.setReplayWeaponVisible(false);
       }
       this.emitReplayState();
@@ -909,23 +911,53 @@ export class SlashController {
     return true;
   }
 
+  private restoreSlashReplayVisuals(snap: SlashReplaySnapshot): void {
+    if (!snap.severed) {
+      if (snap.woundRibbon && !snap.woundRibbon.isDisposed()) {
+        snap.woundRibbon.isVisible = true;
+        if (snap.woundRibbon.subMeshes.length > 0) {
+          snap.woundRibbon.subMeshes[0].indexCount = snap.totalSegs * snap.woundIdxPerSeg;
+        }
+      }
+      if (snap.sliceRibbon && !snap.sliceRibbon.isDisposed()) {
+        snap.sliceRibbon.isVisible = this.xrayEnabled;
+        if (snap.sliceRibbon.subMeshes.length > 0) {
+          snap.sliceRibbon.subMeshes[0].indexCount = snap.totalSegs * snap.sliceIdxPerSeg;
+        }
+      }
+      for (let i = 0; i < snap.boneMarkers.length; i++) {
+        const bm = snap.boneMarkers[i];
+        if (!bm.mesh.isDisposed()) {
+          bm.mesh.isVisible = this.xrayEnabled;
+        }
+      }
+    }
+    this.bloodSystem?.restoreWoundReplayVisuals(snap.woundId);
+  }
+
   private pauseAndHideReplayWeapon(): void {
     if (!this.replayPlaying && !this.replayWeaponVisible) return;
     this.stopReplayObserver();
     this.replayPlaying = false;
     this.setReplayWeaponVisible(false);
     if (this.replaySnapshot) {
+      this.replayProgress = 1;
+      this.restoreSlashReplayVisuals(this.replaySnapshot);
       this.emitReplayState();
     }
   }
 
   clearReplayState(): void {
     this.stopReplayObserver();
+    const prevSnap = this.replaySnapshot;
     this.replaySnapshot = null;
     this.replayProgress = 0;
     this.replayPlaying = false;
     this.replayStainApplied = false;
     this.setReplayWeaponVisible(false);
+    if (prevSnap) {
+      this.restoreSlashReplayVisuals(prevSnap);
+    }
     this.emitReplayState();
   }
 
@@ -1007,6 +1039,7 @@ export class SlashController {
       if (this.replayProgress >= 1) {
         this.replayPlaying = false;
         this.stopReplayObserver();
+        this.restoreSlashReplayVisuals(this.replaySnapshot);
         // Hide reusable replay weapon cleanly once playback finishes and returns to idle
         this.setReplayWeaponVisible(false);
       }
@@ -1092,9 +1125,9 @@ export class SlashController {
 
   /**
    * Pure kinematic slash replay driven solely by normalized progress t in [0, 1]:
-   * - 0.00–0.25: Wind-up
-   * - 0.25–0.75: Curved sweep across exact recorded cut path & blade pitch (dismemberment-safe)
-   * - 0.75–1.00: Follow-through
+   * - t < 0.25: Wind-up — hide ONLY latest slash cut & blood meshes
+   * - 0.25 <= t <= 0.75: Curved sweep — progressively reveal cut segments & blood along sweep path
+   * - t > 0.75: Follow-through — full visibility on latest cut & blood meshes
    */
   private applySlashReplayAtProgress(progress01: number): void {
     const snap = this.replaySnapshot;
@@ -1122,7 +1155,26 @@ export class SlashController {
         snap.tangents[0],
         snap.bladeLengthWorld
       );
-    } else if (progress01 < 0.75) {
+
+      if (!snap.severed) {
+        if (snap.woundRibbon && !snap.woundRibbon.isDisposed()) {
+          snap.woundRibbon.isVisible = false;
+          if (snap.woundRibbon.subMeshes.length > 0) snap.woundRibbon.subMeshes[0].indexCount = 0;
+        }
+        if (snap.sliceRibbon && !snap.sliceRibbon.isDisposed()) {
+          snap.sliceRibbon.isVisible = false;
+          if (snap.sliceRibbon.subMeshes.length > 0) snap.sliceRibbon.subMeshes[0].indexCount = 0;
+        }
+        for (let i = 0; i < snap.boneMarkers.length; i++) {
+          const bm = snap.boneMarkers[i];
+          if (!bm.mesh.isDisposed()) bm.mesh.isVisible = false;
+        }
+        for (let i = 0; i < snap.latestBloodMeshes.length; i++) {
+          const bm = snap.latestBloodMeshes[i];
+          if (!bm.isDisposed()) bm.isVisible = false;
+        }
+      }
+    } else if (progress01 <= 0.75) {
       const u = (progress01 - 0.25) / 0.5;
       sampleVecToRef(snap.bottomPoints, u, this.replayScratchTip);
       sampleVecToRef(snap.tangents, u, this.replayScratchTan);
@@ -1136,6 +1188,29 @@ export class SlashController {
         this.replayScratchTan,
         snap.bladeLengthWorld
       );
+
+      if (!snap.severed) {
+        const revealedSegs = Math.max(1, Math.min(snap.totalSegs, Math.ceil(u * snap.totalSegs)));
+        if (snap.woundRibbon && !snap.woundRibbon.isDisposed()) {
+          snap.woundRibbon.isVisible = true;
+          if (snap.woundRibbon.subMeshes.length > 0) {
+            snap.woundRibbon.subMeshes[0].indexCount = revealedSegs * snap.woundIdxPerSeg;
+          }
+        }
+        if (snap.sliceRibbon && !snap.sliceRibbon.isDisposed()) {
+          snap.sliceRibbon.isVisible = this.xrayEnabled;
+          if (snap.sliceRibbon.subMeshes.length > 0) {
+            snap.sliceRibbon.subMeshes[0].indexCount = revealedSegs * snap.sliceIdxPerSeg;
+          }
+        }
+        const stepCutoff = Math.floor(u * snap.totalSegs);
+        for (let i = 0; i < snap.boneMarkers.length; i++) {
+          const bm = snap.boneMarkers[i];
+          if (!bm.mesh.isDisposed()) {
+            bm.mesh.isVisible = this.xrayEnabled && bm.stepIndex <= stepCutoff;
+          }
+        }
+      }
     } else {
       const u = (progress01 - 0.75) / 0.25;
       const eased = 1 - Math.pow(1 - u, 2.2);
@@ -1147,7 +1222,30 @@ export class SlashController {
         snap.tangents[n - 1],
         snap.bladeLengthWorld
       );
+
+      if (!snap.severed) {
+        if (snap.woundRibbon && !snap.woundRibbon.isDisposed()) {
+          snap.woundRibbon.isVisible = true;
+          if (snap.woundRibbon.subMeshes.length > 0) {
+            snap.woundRibbon.subMeshes[0].indexCount = snap.totalSegs * snap.woundIdxPerSeg;
+          }
+        }
+        if (snap.sliceRibbon && !snap.sliceRibbon.isDisposed()) {
+          snap.sliceRibbon.isVisible = this.xrayEnabled;
+          if (snap.sliceRibbon.subMeshes.length > 0) {
+            snap.sliceRibbon.subMeshes[0].indexCount = snap.totalSegs * snap.sliceIdxPerSeg;
+          }
+        }
+        for (let i = 0; i < snap.boneMarkers.length; i++) {
+          const bm = snap.boneMarkers[i];
+          if (!bm.mesh.isDisposed()) {
+            bm.mesh.isVisible = this.xrayEnabled;
+          }
+        }
+      }
     }
+
+    this.bloodSystem?.syncSlashReplayProgress(snap.woundId, progress01);
   }
 
   /** Full reset invoked ONLY by explicit Reset button or character swap */
@@ -2040,6 +2138,12 @@ export class SlashController {
     const emitCommittedOnce = () => {
       if (committedEmitted) return;
       committedEmitted = true;
+      const latestCutMeshes: Mesh[] = [];
+      if (woundRibbon) latestCutMeshes.push(woundRibbon);
+      if (sliceRibbon) latestCutMeshes.push(sliceRibbon);
+      for (let i = 0; i < boneMarkers.length; i++) {
+        latestCutMeshes.push(boneMarkers[i].mesh);
+      }
       recordedSnapshot = {
         kind: 'slash',
         woundId: committed.woundId,
@@ -2054,6 +2158,14 @@ export class SlashController {
         tangents: result.tangents.map((t) => t.clone()),
         stainIntensity: stainMax,
         stainContactRatio: contactRatio,
+        woundRibbon,
+        woundIdxPerSeg,
+        sliceRibbon,
+        sliceIdxPerSeg,
+        totalSegs: segCount,
+        boneMarkers,
+        latestSlashCutMeshes: latestCutMeshes,
+        latestBloodMeshes: [],
         severed: Boolean(executedSeverResult),
         phases: SLASH_REPLAY_PHASES,
       };
@@ -2070,6 +2182,7 @@ export class SlashController {
         zOffsetSlot,
         severResult: executedSeverResult,
       });
+      recordedSnapshot.latestBloodMeshes = this.bloodSystem?.getWoundBloodMeshes(committed.woundId) ?? [];
     };
 
     const finalize = () => {
@@ -2296,10 +2409,17 @@ export class SlashController {
     let clock = 0;
 
     const obs = this.scene.onBeforeRenderObservable.add(() => {
+      if (this.replaySnapshot?.woundId === committed.woundId && this.replayProgress < 0.28) {
+        blood.woundDrips.emitRate = 0;
+        if (blood.arterialSpurt) blood.arterialSpurt.emitRate = 0;
+        return;
+      }
       const dt = Math.min(this.scene.getEngine().getDeltaTime() / 1000, 0.05);
       clock += dt;
       dripCursor = (dripCursor + 1) % n;
-      blood.dripEmitterPos.copyFrom(result.arcPoints[dripCursor].add(result.arcNormals[dripCursor].scale(0.003)));
+      const pt = result.arcPoints[dripCursor];
+      const nm = result.arcNormals[dripCursor];
+      blood.dripEmitterPos.set(pt.x + nm.x * 0.003, pt.y + nm.y * 0.003, pt.z + nm.z * 0.003);
       blood.woundDrips.emitRate = 22 + dripScale * 26;
       if (blood.arterialSpurt) {
         const beat = (clock * 1.35) % 1;
