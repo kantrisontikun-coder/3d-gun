@@ -1,12 +1,18 @@
 import {
+  BaseTexture,
   Color3,
+  Constants,
   Material,
   Mesh,
   MeshBuilder,
   PBRMaterial,
+  RawCubeTexture,
+  RawTexture,
   Scene,
+  Texture,
   TransformNode,
   Vector3,
+  VertexBuffer,
   VertexData,
 } from '@babylonjs/core';
 
@@ -56,9 +62,47 @@ export const HD_WEAPON_ARCHETYPES: readonly HDWeaponArchetype[] = [
 ];
 
 const CM_TO_WORLD = 0.01;
+const STUDIO_CUBE_SIZE = 16;
+const STUDIO_EQUIRECT_W = 64;
+const STUDIO_EQUIRECT_H = 32;
+const BLOOD_TEX_WIDTH = 256;
+const BLOOD_TEX_HEIGHT = 64;
+const BLOOD_SHELL_NORMAL_OFFSET = 0.00032;
 
-/** Tracks materials created for each built HD weapon so disposal is clean and leak-free. */
-const ownedMaterialsByRoot = new WeakMap<TransformNode, Material[]>();
+const BLADE_SURFACE_SUFFIXES: readonly string[] = [
+  '_blade_body',
+  '_blade_bevel',
+  '_blade_fuller',
+  '_steel_shaft',
+  '_needle_tip',
+  '_razor_body',
+  '_razor_bevel',
+  '_cleaver_body',
+  '_cleaver_bevel',
+  '_axe_head_body',
+  '_axe_bit_bevel',
+];
+
+interface WeaponInstanceState {
+  readonly scene: Scene;
+  readonly archetype: HDWeaponArchetype;
+  readonly prefix: string;
+  readonly ownedMaterials: Material[];
+  readonly bloodMesh: Mesh | null;
+  bloodMat: PBRMaterial | null;
+  bloodTex: RawTexture | null;
+}
+
+/** Tracks per-weapon owned materials and blood-coat overlay state for clean updates & disposal. */
+const weaponStateByRoot = new WeakMap<TransformNode, WeaponInstanceState>();
+
+/** Scene-cached lightweight in-memory studio reflection texture (prevents black PBR steel when scene.environmentTexture is null). */
+const studioReflectionCache = new WeakMap<Scene, BaseTexture>();
+
+/** Module-level cached RGBA pixel buffers so procedural textures are synthesized once. */
+let cachedStudioCubeFaces: Uint8Array[] | null = null;
+let cachedStudioEquirectPixels: Uint8Array | null = null;
+let cachedBloodMaskPixels: Uint8Array | null = null;
 
 interface WeaponMaterialSet {
   readonly spineSteel: PBRMaterial;
@@ -74,6 +118,7 @@ interface BuildContext {
   readonly root: TransformNode;
   readonly prefix: string;
   readonly mats: WeaponMaterialSet;
+  readonly bladeMeshes: Mesh[];
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -85,246 +130,535 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+/**
+ * Generates 6 lightweight 16x16 RGBA cubemap faces representing a crisp overhead/horizon
+ * photography softbox studio. Guarantees bright metallic highlights on every blade orientation
+ * even when `scene.environmentTexture` is null.
+ */
+function getStudioCubeFaceBuffers(): Uint8Array[] {
+  if (cachedStudioCubeFaces) {
+    return cachedStudioCubeFaces;
+  }
+
+  const size = STUDIO_CUBE_SIZE;
+  const faces: Uint8Array[] = [];
+
+  // Cube face order in WebGL / Babylon RawCubeTexture: +X, -X, +Y, -Y, +Z, -Z
+  for (let face = 0; face < 6; face++) {
+    const buf = new Uint8Array(size * size * 4);
+    for (let y = 0; y < size; y++) {
+      const v = (y + 0.5) / size; // 0 = top, 1 = bottom
+      for (let x = 0; x < size; x++) {
+        const u = (x + 0.5) / size;
+        const idx = (y * size + x) * 4;
+
+        let r = 165;
+        let g = 176;
+        let b = 192;
+
+        if (face === 2) {
+          // +Y: bright cool-white overhead studio softbox
+          const dx = u - 0.5;
+          const dy = v - 0.5;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          const core = 1 - smoothstep(0.18, 0.68, dist);
+          r = Math.round(205 + 50 * core);
+          g = Math.round(215 + 40 * core);
+          b = Math.round(228 + 27 * core);
+        } else if (face === 3) {
+          // -Y: lifted steel-slate studio floor bounce (never pitch black)
+          const dx = u - 0.5;
+          const dy = v - 0.5;
+          const center = 1 - smoothstep(0.15, 0.72, Math.sqrt(dx * dx + dy * dy));
+          r = Math.round(96 + 38 * center);
+          g = Math.round(106 + 40 * center);
+          b = Math.round(122 + 44 * center);
+        } else {
+          // Side walls (+X, -X, +Z, -Z): bright upper studio key strip + horizon sheen + floor bounce
+          const upperSoftbox = Math.exp(-Math.pow((v - 0.22) / 0.17, 2));
+          const horizonRim = Math.exp(-Math.pow((v - 0.52) / 0.12, 2));
+          const sideStrip = Math.exp(-Math.pow((u - (face % 2 === 0 ? 0.34 : 0.66)) / 0.22, 2));
+          const lum =
+            0.44 +
+            0.34 * upperSoftbox +
+            0.22 * horizonRim +
+            0.18 * sideStrip * (1 - 0.45 * v);
+          r = Math.round(clamp(lum * 238, 92, 255));
+          g = Math.round(clamp(lum * 246, 102, 255));
+          b = Math.round(clamp(lum * 255, 116, 255));
+        }
+
+        buf[idx] = r;
+        buf[idx + 1] = g;
+        buf[idx + 2] = b;
+        buf[idx + 3] = 255;
+      }
+    }
+    faces.push(buf);
+  }
+
+  cachedStudioCubeFaces = faces;
+  return faces;
+}
+
+function getStudioEquirectBuffers(): Uint8Array {
+  if (cachedStudioEquirectPixels) {
+    return cachedStudioEquirectPixels;
+  }
+
+  const w = STUDIO_EQUIRECT_W;
+  const h = STUDIO_EQUIRECT_H;
+  const buf = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    const v = (y + 0.5) / h; // 0 = zenith (+Y), 1 = nadir (-Y)
+    for (let x = 0; x < w; x++) {
+      const u = (x + 0.5) / w;
+      const idx = (y * w + x) * 4;
+      const zenith = 1 - smoothstep(0.0, 0.35, v);
+      const keyBand = Math.exp(-Math.pow((v - 0.36) / 0.12, 2)) * (0.7 + 0.3 * Math.cos(u * Math.PI * 4));
+      const horizonRim = Math.exp(-Math.pow((v - 0.54) / 0.08, 2));
+      const lum = 0.42 + 0.42 * zenith + 0.26 * keyBand + 0.16 * horizonRim;
+      buf[idx] = Math.round(clamp(lum * 238, 92, 255));
+      buf[idx + 1] = Math.round(clamp(lum * 246, 102, 255));
+      buf[idx + 2] = Math.round(clamp(lum * 255, 116, 255));
+      buf[idx + 3] = 255;
+    }
+  }
+  cachedStudioEquirectPixels = buf;
+  return buf;
+}
+
+/**
+ * Returns a lightweight in-memory studio reflection texture cached once per `Scene`.
+ * Uses a mipmapped `RawCubeTexture` in WebGL/WebGPU scenes and falls back seamlessly
+ * to an equirectangular `RawTexture` in headless/constrained engines (e.g. `NullEngine`).
+ * Automatically disposed when the scene itself is disposed.
+ */
+function getStudioReflectionFallback(scene: Scene): BaseTexture {
+  const existing = studioReflectionCache.get(scene);
+  if (existing) {
+    return existing;
+  }
+
+  const createEquirectFallback = (): RawTexture => {
+    const equirect = new RawTexture(
+      getStudioEquirectBuffers(),
+      STUDIO_EQUIRECT_W,
+      STUDIO_EQUIRECT_H,
+      Constants.TEXTUREFORMAT_RGBA,
+      scene,
+      true,
+      false,
+      Texture.TRILINEAR_SAMPLINGMODE,
+      Constants.TEXTURETYPE_UNSIGNED_BYTE
+    );
+    equirect.name = 'hd_weapon_studio_reflection_equirect_fallback';
+    equirect.coordinatesMode = Texture.FIXED_EQUIRECTANGULAR_MODE;
+    equirect.level = 1.15;
+    return equirect;
+  };
+
+  let refTex: BaseTexture;
+  const isNullEngine = scene.getEngine().name === 'NullEngine';
+  if (isNullEngine) {
+    refTex = createEquirectFallback();
+  } else {
+    try {
+      const cubeTex = new RawCubeTexture(
+        scene,
+        getStudioCubeFaceBuffers(),
+        STUDIO_CUBE_SIZE,
+        Constants.TEXTUREFORMAT_RGBA,
+        Constants.TEXTURETYPE_UNSIGNED_BYTE,
+        true,
+        false,
+        Texture.TRILINEAR_SAMPLINGMODE
+      );
+      cubeTex.name = 'hd_weapon_studio_reflection_fallback';
+      cubeTex.level = 1.15;
+      refTex = cubeTex;
+    } catch {
+      refTex = createEquirectFallback();
+    }
+  }
+
+  studioReflectionCache.set(scene, refTex);
+  scene.onDisposeObservable.addOnce(() => {
+    const cached = studioReflectionCache.get(scene);
+    if (cached) {
+      studioReflectionCache.delete(scene);
+      cached.dispose();
+    }
+  });
+
+  return refTex;
+}
+
+/**
+ * Synthesizes a 256x64 RGBA wet dark-crimson blood mask with an organic irregular wavy
+ * meniscus and forward streak drips centered around `u = 0.5`.
+ * - `u < boundary(v)`: opaque glossy dark-crimson arterial/venous blood with subtle clot mottling
+ * - `u ≈ boundary(v)`: slightly brighter wet ruby meniscus with smooth feathered edge
+ * - `u > boundary(v)`: transparent (`alpha = 0`)
+ */
+function getBloodMaskPixels(): Uint8Array {
+  if (cachedBloodMaskPixels) {
+    return cachedBloodMaskPixels;
+  }
+
+  const w = BLOOD_TEX_WIDTH;
+  const h = BLOOD_TEX_HEIGHT;
+  const data = new Uint8Array(w * h * 4);
+
+  for (let y = 0; y < h; y++) {
+    const v = y / h;
+    const a = v * Math.PI * 2;
+
+    // Periodic multi-harmonic irregular wet boundary curve around u = 0.50 (stays within [0.42, 0.606])
+    const wave =
+      0.032 * Math.sin(a * 2 + 0.4) +
+      0.022 * Math.sin(a * 5 - 1.1) +
+      0.015 * Math.cos(a * 9 + 2.3) +
+      0.009 * Math.sin(a * 15 - 0.6);
+    const dripStreak = 0.028 * Math.pow(Math.max(0, Math.sin(a * 3 + 1.2)), 6);
+    const boundaryU = 0.5 + wave + dripStreak;
+
+    for (let x = 0; x < w; x++) {
+      const u = x / (w - 1);
+      const idx = (y * w + x) * 4;
+      const distInside = boundaryU - u;
+
+      if (distInside <= -0.012) {
+        data[idx] = 90;
+        data[idx + 1] = 6;
+        data[idx + 2] = 10;
+        data[idx + 3] = 0;
+        continue;
+      }
+
+      // Smooth organic wet edge feathering
+      const edgeMask = smoothstep(-0.012, 0.026, distInside);
+      // Organic 2D venous/arterial pooling mottling
+      const mottle =
+        0.5 +
+        0.28 * Math.sin(u * 26 + a * 3) +
+        0.22 * Math.cos(u * 48 - a * 5 + 0.8);
+      const tipPooling = clamp(1 - u * 1.4, 0, 1);
+      const meniscusRim = 1 - smoothstep(0.0, 0.075, distInside);
+
+      // Deep wet dark-crimson core with slightly brighter translucent ruby rim along the meniscus
+      const r = clamp(72 + 44 * mottle + 42 * meniscusRim - 16 * tipPooling, 52, 162);
+      const g = clamp(4 + 5 * mottle + 8 * meniscusRim, 2, 18);
+      const b = clamp(7 + 7 * mottle + 10 * meniscusRim, 4, 24);
+      const alpha = edgeMask * (0.86 + 0.12 * tipPooling - 0.14 * meniscusRim * (1 - mottle));
+
+      data[idx] = Math.round(r);
+      data[idx + 1] = Math.round(g);
+      data[idx + 2] = Math.round(b);
+      data[idx + 3] = Math.round(clamp(alpha, 0, 1) * 255);
+    }
+  }
+
+  cachedBloodMaskPixels = data;
+  return data;
+}
+
+function isBladeCoatTargetName(meshName: string): boolean {
+  for (let i = 0; i < BLADE_SURFACE_SUFFIXES.length; i++) {
+    if (meshName.endsWith(BLADE_SURFACE_SUFFIXES[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function attachPart(mesh: Mesh, material: Material, ctx: BuildContext): Mesh {
   mesh.material = material;
   mesh.parent = ctx.root;
   mesh.isPickable = false;
   mesh.metadata = { isHDWeaponVisual: true };
+  if (isBladeCoatTargetName(mesh.name)) {
+    ctx.bladeMeshes.push(mesh);
+  }
   return mesh;
 }
 
-function createPBR(
-  name: string,
-  scene: Scene,
-  albedo: Color3,
-  metallic: number,
-  roughness: number,
-  emissive?: Color3,
-  doubleSided = false
-): PBRMaterial {
+interface PBRCreationOptions {
+  readonly albedo: Color3;
+  readonly metallic: number;
+  readonly roughness: number;
+  readonly emissive?: Color3;
+  readonly doubleSided?: boolean;
+  readonly clearCoatIntensity?: number;
+  readonly clearCoatRoughness?: number;
+  readonly useStudioFallback?: boolean;
+  readonly environmentIntensity?: number;
+}
+
+function createPBR(name: string, scene: Scene, opts: PBRCreationOptions): PBRMaterial {
   const mat = new PBRMaterial(name, scene);
-  mat.albedoColor = albedo;
-  mat.metallic = metallic;
-  mat.roughness = roughness;
-  if (emissive) {
-    mat.emissiveColor = emissive;
+  mat.albedoColor = opts.albedo;
+  mat.metallic = opts.metallic;
+  mat.roughness = opts.roughness;
+
+  if (opts.emissive) {
+    mat.emissiveColor = opts.emissive;
   }
-  if (doubleSided) {
+  if (opts.doubleSided) {
     mat.backFaceCulling = false;
+  }
+  if (opts.clearCoatIntensity !== undefined && opts.clearCoatIntensity > 0) {
+    mat.clearCoat.isEnabled = true;
+    mat.clearCoat.intensity = opts.clearCoatIntensity;
+    mat.clearCoat.roughness = opts.clearCoatRoughness ?? 0.12;
+  }
+  if (opts.useStudioFallback) {
+    // Guarantee crisp specular reflections even when the host scene has no environmentTexture
+    if (!scene.environmentTexture) {
+      mat.reflectionTexture = getStudioReflectionFallback(scene);
+    }
+    mat.environmentIntensity = opts.environmentIntensity ?? 1.2;
+    mat.directIntensity = 1.25;
+    mat.metallicF0Factor = 0.88;
   }
   return mat;
 }
 
 function createMaterialSet(archetype: HDWeaponArchetype, prefix: string, scene: Scene): WeaponMaterialSet {
-  let spineAlbedo = new Color3(0.46, 0.49, 0.54);
-  let spineMetallic = 0.88;
-  let spineRoughness = 0.34;
+  // Bright steel defaults tuned so blades ALWAYS gleam even with scene.environmentTexture === null
+  let spineAlbedo = new Color3(0.74, 0.77, 0.82);
+  let spineMetallic = 0.82;
+  let spineRoughness = 0.28;
+  let spineEmissive = new Color3(0.065, 0.072, 0.084);
 
-  let bevelAlbedo = new Color3(0.92, 0.95, 0.98);
-  let bevelRoughness = 0.09;
+  let bevelAlbedo = new Color3(0.95, 0.97, 1.0);
+  let bevelRoughness = 0.08;
 
-  let gripAlbedo = new Color3(0.13, 0.14, 0.16);
-  let gripRoughness = 0.72;
+  let gripAlbedo = new Color3(0.14, 0.15, 0.17);
+  let gripRoughness = 0.7;
 
-  let gripAccentAlbedo = new Color3(0.24, 0.26, 0.3);
+  let gripAccentAlbedo = new Color3(0.28, 0.3, 0.34);
   let gripAccentMetallic = 0.15;
-  let gripAccentRoughness = 0.55;
+  let gripAccentRoughness = 0.52;
 
-  let hardwareAlbedo = new Color3(0.62, 0.65, 0.7);
-  let hardwareMetallic = 0.9;
-  let hardwareRoughness = 0.26;
+  let hardwareAlbedo = new Color3(0.76, 0.79, 0.84);
+  let hardwareMetallic = 0.84;
+  let hardwareRoughness = 0.24;
 
   switch (archetype) {
     case 'katana':
-      spineAlbedo = new Color3(0.56, 0.59, 0.65);
-      spineMetallic = 0.92;
-      spineRoughness = 0.28;
-      bevelAlbedo = new Color3(0.95, 0.97, 1.0);
-      bevelRoughness = 0.07;
-      gripAlbedo = new Color3(0.09, 0.1, 0.15); // Deep indigo-charcoal tsuka-ito cord
-      gripRoughness = 0.8;
-      gripAccentAlbedo = new Color3(0.78, 0.75, 0.68); // Pale samegawa rayskin core
+      spineAlbedo = new Color3(0.8, 0.83, 0.88);
+      spineMetallic = 0.85;
+      spineRoughness = 0.22;
+      spineEmissive = new Color3(0.08, 0.088, 0.102);
+      bevelAlbedo = new Color3(0.97, 0.985, 1.0);
+      bevelRoughness = 0.06;
+      gripAlbedo = new Color3(0.1, 0.11, 0.16); // Deep indigo-charcoal tsuka-ito cord
+      gripRoughness = 0.78;
+      gripAccentAlbedo = new Color3(0.8, 0.77, 0.7); // Pale samegawa rayskin core
       gripAccentMetallic = 0.02;
-      gripAccentRoughness = 0.68;
-      hardwareAlbedo = new Color3(0.78, 0.61, 0.24); // Brass habaki & fittings
-      hardwareMetallic = 0.91;
-      hardwareRoughness = 0.25;
-      break;
-
-    case 'chef_knife':
-      spineAlbedo = new Color3(0.64, 0.67, 0.71);
-      spineMetallic = 0.91;
-      spineRoughness = 0.27;
-      gripAlbedo = new Color3(0.12, 0.13, 0.15); // Matte POM ergonomic scales
-      gripRoughness = 0.58;
-      gripAccentAlbedo = new Color3(0.74, 0.77, 0.81); // Stainless full-tang & rivets
-      gripAccentMetallic = 0.92;
-      gripAccentRoughness = 0.22;
-      hardwareAlbedo = new Color3(0.72, 0.75, 0.79); // Forged steel bolster
-      hardwareMetallic = 0.92;
-      hardwareRoughness = 0.24;
-      break;
-
-    case 'combat_knife':
-      spineAlbedo = new Color3(0.16, 0.18, 0.21); // Dark black-oxide tactical steel
-      spineMetallic = 0.82;
-      spineRoughness = 0.44;
-      bevelAlbedo = new Color3(0.84, 0.88, 0.92);
-      bevelRoughness = 0.12;
-      gripAlbedo = new Color3(0.11, 0.12, 0.13); // Matte ribbed tactical rubber
-      gripRoughness = 0.84;
-      gripAccentAlbedo = new Color3(0.07, 0.08, 0.09); // Deep fuller / grip grooves
-      gripAccentMetallic = 0.45;
-      gripAccentRoughness = 0.58;
-      hardwareAlbedo = new Color3(0.22, 0.24, 0.28); // Parkerized steel guard & pommel
-      hardwareMetallic = 0.86;
-      hardwareRoughness = 0.36;
-      break;
-
-    case 'dagger':
-      spineAlbedo = new Color3(0.5, 0.53, 0.58);
-      spineMetallic = 0.91;
-      spineRoughness = 0.29;
-      bevelAlbedo = new Color3(0.94, 0.96, 0.99);
-      bevelRoughness = 0.08;
-      gripAlbedo = new Color3(0.14, 0.12, 0.13); // Dark fluted leather/ebony spindle
-      gripRoughness = 0.66;
-      gripAccentAlbedo = new Color3(0.68, 0.53, 0.22); // Brass wire grip bands
-      gripAccentMetallic = 0.88;
-      gripAccentRoughness = 0.28;
-      hardwareAlbedo = new Color3(0.74, 0.58, 0.25); // Antiqued brass crossguard & pommel
-      hardwareMetallic = 0.9;
-      hardwareRoughness = 0.26;
-      break;
-
-    case 'pocket_knife':
-      spineAlbedo = new Color3(0.58, 0.61, 0.65); // Stonewashed brushed steel
-      spineMetallic = 0.9;
-      spineRoughness = 0.32;
-      gripAlbedo = new Color3(0.32, 0.2, 0.13); // Warm contoured hardwood/micarta scales
-      gripRoughness = 0.62;
-      gripAccentAlbedo = new Color3(0.22, 0.24, 0.27); // Dark steel liner
-      gripAccentMetallic = 0.85;
-      gripAccentRoughness = 0.34;
-      hardwareAlbedo = new Color3(0.72, 0.75, 0.79); // Machined bolster & thumb stud
-      hardwareMetallic = 0.92;
+      gripAccentRoughness = 0.66;
+      hardwareAlbedo = new Color3(0.84, 0.68, 0.3); // Bright antiqued brass habaki & fittings
+      hardwareMetallic = 0.84;
       hardwareRoughness = 0.22;
       break;
 
-    case 'ice_pick':
-      spineAlbedo = new Color3(0.72, 0.75, 0.8); // Machined polished shaft
-      spineMetallic = 0.94;
-      spineRoughness = 0.2;
-      bevelAlbedo = new Color3(0.94, 0.96, 1.0); // Needle tip
-      bevelRoughness = 0.08;
-      gripAlbedo = new Color3(0.42, 0.23, 0.11); // Oiled fluted hardwood
+    case 'chef_knife':
+      spineAlbedo = new Color3(0.82, 0.85, 0.89);
+      spineMetallic = 0.84;
+      spineRoughness = 0.22;
+      spineEmissive = new Color3(0.08, 0.086, 0.096);
+      gripAlbedo = new Color3(0.13, 0.14, 0.16); // Matte POM ergonomic scales
       gripRoughness = 0.56;
-      gripAccentAlbedo = new Color3(0.3, 0.16, 0.08);
-      gripAccentMetallic = 0.02;
-      gripAccentRoughness = 0.66;
-      hardwareAlbedo = new Color3(0.78, 0.62, 0.26); // Machined brass ferrule & butt cap
-      hardwareMetallic = 0.9;
+      gripAccentAlbedo = new Color3(0.82, 0.85, 0.89); // Stainless full-tang & rivets
+      gripAccentMetallic = 0.85;
+      gripAccentRoughness = 0.2;
+      hardwareAlbedo = new Color3(0.8, 0.83, 0.87); // Forged steel bolster
+      hardwareMetallic = 0.84;
+      hardwareRoughness = 0.22;
+      break;
+
+    case 'combat_knife':
+      // Satin tactical gunmetal (luminous cool dark-steel, never pitch black!)
+      spineAlbedo = new Color3(0.38, 0.41, 0.46);
+      spineMetallic = 0.76;
+      spineRoughness = 0.34;
+      spineEmissive = new Color3(0.05, 0.056, 0.066);
+      bevelAlbedo = new Color3(0.92, 0.95, 0.98);
+      bevelRoughness = 0.09;
+      gripAlbedo = new Color3(0.13, 0.14, 0.16); // Matte ribbed tactical rubber
+      gripRoughness = 0.82;
+      gripAccentAlbedo = new Color3(0.22, 0.24, 0.28); // Recessed fuller groove
+      gripAccentMetallic = 0.58;
+      gripAccentRoughness = 0.44;
+      hardwareAlbedo = new Color3(0.42, 0.45, 0.5); // Parkerized steel guard & pommel
+      hardwareMetallic = 0.8;
+      hardwareRoughness = 0.32;
+      break;
+
+    case 'dagger':
+      spineAlbedo = new Color3(0.76, 0.79, 0.84);
+      spineMetallic = 0.85;
+      spineRoughness = 0.23;
+      spineEmissive = new Color3(0.075, 0.082, 0.094);
+      bevelAlbedo = new Color3(0.96, 0.98, 1.0);
+      bevelRoughness = 0.07;
+      gripAlbedo = new Color3(0.16, 0.14, 0.15); // Dark fluted leather/ebony spindle
+      gripRoughness = 0.64;
+      gripAccentAlbedo = new Color3(0.78, 0.62, 0.28); // Brass wire grip bands
+      gripAccentMetallic = 0.82;
+      gripAccentRoughness = 0.25;
+      hardwareAlbedo = new Color3(0.82, 0.66, 0.3); // Antiqued brass crossguard & pommel
+      hardwareMetallic = 0.84;
       hardwareRoughness = 0.24;
       break;
 
-    case 'box_cutter':
-      spineAlbedo = new Color3(0.76, 0.79, 0.83); // Tempered snap-off blade steel
-      spineMetallic = 0.94;
-      spineRoughness = 0.18;
-      bevelAlbedo = new Color3(0.96, 0.98, 1.0); // Ultra-sharp razor edge
+    case 'pocket_knife':
+      spineAlbedo = new Color3(0.78, 0.81, 0.85); // Bright stonewashed brushed steel
+      spineMetallic = 0.83;
+      spineRoughness = 0.26;
+      spineEmissive = new Color3(0.075, 0.082, 0.092);
+      gripAlbedo = new Color3(0.35, 0.22, 0.14); // Warm contoured hardwood/micarta scales
+      gripRoughness = 0.6;
+      gripAccentAlbedo = new Color3(0.36, 0.39, 0.44); // Steel liner
+      gripAccentMetallic = 0.78;
+      gripAccentRoughness = 0.32;
+      hardwareAlbedo = new Color3(0.82, 0.85, 0.89); // Machined bolster & thumb stud
+      hardwareMetallic = 0.85;
+      hardwareRoughness = 0.2;
+      break;
+
+    case 'ice_pick':
+      spineAlbedo = new Color3(0.84, 0.87, 0.91); // Machined polished shaft
+      spineMetallic = 0.86;
+      spineRoughness = 0.16;
+      spineEmissive = new Color3(0.085, 0.092, 0.105);
+      bevelAlbedo = new Color3(0.97, 0.985, 1.0); // Needle tip
       bevelRoughness = 0.06;
-      gripAlbedo = new Color3(0.9, 0.58, 0.06); // High-vis industrial utility casing
-      gripRoughness = 0.42;
-      gripAccentAlbedo = new Color3(0.14, 0.15, 0.17); // Ribbed elastomer grip & thumb lock
-      gripAccentMetallic = 0.06;
-      gripAccentRoughness = 0.74;
-      hardwareAlbedo = new Color3(0.56, 0.59, 0.63); // Steel blade-guide nose channel
-      hardwareMetallic = 0.88;
-      hardwareRoughness = 0.3;
+      gripAlbedo = new Color3(0.44, 0.25, 0.12); // Oiled fluted hardwood
+      gripRoughness = 0.54;
+      gripAccentAlbedo = new Color3(0.32, 0.18, 0.09);
+      gripAccentMetallic = 0.02;
+      gripAccentRoughness = 0.64;
+      hardwareAlbedo = new Color3(0.84, 0.68, 0.3); // Machined brass ferrule & butt cap
+      hardwareMetallic = 0.84;
+      hardwareRoughness = 0.22;
+      break;
+
+    case 'box_cutter':
+      spineAlbedo = new Color3(0.86, 0.89, 0.93); // Gleaming snap-off blade steel
+      spineMetallic = 0.86;
+      spineRoughness = 0.15;
+      spineEmissive = new Color3(0.09, 0.096, 0.108);
+      bevelAlbedo = new Color3(0.98, 0.99, 1.0); // Ultra-sharp razor edge
+      bevelRoughness = 0.05;
+      gripAlbedo = new Color3(0.92, 0.6, 0.08); // High-vis industrial utility casing
+      gripRoughness = 0.4;
+      gripAccentAlbedo = new Color3(0.16, 0.17, 0.2); // Ribbed elastomer grip & thumb lock
+      gripAccentMetallic = 0.08;
+      gripAccentRoughness = 0.72;
+      hardwareAlbedo = new Color3(0.7, 0.74, 0.78); // Steel blade-guide nose channel
+      hardwareMetallic = 0.82;
+      hardwareRoughness = 0.26;
       break;
 
     case 'machete':
-      spineAlbedo = new Color3(0.24, 0.26, 0.29); // Forged dark carbon steel flat
-      spineMetallic = 0.84;
-      spineRoughness = 0.42;
-      bevelAlbedo = new Color3(0.88, 0.91, 0.95); // Ground gleaming bevel
-      bevelRoughness = 0.11;
-      gripAlbedo = new Color3(0.15, 0.14, 0.13); // Textured matte polymer/hardwood grip
-      gripRoughness = 0.76;
-      gripAccentAlbedo = new Color3(0.38, 0.41, 0.45); // Exposed full tang
-      gripAccentMetallic = 0.84;
-      gripAccentRoughness = 0.36;
-      hardwareAlbedo = new Color3(0.76, 0.62, 0.28); // Heavy brass rivets
-      hardwareMetallic = 0.88;
-      hardwareRoughness = 0.28;
+      spineAlbedo = new Color3(0.44, 0.47, 0.52); // Brushed forged carbon steel flat
+      spineMetallic = 0.78;
+      spineRoughness = 0.34;
+      spineEmissive = new Color3(0.055, 0.06, 0.07);
+      bevelAlbedo = new Color3(0.94, 0.96, 0.99); // Ground gleaming bevel
+      bevelRoughness = 0.08;
+      gripAlbedo = new Color3(0.17, 0.16, 0.15); // Textured matte polymer/hardwood grip
+      gripRoughness = 0.74;
+      gripAccentAlbedo = new Color3(0.56, 0.59, 0.64); // Exposed full tang
+      gripAccentMetallic = 0.8;
+      gripAccentRoughness = 0.32;
+      hardwareAlbedo = new Color3(0.82, 0.68, 0.32); // Heavy brass rivets
+      hardwareMetallic = 0.84;
+      hardwareRoughness = 0.26;
       break;
 
     case 'meat_cleaver':
-      spineAlbedo = new Color3(0.42, 0.45, 0.49); // Heavy brushed forged stainless
-      spineMetallic = 0.88;
-      spineRoughness = 0.35;
-      bevelAlbedo = new Color3(0.92, 0.95, 0.98); // Distinct razor chopping bevel
-      bevelRoughness = 0.09;
-      gripAlbedo = new Color3(0.36, 0.2, 0.11); // Heavy hardwood scales
-      gripRoughness = 0.6;
-      gripAccentAlbedo = new Color3(0.55, 0.58, 0.62); // Full-tang steel spine
-      gripAccentMetallic = 0.88;
-      gripAccentRoughness = 0.3;
-      hardwareAlbedo = new Color3(0.78, 0.62, 0.26); // Heavy brass rivets & bolster
-      hardwareMetallic = 0.9;
-      hardwareRoughness = 0.25;
+      spineAlbedo = new Color3(0.7, 0.73, 0.78); // Heavy brushed forged stainless
+      spineMetallic = 0.82;
+      spineRoughness = 0.28;
+      spineEmissive = new Color3(0.07, 0.076, 0.086);
+      bevelAlbedo = new Color3(0.96, 0.98, 1.0); // Distinct razor chopping bevel
+      bevelRoughness = 0.07;
+      gripAlbedo = new Color3(0.38, 0.22, 0.12); // Heavy hardwood scales
+      gripRoughness = 0.58;
+      gripAccentAlbedo = new Color3(0.7, 0.74, 0.78); // Full-tang steel spine
+      gripAccentMetallic = 0.84;
+      gripAccentRoughness = 0.26;
+      hardwareAlbedo = new Color3(0.84, 0.68, 0.3); // Heavy brass rivets & bolster
+      hardwareMetallic = 0.84;
+      hardwareRoughness = 0.24;
       break;
 
     case 'hatchet':
-      spineAlbedo = new Color3(0.2, 0.22, 0.25); // Forged dark charcoal axe iron
-      spineMetallic = 0.82;
-      spineRoughness = 0.48;
-      bevelAlbedo = new Color3(0.9, 0.93, 0.97); // Honed bright curved bit
-      bevelRoughness = 0.1;
-      gripAlbedo = new Color3(0.47, 0.29, 0.15); // Curved oiled hickory haft
-      gripRoughness = 0.62;
-      gripAccentAlbedo = new Color3(0.28, 0.16, 0.08); // Darker palm swell stain
+      spineAlbedo = new Color3(0.4, 0.43, 0.48); // Forged slate-steel axe iron (never black)
+      spineMetallic = 0.76;
+      spineRoughness = 0.38;
+      spineEmissive = new Color3(0.05, 0.056, 0.066);
+      bevelAlbedo = new Color3(0.94, 0.96, 0.99); // Honed bright curved bit
+      bevelRoughness = 0.08;
+      gripAlbedo = new Color3(0.49, 0.31, 0.16); // Curved oiled hickory haft
+      gripRoughness = 0.6;
+      gripAccentAlbedo = new Color3(0.3, 0.18, 0.09); // Darker palm swell stain
       gripAccentMetallic = 0.02;
-      gripAccentRoughness = 0.68;
-      hardwareAlbedo = new Color3(0.32, 0.34, 0.38); // Forged steel eye wedge
-      hardwareMetallic = 0.86;
-      hardwareRoughness = 0.38;
+      gripAccentRoughness = 0.66;
+      hardwareAlbedo = new Color3(0.52, 0.55, 0.6); // Forged steel eye wedge
+      hardwareMetallic = 0.8;
+      hardwareRoughness = 0.34;
       break;
   }
 
-  const spineSteel = createPBR(
-    `${prefix}_mat_spine_steel`,
-    scene,
-    spineAlbedo,
-    spineMetallic,
-    spineRoughness,
-    new Color3(0.015, 0.018, 0.022),
-    true
-  );
-  const razorBevel = createPBR(
-    `${prefix}_mat_razor_bevel`,
-    scene,
-    bevelAlbedo,
-    0.97,
-    bevelRoughness,
-    new Color3(0.045, 0.052, 0.062),
-    true
-  );
-  const grip = createPBR(`${prefix}_mat_grip`, scene, gripAlbedo, 0.04, gripRoughness);
-  const gripAccent = createPBR(
-    `${prefix}_mat_grip_accent`,
-    scene,
-    gripAccentAlbedo,
-    gripAccentMetallic,
-    gripAccentRoughness
-  );
-  const hardware = createPBR(
-    `${prefix}_mat_hardware`,
-    scene,
-    hardwareAlbedo,
-    hardwareMetallic,
-    hardwareRoughness
-  );
+  const spineSteel = createPBR(`${prefix}_mat_spine_steel`, scene, {
+    albedo: spineAlbedo,
+    metallic: spineMetallic,
+    roughness: spineRoughness,
+    emissive: spineEmissive,
+    doubleSided: true,
+    clearCoatIntensity: 0.55,
+    clearCoatRoughness: 0.16,
+    useStudioFallback: true,
+    environmentIntensity: 1.25,
+  });
+  const razorBevel = createPBR(`${prefix}_mat_razor_bevel`, scene, {
+    albedo: bevelAlbedo,
+    metallic: 0.9,
+    roughness: bevelRoughness,
+    emissive: new Color3(0.115, 0.125, 0.142),
+    doubleSided: true,
+    clearCoatIntensity: 0.95,
+    clearCoatRoughness: 0.05,
+    useStudioFallback: true,
+    environmentIntensity: 1.4,
+  });
+  const grip = createPBR(`${prefix}_mat_grip`, scene, {
+    albedo: gripAlbedo,
+    metallic: 0.04,
+    roughness: gripRoughness,
+  });
+  const gripAccent = createPBR(`${prefix}_mat_grip_accent`, scene, {
+    albedo: gripAccentAlbedo,
+    metallic: gripAccentMetallic,
+    roughness: gripAccentRoughness,
+    emissive: gripAccentMetallic > 0.35 ? new Color3(0.04, 0.044, 0.05) : undefined,
+    useStudioFallback: gripAccentMetallic > 0.35,
+    environmentIntensity: 1.15,
+  });
+  const hardware = createPBR(`${prefix}_mat_hardware`, scene, {
+    albedo: hardwareAlbedo,
+    metallic: hardwareMetallic,
+    roughness: hardwareRoughness,
+    emissive: new Color3(0.045, 0.045, 0.042),
+    clearCoatIntensity: 0.4,
+    clearCoatRoughness: 0.18,
+    useStudioFallback: true,
+    environmentIntensity: 1.2,
+  });
 
   return {
     spineSteel,
@@ -2027,6 +2361,191 @@ function buildHatchet(ctx: BuildContext, bladeLen: number): void {
 }
 
 // ============================================================================
+// CONFORMAL BLADE BLOOD COAT OVERLAY
+// ============================================================================
+
+/**
+ * Builds a single lightweight conformal blood-coat shell hugging the exact 3D blade geometry
+ * (slightly offset along vertex normals to eliminate Z-fighting) with UVs mapped from tip (`+Z`, u=0)
+ * back to blade base (`zMin`, u=1) so `setWeaponBloodStain` slides an irregular wet edge mask
+ * smoothly in O(1) with zero per-frame allocations.
+ */
+function buildBladeBloodOverlayMesh(
+  ctx: BuildContext,
+  archetype: HDWeaponArchetype
+): Mesh | null {
+  if (ctx.bladeMeshes.length === 0) return null;
+
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  interface ExtractedBladeGeometry {
+    readonly positions: ArrayLike<number>;
+    readonly normals: ArrayLike<number>;
+    readonly indices: ArrayLike<number>;
+  }
+
+  const sources: ExtractedBladeGeometry[] = [];
+  for (let m = 0; m < ctx.bladeMeshes.length; m++) {
+    const mesh = ctx.bladeMeshes[m];
+    const pos = mesh.getVerticesData(VertexBuffer.PositionKind);
+    const nrm = mesh.getVerticesData(VertexBuffer.NormalKind);
+    const idx = mesh.getIndices();
+    if (!pos || !nrm || !idx || pos.length === 0 || idx.length === 0) continue;
+
+    for (let i = 0; i < pos.length; i += 3) {
+      const y = pos[i + 1];
+      const z = pos[i + 2];
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    }
+    sources.push({ positions: pos, normals: nrm, indices: idx });
+  }
+
+  if (sources.length === 0 || !Number.isFinite(minZ) || !Number.isFinite(maxZ)) {
+    return null;
+  }
+
+  const spanZ = Math.max(1e-4, maxZ - minZ);
+  const spanY = Math.max(1e-4, maxY - minY);
+
+  const outPositions: number[] = [];
+  const outNormals: number[] = [];
+  const outUvs: number[] = [];
+  const outIndices: number[] = [];
+
+  for (let s = 0; s < sources.length; s++) {
+    const src = sources[s];
+    const baseVertex = outPositions.length / 3;
+    const vertCount = src.positions.length / 3;
+
+    for (let vIdx = 0; vIdx < vertCount; vIdx++) {
+      const o = vIdx * 3;
+      const x = src.positions[o];
+      const y = src.positions[o + 1];
+      const z = src.positions[o + 2];
+      let nx = src.normals[o];
+      let ny = src.normals[o + 1];
+      let nz = src.normals[o + 2];
+
+      const nLen = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      if (nLen > 1e-6) {
+        nx /= nLen;
+        ny /= nLen;
+        nz /= nLen;
+      } else {
+        nx = x >= 0 ? 1 : -1;
+        ny = 0;
+        nz = 0;
+      }
+
+      outPositions.push(
+        x + nx * BLOOD_SHELL_NORMAL_OFFSET,
+        y + ny * BLOOD_SHELL_NORMAL_OFFSET,
+        z + nz * BLOOD_SHELL_NORMAL_OFFSET
+      );
+      outNormals.push(nx, ny, nz);
+
+      // u = 0 at leading tip (+Z) -> u = 1 at blade base (zMin)
+      const uFromTip = clamp((maxZ - z) / spanZ, 0, 1);
+      const uCoord =
+        archetype === 'hatchet'
+          ? clamp((y - minY) / spanY, 0, 1) // Hatchet chops enter from the sharp curved -Y bit upward
+          : uFromTip;
+
+      let vCoord: number;
+      if (archetype === 'ice_pick') {
+        vCoord = Math.atan2(y, x) / (Math.PI * 2) + 0.5;
+      } else if (archetype === 'hatchet') {
+        vCoord = uFromTip * 0.45 + (x >= 0 ? 0.0 : 0.5);
+      } else {
+        // Asymmetric wet drip boundary across +X / -X faces and blade height
+        vCoord = clamp((y - minY) / spanY, 0, 1) * 0.45 + (x >= 0 ? 0.0 : 0.5);
+      }
+      outUvs.push(uCoord, vCoord);
+    }
+
+    for (let i = 0; i < src.indices.length; i++) {
+      outIndices.push(baseVertex + src.indices[i]);
+    }
+  }
+
+  const bloodMesh = new Mesh(`${ctx.prefix}_blood_coat`, ctx.scene);
+  const vd = new VertexData();
+  vd.positions = outPositions;
+  vd.normals = outNormals;
+  vd.uvs = outUvs;
+  vd.indices = outIndices;
+  vd.applyToMesh(bloodMesh, false);
+
+  bloodMesh.parent = ctx.root;
+  bloodMesh.isPickable = false;
+  bloodMesh.isVisible = false;
+  bloodMesh.metadata = { isHDWeaponVisual: true, isHDWeaponBloodOverlay: true };
+
+  return bloodMesh;
+}
+
+function ensureBloodCoatMaterial(state: WeaponInstanceState): {
+  mat: PBRMaterial;
+  tex: RawTexture;
+} {
+  if (state.bloodMat && state.bloodTex) {
+    return { mat: state.bloodMat, tex: state.bloodTex };
+  }
+
+  const tex = new RawTexture(
+    getBloodMaskPixels(),
+    BLOOD_TEX_WIDTH,
+    BLOOD_TEX_HEIGHT,
+    Constants.TEXTUREFORMAT_RGBA,
+    state.scene,
+    false,
+    false,
+    Texture.BILINEAR_SAMPLINGMODE,
+    Constants.TEXTURETYPE_UNSIGNED_BYTE
+  );
+  tex.name = `${state.prefix}_blood_mask_tex`;
+  tex.hasAlpha = true;
+  tex.wrapU = Texture.CLAMP_ADDRESSMODE;
+  tex.wrapV = Texture.WRAP_ADDRESSMODE;
+  tex.uScale = 0.4;
+  tex.vScale = 1.0;
+
+  const mat = new PBRMaterial(`${state.prefix}_mat_blood_coat`, state.scene);
+  mat.albedoColor = new Color3(1, 1, 1);
+  mat.albedoTexture = tex;
+  mat.useAlphaFromAlbedoTexture = true;
+  mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+  mat.metallic = 0.06;
+  mat.roughness = 0.09;
+  mat.emissiveColor = new Color3(0.065, 0.004, 0.007);
+  mat.clearCoat.isEnabled = true;
+  mat.clearCoat.intensity = 1.0;
+  mat.clearCoat.roughness = 0.04;
+  if (!state.scene.environmentTexture) {
+    mat.reflectionTexture = getStudioReflectionFallback(state.scene);
+  }
+  mat.environmentIntensity = 1.25;
+  mat.directIntensity = 1.3;
+  mat.backFaceCulling = false;
+  mat.zOffset = -2;
+  mat.needDepthPrePass = false;
+
+  state.bloodMat = mat;
+  state.bloodTex = tex;
+  if (state.bloodMesh && !state.bloodMesh.isDisposed()) {
+    state.bloodMesh.material = mat;
+  }
+
+  return { mat, tex };
+}
+
+// ============================================================================
 // PUBLIC API
 // ============================================================================
 
@@ -2036,7 +2555,10 @@ function buildHatchet(ctx: BuildContext, bladeLen: number): void {
  * - `+Z` = blade length pointing toward tip
  * - `-Y` = primary cutting edge
  * - `±X` = flat sides of blade
- * - All child meshes have `isPickable = false`.
+ * - All child meshes (including built-in blood overlay) have `isPickable = false`.
+ *
+ * Includes anti-black-metal steel calibration (bright silver albedo, clearcoat sheen, balanced
+ * emissive rim, and scene-cached studio reflection fallback when `scene.environmentTexture` is null).
  *
  * @param archetype Weapon archetype identifier.
  * @param scene Target Babylon.js scene.
@@ -2061,9 +2583,7 @@ export function buildHDWeaponMesh(
   root.metadata = { isHDWeaponRoot: true, archetype, bladeLengthCm: resolvedCm };
 
   const mats = createMaterialSet(archetype, prefix, scene);
-  ownedMaterialsByRoot.set(root, mats.all);
-
-  const ctx: BuildContext = { scene, root, prefix, mats };
+  const ctx: BuildContext = { scene, root, prefix, mats, bladeMeshes: [] };
 
   switch (archetype) {
     case 'katana':
@@ -2098,6 +2618,19 @@ export function buildHDWeaponMesh(
       break;
   }
 
+  // Build conformal wet blood-coat overlay shell (hidden by default until setWeaponBloodStain is called)
+  const bloodMesh = buildBladeBloodOverlayMesh(ctx, archetype);
+
+  weaponStateByRoot.set(root, {
+    scene,
+    archetype,
+    prefix,
+    ownedMaterials: [...mats.all],
+    bloodMesh,
+    bloodMat: null,
+    bloodTex: null,
+  });
+
   // Defensive pass guaranteeing every single child mesh is non-pickable
   const allChildren = root.getChildMeshes(false);
   for (let i = 0; i < allChildren.length; i++) {
@@ -2108,31 +2641,93 @@ export function buildHDWeaponMesh(
 }
 
 /**
+ * Applies a glossy wet dark-crimson blood layer covering the weapon blade from the tip (`+Z`)
+ * back along `depthRatio` (`0..1`) with an organic irregular wet edge mask.
+ *
+ * Pass `depthRatio = 0` (or `intensity = 0`) to wipe the blade clean.
+ *
+ * @param root Weapon root node returned by {@link buildHDWeaponMesh}.
+ * @param depthRatio Coverage fraction from blade tip toward hilt (`0` = clean, `1` = full blade).
+ * @param intensity Wet blood coat opacity/glossiness strength (`0..1`, default `1.0`).
+ */
+export function setWeaponBloodStain(
+  root: TransformNode,
+  depthRatio: number,
+  intensity = 1.0
+): void {
+  if (!root || root.isDisposed()) return;
+
+  const state = weaponStateByRoot.get(root);
+  if (!state || !state.bloodMesh || state.bloodMesh.isDisposed()) return;
+
+  const depth = Number.isFinite(depthRatio) ? clamp(depthRatio, 0, 1) : 0;
+  const alpha = Number.isFinite(intensity) ? clamp(intensity, 0, 1) : 0;
+
+  if (depth <= 0.002 || alpha <= 0.002) {
+    state.bloodMesh.isVisible = false;
+    return;
+  }
+
+  const { mat, tex } = ensureBloodCoatMaterial(state);
+
+  // Maps vertex u in [0, 1] via u' = u * 0.40 + (0.61 - depth * 0.61):
+  // - u = 0 (tip) enters solid crimson immediately
+  // - u = depth aligns directly with the organic wavy wet edge mask around texU = 0.50
+  // - depth = 1.0 shifts entire blade [0..0.40] below the mask minimum (0.422) for 100% coverage
+  tex.uOffset = 0.61 - depth * 0.61;
+  mat.alpha = 0.25 + 0.75 * alpha;
+  mat.clearCoat.intensity = 0.45 + 0.55 * alpha;
+  mat.emissiveColor.set(0.065 * alpha, 0.004 * alpha, 0.007 * alpha);
+
+  state.bloodMesh.isPickable = false;
+  state.bloodMesh.isVisible = true;
+}
+
+/**
  * Safely disposes a weapon hierarchy created by {@link buildHDWeaponMesh}, including
- * all child meshes, owned PBR materials, and the root `TransformNode`.
+ * all child meshes, blood-coat overlays, owned PBR materials, per-weapon textures, and the root
+ * `TransformNode`, while preserving the scene-cached studio reflection texture.
  */
 export function disposeHDWeaponMesh(root: TransformNode): void {
   if (!root || root.isDisposed()) return;
 
-  const ownedMaterials = ownedMaterialsByRoot.get(root);
+  const state = weaponStateByRoot.get(root);
   const childMeshes = root.getChildMeshes(false);
   const fallbackMaterials = new Set<Material>();
 
   for (let i = 0; i < childMeshes.length; i++) {
     const mesh = childMeshes[i];
     if (mesh.isDisposed()) continue;
-    if (!ownedMaterials && mesh.material) {
+    if (!state && mesh.material) {
       fallbackMaterials.add(mesh.material);
     }
     mesh.material = null;
     mesh.dispose(false, false);
   }
 
-  const matsToDispose = ownedMaterials ?? Array.from(fallbackMaterials);
-  for (let i = 0; i < matsToDispose.length; i++) {
-    matsToDispose[i].dispose(false, true);
+  const matsToDispose: Material[] = state
+    ? [...state.ownedMaterials]
+    : Array.from(fallbackMaterials);
+
+  if (state?.bloodMat) {
+    state.bloodMat.albedoTexture = null;
+    matsToDispose.push(state.bloodMat);
   }
-  ownedMaterialsByRoot.delete(root);
+
+  for (let i = 0; i < matsToDispose.length; i++) {
+    const mat = matsToDispose[i];
+    // Detach shared scene-cached studio reflection cubemap BEFORE disposing material
+    if (mat instanceof PBRMaterial) {
+      mat.reflectionTexture = null;
+    }
+    mat.dispose(false, true);
+  }
+
+  if (state?.bloodTex) {
+    state.bloodTex.dispose();
+  }
+
+  weaponStateByRoot.delete(root);
 
   const childNodes = root.getChildTransformNodes(false);
   for (let i = 0; i < childNodes.length; i++) {
