@@ -407,7 +407,7 @@ export class BallisticsEngine {
         const gapCm = (span.dStart - cursorD) * 100;
         const gapCost = gapCm * 1.0 * dragMult;
         if (penLeftCm <= gapCost) {
-          const frac = Math.max(0, penLeftCm / gapCost);
+          const frac = gapCost > 1e-6 ? Math.max(0, Math.min(1, penLeftCm / gapCost)) : 0;
           stoppedD = cursorD + (span.dStart - cursorD) * frac;
           penLeftCm = 0;
           break;
@@ -432,8 +432,8 @@ export class BallisticsEngine {
       const organCost = thicknessCm * resistance * dragMult;
 
       if (penLeftCm <= organCost) {
-        const frac = Math.max(0.15, penLeftCm / organCost);
-        stoppedD = cursorD + (effectiveEnd - cursorD) * frac;
+        const frac = organCost > 1e-6 ? Math.max(0.15, Math.min(1, penLeftCm / organCost)) : 0.15;
+        stoppedD = Math.min(dExitRaw - 0.004, cursorD + (effectiveEnd - cursorD) * frac);
         penLeftCm = 0;
         break;
       }
@@ -447,8 +447,8 @@ export class BallisticsEngine {
       const remCm = (dExitRaw - cursorD) * 100;
       const remCost = remCm * 1.0 * dragMult;
       if (penLeftCm <= remCost) {
-        const frac = Math.max(0.05, penLeftCm / remCost);
-        stoppedD = cursorD + (dExitRaw - cursorD) * frac;
+        const frac = remCost > 1e-6 ? Math.max(0.05, Math.min(1, penLeftCm / remCost)) : 0.05;
+        stoppedD = Math.min(dExitRaw - 0.004, cursorD + (dExitRaw - cursorD) * frac);
         penLeftCm = 0;
       } else {
         penLeftCm -= remCost;
@@ -457,7 +457,7 @@ export class BallisticsEngine {
 
     const isRetained = stoppedD !== null;
     const isThroughAndThrough = !isRetained;
-    const finalD = isRetained ? stoppedD! : dExitRaw;
+    const finalD = isRetained ? Math.max(dEntry + 0.004, stoppedD!) : dExitRaw;
     const endPoint = isRetained ? ray.origin.add(dir.scale(finalD)) : exitPointRaw.clone();
 
     // 3. Temporary Cavity / Shockwave injury check for high-velocity rifles (5.56 / 7.62)
@@ -740,7 +740,13 @@ export class BallisticsEngine {
 
   clearAllShots(): void {
     for (const sv of this.shotVisuals) {
-      sv.root.dispose(false, true);
+      for (const childMesh of sv.root.getChildMeshes(false)) {
+        if (childMesh instanceof Mesh) {
+          this.glowLayer.removeIncludedOnlyMesh(childMesh);
+        }
+      }
+      // Dispose shot geometries/nodes ONLY (do NOT dispose shared ballistic materials!)
+      sv.root.dispose(false, false);
     }
     this.shotVisuals.length = 0;
     this.shotHistory.length = 0;

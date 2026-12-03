@@ -241,14 +241,33 @@ export class BallisticsSceneManager {
   private bindCanvasPointerHandlers(): void {
     let downX = 0;
     let downY = 0;
+    let activePointerId: number | null = null;
+    let downMode: InteractionMode = this.interactionMode;
 
     this.canvas.addEventListener('pointerdown', (ev) => {
       this.camLerpTarget = null;
+      if (!ev.isPrimary || activePointerId !== null) {
+        // Multi-touch gesture (e.g. pinch-zoom) — cancel single-tap shot/inspect
+        activePointerId = null;
+        return;
+      }
+      activePointerId = ev.pointerId;
+      downMode = this.interactionMode;
       downX = ev.clientX;
       downY = ev.clientY;
     });
 
+    this.canvas.addEventListener('pointercancel', () => {
+      activePointerId = null;
+    });
+
     this.canvas.addEventListener('pointerup', (ev) => {
+      if (activePointerId === null || ev.pointerId !== activePointerId) return;
+      activePointerId = null;
+
+      // Never fire if interaction mode changed mid-gesture
+      if (downMode !== this.interactionMode) return;
+
       const moved = Math.hypot(ev.clientX - downX, ev.clientY - downY);
 
       if (this.interactionMode === 'aim') {

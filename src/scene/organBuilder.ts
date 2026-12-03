@@ -590,39 +590,39 @@ function buildRibcageAssembly(
 ): Mesh[] {
   const parts: Mesh[] = [];
 
-  // Sternum (manubrium + body + xiphoid)
+  // Sternum (manubrium + body + xiphoid) contoured cleanly behind upper chest skin
   const { mesh: sternum } = buildSculptedTube(
     'organ_ribcage_sternum',
     [
-      new Vector3(0, 0.302, 0.036),
-      new Vector3(0, 0.268, 0.048),
-      new Vector3(0, 0.215, 0.054),
-      new Vector3(0, 0.172, 0.048),
+      new Vector3(0, 0.288, -0.004),
+      new Vector3(0, 0.256, 0.022),
+      new Vector3(0, 0.212, 0.044),
+      new Vector3(0, 0.172, 0.042),
     ],
     6,
     12,
     (t) => {
-      const topWide = 1 + 0.45 * Math.exp(-Math.pow(t / 0.22, 2));
+      const topWide = 1 + 0.35 * Math.exp(-Math.pow(t / 0.22, 2));
       const xiphoidTaper = t > 0.82 ? Math.max(0.35, 1 - (t - 0.82) * 3.5) : 1;
-      return { rx: 0.013 * topWide * xiphoidTaper, rz: 0.0042 };
+      return { rx: 0.0115 * topWide * xiphoidTaper, rz: 0.0036 };
     },
     scene,
     true
   );
   parts.push(sternum);
 
-  // Clavicles (Left & Right)
+  // Clavicles (Left & Right) tucked beneath upper shoulder contour
   for (const sign of [1, -1]) {
     const { mesh: clav } = buildSculptedTube(
       `organ_clavicle_${sign > 0 ? 'r' : 'l'}`,
       [
-        new Vector3(sign * 0.012, 0.304, 0.034),
-        new Vector3(sign * 0.056, 0.312, 0.022),
-        new Vector3(sign * 0.104, 0.308, -0.022),
+        new Vector3(sign * 0.011, 0.290, -0.006),
+        new Vector3(sign * 0.052, 0.295, -0.018),
+        new Vector3(sign * 0.095, 0.292, -0.044),
       ],
       5,
       8,
-      () => ({ rx: 0.0042, rz: 0.0038 }),
+      () => ({ rx: 0.0036, rz: 0.0032 }),
       scene,
       true
     );
@@ -632,28 +632,29 @@ function buildRibcageAssembly(
   // 10 pairs of curved thoracic ribs (Ribs 1–7 true, 8–10 costal margin arch)
   for (let rIdx = 0; rIdx < 10; rIdx++) {
     const u = rIdx / 9; // 0 = rib 1 (top), 1 = rib 10 (lower costal margin)
-    const yBack = 0.302 - u * 0.156;
-    const yFront = 0.292 - u * 0.168;
+    const yBack = 0.288 - u * 0.144;
+    const yFront = 0.280 - u * 0.156;
     const widthProfile = Math.sin(Math.pow(0.18 + u * 0.72, 0.85) * Math.PI);
-    const maxX = 0.072 + 0.036 * widthProfile;
-    const frontZ = 0.038 + 0.017 * Math.sin(u * Math.PI);
-    const backZ = -0.054;
-    const frontGapX = rIdx < 6 ? 0.012 : 0.018 + (rIdx - 5) * 0.013;
+    const maxX = 0.068 + 0.032 * widthProfile;
+    // Upper ribs taper back into the narrower neck/upper-chest slope (z ≈ -0.004 at rib 1 -> +0.045 mid-chest)
+    const frontZ = -0.004 + 0.052 * Math.sin(Math.pow(u, 0.72) * Math.PI * 0.82);
+    const backZ = -0.052;
+    const frontGapX = rIdx < 6 ? 0.011 : 0.017 + (rIdx - 5) * 0.012;
 
     for (const sign of [1, -1]) {
       const ribCtrl = [
-        new Vector3(sign * 0.012, yBack, backZ),
-        new Vector3(sign * maxX * 0.76, yBack - 0.005, backZ - 0.004),
-        new Vector3(sign * maxX, (yBack + yFront) * 0.5, 0.0),
-        new Vector3(sign * maxX * 0.72, yFront - 0.004, frontZ * 0.84),
-        new Vector3(sign * frontGapX, yFront + (rIdx >= 6 ? 0.012 : 0), frontZ),
+        new Vector3(sign * 0.011, yBack, backZ),
+        new Vector3(sign * maxX * 0.76, yBack - 0.004, backZ - 0.003),
+        new Vector3(sign * maxX, (yBack + yFront) * 0.5, (backZ + frontZ) * 0.35),
+        new Vector3(sign * maxX * 0.70, yFront - 0.003, frontZ * 0.82),
+        new Vector3(sign * frontGapX, yFront + (rIdx >= 6 ? 0.011 : 0), frontZ),
       ];
       const { mesh: rib } = buildSculptedTube(
         `organ_rib_${rIdx + 1}_${sign > 0 ? 'r' : 'l'}`,
         ribCtrl,
         5,
         8,
-        () => ({ rx: 0.0034, rz: 0.0024 }),
+        () => ({ rx: 0.0030, rz: 0.0022 }),
         scene,
         true
       );
