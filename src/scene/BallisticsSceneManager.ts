@@ -187,6 +187,7 @@ export class BallisticsSceneManager {
   private timeLapsePlaying = false;
   private graphicsQuality: GraphicsQualityMode = 'high';
   private autoXRayOnShot = true;
+  private meleeSlowMoSpeed: SlowMoSpeed = 'ultra';
 
   // Phase 4: Safe Unified Kinetic Impact Recoil & Shudder on subjectRig
   private readonly recoilPos = Vector3.Zero();
@@ -506,7 +507,9 @@ export class BallisticsSceneManager {
         },
         onScrubberStateChanged: (state) => {
           this.syncImpactProgress(state.progress);
-          this.callbacks.onScrubberChanged?.(state);
+          if (this.simulatorMode === 'firearm') {
+            this.callbacks.onScrubberChanged?.(state);
+          }
         },
       },
       this.subjectRig,
@@ -669,10 +672,16 @@ export class BallisticsSceneManager {
             this.setXRayMode(true, Math.max(0.26, xray.opacity));
           }
         },
+        onReplayStateChanged: (state) => {
+          if (this.simulatorMode === 'stab') {
+            this.callbacks.onScrubberChanged?.(state);
+          }
+        },
       },
       this.traumaRegistry,
       this.bloodSystem
     );
+    this.stabController.setReplaySpeed(this.meleeSlowMoSpeed);
 
     this.dismembermentController = new DismembermentController(this.scene, {
       subjectRig: this.subjectRig,
@@ -853,11 +862,17 @@ export class BallisticsSceneManager {
             this.setXRayMode(true, Math.max(0.26, xray.opacity));
           }
         },
+        onReplayStateChanged: (state) => {
+          if (this.simulatorMode === 'slash') {
+            this.callbacks.onScrubberChanged?.(state);
+          }
+        },
       },
       this.traumaRegistry,
       this.bloodSystem,
       this.dismembermentController
     );
+    this.slashController.setReplaySpeed(this.meleeSlowMoSpeed);
 
     this.applyCalibration(this.calibration, false);
   }
@@ -1144,6 +1159,7 @@ export class BallisticsSceneManager {
     if (prevMode === 'firearm') {
       this.savedFirearmInteractionMode = this.interactionMode;
       this.savedFirearmPinsVisible = this.isPinsVisible();
+      this.ballistics?.setPlaybackPlaying(false);
     }
 
     if (mode === 'stab') {
@@ -1170,6 +1186,7 @@ export class BallisticsSceneManager {
     }
 
     this.callbacks.onSimulatorModeChanged?.(mode);
+    this.callbacks.onScrubberChanged?.(this.getScrubberState());
   }
 
   getSimulatorMode(): SimulatorMode {
@@ -1436,24 +1453,72 @@ export class BallisticsSceneManager {
   }
 
   setSlowMoSpeed(speed: SlowMoSpeed): void {
+    if (this.simulatorMode === 'stab' || this.simulatorMode === 'slash') {
+      this.meleeSlowMoSpeed = speed;
+      this.stabController?.setReplaySpeed(speed);
+      this.slashController?.setReplaySpeed(speed);
+      this.callbacks.onScrubberChanged?.(this.getScrubberState());
+      return;
+    }
     this.ballistics?.setSlowMoSpeed(speed);
   }
 
   getSlowMoSpeed(): SlowMoSpeed {
+    if (this.simulatorMode === 'stab' || this.simulatorMode === 'slash') {
+      return this.meleeSlowMoSpeed;
+    }
     return this.ballistics?.getSlowMoSpeed() ?? 'slow';
   }
 
   setPlaybackProgress(u01: number): void {
+    if (this.simulatorMode === 'stab') {
+      this.stabController?.setReplayProgress(u01);
+      return;
+    }
+    if (this.simulatorMode === 'slash') {
+      this.slashController?.setReplayProgress(u01);
+      return;
+    }
     this.ballistics?.setPlaybackProgress(u01);
     this.syncImpactProgress(u01);
     this.ballistics?.updateScreenPins(this.camera, this.canvas);
   }
 
   setPlaybackPlaying(playing: boolean): void {
+    if (this.simulatorMode === 'stab') {
+      this.stabController?.setReplayPlaying(playing);
+      return;
+    }
+    if (this.simulatorMode === 'slash') {
+      this.slashController?.setReplayPlaying(playing);
+      return;
+    }
     this.ballistics?.setPlaybackPlaying(playing);
   }
 
   getScrubberState(): ReplayScrubberState {
+    if (this.simulatorMode === 'stab') {
+      return (
+        this.stabController?.getReplayScrubberState() ?? {
+          hasShot: false,
+          progress: 0,
+          playing: false,
+          speed: this.meleeSlowMoSpeed,
+          phaseLabelTh: 'พร้อมจำลอง',
+        }
+      );
+    }
+    if (this.simulatorMode === 'slash') {
+      return (
+        this.slashController?.getReplayScrubberState() ?? {
+          hasShot: false,
+          progress: 0,
+          playing: false,
+          speed: this.meleeSlowMoSpeed,
+          phaseLabelTh: 'พร้อมจำลอง',
+        }
+      );
+    }
     return (
       this.ballistics?.getScrubberState() ?? {
         hasShot: false,
@@ -1478,6 +1543,12 @@ export class BallisticsSceneManager {
   }
 
   replayLastShot(): boolean {
+    if (this.simulatorMode === 'stab') {
+      return this.stabController?.replayLastStab() ?? false;
+    }
+    if (this.simulatorMode === 'slash') {
+      return this.slashController?.replayLastSlash() ?? false;
+    }
     const ok = this.ballistics?.replayLastShot() ?? false;
     if (ok) {
       const latest = this.ballistics?.getLatestReport();
@@ -1519,6 +1590,7 @@ export class BallisticsSceneManager {
     this.timeLapsePlaying = false;
     this.emitTimeLapseState();
     this.emitCumulativeTraumaReport(true);
+    this.callbacks.onScrubberChanged?.(this.getScrubberState());
     this.debugState.totalShots = 0;
     this.debugState.lastHitSummary = 'ล้างบาดแผลทั้งหมดและรีเซ็ตแล้ว';
     this.callbacks.onDebugUpdated?.({ ...this.debugState });
