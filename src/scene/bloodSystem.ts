@@ -1553,6 +1553,33 @@ export class BloodSimulationSystem {
     this.severImpactPools.push(pool);
   }
 
+  /**
+   * Creates a controllable glossy floor blood stain disc reusing the shared floor pool material.
+   * Starts hidden (`isVisible = false`) so the caller (e.g. VisceralPhysicsEngine) can toggle
+   * visibility deterministically at an organ's exact baked floor-impact frame during Slow-Mo scrubbing.
+   */
+  createOrganFloorStain(worldPos: Vector3, radius: number, staggerIndex = 0): Mesh {
+    const safeRadius = Math.max(0.035, Math.min(0.45, radius));
+    const stain = MeshBuilder.CreateDisc(
+      `visceral_floor_stain_${Date.now()}_${staggerIndex}`,
+      { radius: safeRadius, tessellation: 20 },
+      this.scene
+    );
+    stain.rotation.x = Math.PI / 2;
+    stain.rotation.z = ((staggerIndex * 1.6180339) % 1) * Math.PI * 2;
+    stain.position.set(
+      worldPos.x,
+      0.0042 + (staggerIndex % 24) * 0.00022,
+      worldPos.z
+    );
+    stain.material = this.matBloodPool;
+    stain.isPickable = false;
+    stain.isVisible = false;
+    stain.metadata = { isBloodVisual: true, isVisceralFloorStain: true };
+    stain.parent = this.worldBloodRoot;
+    return stain;
+  }
+
   /** Disposes blood sites & particle systems belonging to a single FIFO-evicted wound */
   removeWoundBlood(woundId: string): void {
     for (let i = this.woundSites.length - 1; i >= 0; i--) {

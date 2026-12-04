@@ -27,6 +27,7 @@ import { DismembermentController } from '../dismembermentEngine';
 import { CumulativeVitalsSimulator } from '../medical/vitalsSimulator';
 import { type MeleeAudioEngine, meleeAudioEngine } from '../meleeAudioEngine';
 import { OrganPhysicsController } from '../organPhysics';
+import { VisceralPhysicsEngine } from '../visceralPhysicsEngine';
 import type {
   AmmoTypeId,
   BackgroundPreset,
@@ -171,6 +172,7 @@ export class BallisticsSceneManager {
   private stabController: StabController | null = null;
   private slashController: SlashController | null = null;
   private dismembermentController: DismembermentController | null = null;
+  private visceralPhysics: VisceralPhysicsEngine | null = null;
 
   private floorMat: PBRMaterial;
   private ringMat: PBRMaterial;
@@ -625,6 +627,12 @@ export class BallisticsSceneManager {
             });
           }
 
+          this.visceralPhysics?.handleStabPuncture({
+            woundId: ev.woundId,
+            result: ev.result,
+            isEmbedded: ev.isEmbedded,
+          });
+
           this.debugState.totalShots = this.vitals.getTotalWounds();
           this.debugState.lastHitSummary = `แทง: ${ev.result.preset.shortNameTh} ลึก ${ev.result.actualDepthCm.toFixed(1)} ซม.`;
           this.callbacks.onDebugUpdated?.({ ...this.debugState });
@@ -657,6 +665,7 @@ export class BallisticsSceneManager {
               this.scratchImpactDir.copyFrom(saved.dir).scaleInPlace(-1);
               this.organPhysics?.applyImpactImpulse(saved.point, this.scratchImpactDir, 65, 11);
             }
+            this.visceralPhysics?.handleStabManualWithdraw(woundId);
           }
 
           this.emitTimeLapseState();
@@ -676,6 +685,7 @@ export class BallisticsSceneManager {
           }
         },
         onReplayStateChanged: (state) => {
+          this.visceralPhysics?.onScrub(state.progress, 'stab', state.playing);
           if (this.simulatorMode === 'stab') {
             this.callbacks.onScrubberChanged?.(state);
           }
@@ -699,6 +709,15 @@ export class BallisticsSceneManager {
       this.character.worldBounds,
       this.organsRig
     );
+    this.visceralPhysics = new VisceralPhysicsEngine({
+      scene: this.scene,
+      subjectRig: this.subjectRig,
+      dismembermentController: this.dismembermentController,
+      organPhysics: this.organPhysics,
+      bloodSystem: this.bloodSystem,
+      floorY: 0,
+      characterBounds: this.character.worldBounds,
+    });
 
     this.slashController = new SlashController(
       this.scene,
@@ -766,6 +785,12 @@ export class BallisticsSceneManager {
               hemoperitoneumBoost: 0.35,
             });
           }
+
+          this.visceralPhysics?.handleDismemberment({
+            woundId: ev.woundId,
+            severResult,
+            slashResult,
+          });
 
           this.debugState.totalShots = this.vitals.getTotalWounds();
           this.debugState.lastHitSummary = `ตัดขาด: ${slashResult.preset.shortNameTh} (${severResult.zone})`;
@@ -849,6 +874,15 @@ export class BallisticsSceneManager {
             });
           }
 
+          if (!ev.severResult) {
+            this.visceralPhysics?.handleSlash({
+              woundId: ev.woundId,
+              result: ev.result,
+              wrappedContourPoints: ev.wrappedContourPoints,
+              wrappedContourNormals: ev.wrappedContourNormals,
+            });
+          }
+
           this.debugState.totalShots = this.vitals.getTotalWounds();
           this.debugState.lastHitSummary = ev.severResult
             ? `ตัดขาด: ${ev.result.preset.shortNameTh} (${ev.severResult.zone})`
@@ -872,6 +906,7 @@ export class BallisticsSceneManager {
           }
         },
         onReplayStateChanged: (state) => {
+          this.visceralPhysics?.onScrub(state.progress, 'slash', state.playing);
           if (this.simulatorMode === 'slash') {
             this.callbacks.onScrubberChanged?.(state);
           }
@@ -932,6 +967,7 @@ export class BallisticsSceneManager {
       this.character.worldBounds,
       this.organsRig
     );
+    this.visceralPhysics?.setCharacterBounds(this.character.worldBounds);
 
     this.applyCalibration(this.calibration, false);
     this.callbacks.onXRayChanged?.(prevXRay.enabled, prevXRay.opacity);
@@ -1128,6 +1164,7 @@ export class BallisticsSceneManager {
         this.syncOrganPhysicsState(liveVitals);
         this.organPhysics.update(physDt);
       }
+      this.visceralPhysics?.update(physDt);
 
       if (this.livingAnatomy) {
         const { recommendedSkinPallor } = this.livingAnatomy.update(
@@ -1162,6 +1199,8 @@ export class BallisticsSceneManager {
   // --- Simulator Mode (Firearm vs Stab vs Standalone Slash Mode) ---
   setSimulatorMode(mode: SimulatorMode): void {
     if (this.simulatorMode === mode) return;
+    // Interrupt guard: snap any paused/scrubbed latest viscera to resting u = 1.0 before switching modes
+    this.visceralPhysics?.commitLatestToFinal();
     const prevMode = this.simulatorMode;
     this.simulatorMode = mode;
 
@@ -1283,6 +1322,7 @@ export class BallisticsSceneManager {
     this.vitals.recordShot(report);
     this.bloodSystem?.recordShotBlood(report);
     this.livingAnatomy?.recordShotPathology(report);
+    this.visceralPhysics?.handleFirearmShot(report);
 
     // Sync Firearm lung/heart trauma into OrganPhysicsController state
     for (const proj of report.projectiles) {
@@ -1337,6 +1377,7 @@ export class BallisticsSceneManager {
   private syncImpactProgress(u01: number): void {
     this.bloodSystem?.syncLatestShotProgress(u01);
     this.livingAnatomy?.syncLatestShotProgress(u01);
+    this.visceralPhysics?.onScrub(u01, 'firearm', true);
     if (this.pendingImpactRecoil) {
       if (u01 >= 0.35 && !this.pendingImpactRecoil.fired) {
         this.pendingImpactRecoil.fired = true;
@@ -1422,6 +1463,7 @@ export class BallisticsSceneManager {
       bodyWeightKg: 57,
       totalBloodLossMl: liveVitals.bloodLossMl,
       elapsedMinutes: Math.max(0.5, this.timeLapseMinutes),
+      additionalFindingsTh: this.visceralPhysics?.getForensicFindingsTh(),
     });
   }
 
@@ -1482,10 +1524,12 @@ export class BallisticsSceneManager {
   setPlaybackProgress(u01: number): void {
     if (this.simulatorMode === 'stab') {
       this.stabController?.setReplayProgress(u01);
+      this.visceralPhysics?.onScrub(u01, 'stab', true);
       return;
     }
     if (this.simulatorMode === 'slash') {
       this.slashController?.setReplayProgress(u01);
+      this.visceralPhysics?.onScrub(u01, 'slash', true);
       return;
     }
     this.ballistics?.setPlaybackProgress(u01);
@@ -1588,6 +1632,7 @@ export class BallisticsSceneManager {
     this.stabController?.resetSession();
     this.slashController?.resetSession();
     this.dismembermentController?.reset();
+    this.visceralPhysics?.reset();
     this.bloodSystem?.clearAll();
     this.livingAnatomy?.reset();
     this.organPhysics?.reset();
@@ -1835,6 +1880,8 @@ export class BallisticsSceneManager {
     this.slashController = null;
     this.dismembermentController?.dispose();
     this.dismembermentController = null;
+    this.visceralPhysics?.dispose();
+    this.visceralPhysics = null;
     this.bloodSystem?.dispose();
     this.bloodSystem = null;
     this.character?.dispose();

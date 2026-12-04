@@ -621,6 +621,8 @@ export class OrganPhysicsController {
   private readonly suspendedMeshes = new Set<AbstractMesh>();
   private upperThoraxSevered = false;
   private xrayVisible = false;
+  private lastBreathWave = 0;
+  private abdominalHidden = false;
 
   // Pre-allocated scratch math objects (zero GC allocations during update/impulses)
   private readonly tmpWorldCentroid = new Vector3();
@@ -1203,6 +1205,7 @@ export class OrganPhysicsController {
 
     // Respiratory cycle wave (0 = end expiration, 1 = peak inspiration); halted when upper thorax is severed
     const breathWave = !this.upperThoraxSevered && rr > 0 ? evaluateRespirationCurve(this.breathPhase01) : 0;
+    this.lastBreathWave = breathWave;
 
     // Sub-step spring integration when dt > 0.025s for rock-solid unconditional stability
     const subSteps = clampedDt > 0.025 ? 2 : 1;
@@ -1546,14 +1549,47 @@ export class OrganPhysicsController {
   }
 
   /**
+   * Returns the live evaluated respiratory expansion wave (`0` = end-expiration, `1` = peak inspiration).
+   * Returns `0` when upper thorax is severed or respiratory rate drops to 0.
+   */
+  public getRespirationWave(): number {
+    return this.lastBreathWave;
+  }
+
+  /**
+   * Toggles visibility of internal abdominal organs (`stomach`, `liver`, `spleen`, `intestines`)
+   * so torso bisection evisceration never shows duplicate static viscera, while cleanly restoring
+   * them when scrubbing Slow-Mo back before the cut (`t < severStartT`) or on Reset.
+   */
+  public setAbdominalOrgansHidden(hidden: boolean): void {
+    if (this.disposed || this.abdominalHidden === hidden) return;
+    this.abdominalHidden = hidden;
+    for (let i = 0; i < this.entries.length; i++) {
+      const entry = this.entries[i];
+      if (
+        entry.category !== 'stomach' &&
+        entry.category !== 'liver' &&
+        entry.category !== 'spleen' &&
+        entry.category !== 'intestines'
+      ) {
+        continue;
+      }
+      if (entry.mesh.isDisposed()) continue;
+      entry.mesh.isVisible = !hidden;
+    }
+  }
+
+  /**
    * Resets all physiological state, phase accumulators, and soft-body spring velocities,
    * restoring every tracked organ mesh to its exact initial rest transform.
    */
   public reset(): void {
     if (this.disposed) return;
 
+    this.setAbdominalOrgansHidden(false);
     this.suspendedMeshes.clear();
     this.upperThoraxSevered = false;
+    this.lastBreathWave = 0;
 
     this.state.bloodLossMl = 0;
     this.state.bloodLossPct = null;
@@ -1585,6 +1621,7 @@ export class OrganPhysicsController {
       entry.strainVel.set(0, 0, 0);
 
       if (entry.mesh.isDisposed()) continue;
+      entry.mesh.isVisible = true;
       entry.mesh.position.copyFrom(entry.restPosition);
       entry.mesh.scaling.copyFrom(entry.restScaling);
       if (entry.usesQuaternion && entry.mesh.rotationQuaternion) {
