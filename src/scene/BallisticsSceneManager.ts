@@ -1222,6 +1222,7 @@ export class BallisticsSceneManager {
     if (this.simulatorMode === mode) return;
     // Interrupt guard: snap any paused/scrubbed latest viscera to resting u = 1.0 before switching modes
     this.visceralPhysics?.commitLatestToFinal();
+    this.ballistics?.commitLatestShotToFinal();
     const prevMode = this.simulatorMode;
     this.simulatorMode = mode;
 
