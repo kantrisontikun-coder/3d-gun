@@ -1124,85 +1124,85 @@ function drawVesselLumen(
 
 function drawBaseSkinFatMuscle(ctx: CanvasRenderingContext2D, size: number): void {
   const c = size * 0.5;
-  const rMax = size * 0.49;
+  const rMax = size * 0.495;
 
   ctx.clearRect(0, 0, size, size);
 
-  // Outer pale dermis / skin rim
+  // 1. Thin outer skin / dermis rim
   ctx.beginPath();
   ctx.arc(c, c, rMax, 0, Math.PI * 2);
-  ctx.fillStyle = '#ddb79e';
+  ctx.fillStyle = '#dcbba5';
   ctx.fill();
 
-  // Subcutaneous adipose (yellow fat ring)
+  // 2. Thin pale-yellow subcutaneous fat (adipose) ring
   ctx.beginPath();
-  ctx.arc(c, c, rMax * 0.935, 0, Math.PI * 2);
-  const fatGrad = ctx.createRadialGradient(c, c, rMax * 0.78, c, c, rMax * 0.94);
-  fatGrad.addColorStop(0.0, '#caa148');
-  fatGrad.addColorStop(0.55, '#e3bf66');
-  fatGrad.addColorStop(1.0, '#c89b55');
+  ctx.arc(c, c, rMax * 0.945, 0, Math.PI * 2);
+  const fatGrad = ctx.createRadialGradient(c, c, rMax * 0.84, c, c, rMax * 0.945);
+  fatGrad.addColorStop(0.0, '#d8b863');
+  fatGrad.addColorStop(0.55, '#f0d884');
+  fatGrad.addColorStop(1.0, '#d2ae5e');
   ctx.fillStyle = fatGrad;
   ctx.fill();
 
-  // Subtle adipose lobule texture dots
-  for (let i = 0; i < 42; i++) {
-    const a = (i / 42) * Math.PI * 2;
-    const rr = rMax * (0.865 + ((i * 19) % 10) * 0.005);
+  // Subtle adipose lobule highlights along fat ring
+  for (let i = 0; i < 48; i++) {
+    const a = (i / 48) * Math.PI * 2;
+    const rr = rMax * (0.895 + ((i * 17) % 10) * 0.003);
     ctx.beginPath();
-    ctx.arc(c + Math.cos(a) * rr, c + Math.sin(a) * rr, 2.3, 0, Math.PI * 2);
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(252, 224, 132, 0.45)' : 'rgba(164, 92, 34, 0.35)';
+    ctx.arc(c + Math.cos(a) * rr, c + Math.sin(a) * rr, 2.0, 0, Math.PI * 2);
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255, 240, 174, 0.55)' : 'rgba(176, 118, 42, 0.36)';
     ctx.fill();
   }
 
-  // Deep epimysium fascia ring
+  // 3. Thin fascia border transitioning into dark crimson abdominal/limb wall muscle
   ctx.beginPath();
-  ctx.arc(c, c, rMax * 0.835, 0, Math.PI * 2);
-  ctx.fillStyle = '#a84f4f';
+  ctx.arc(c, c, rMax * 0.855, 0, Math.PI * 2);
+  ctx.fillStyle = '#7e2a2d';
   ctx.fill();
 
-  // Rich wet dark-red striated muscle interior
-  const muscleGrad = ctx.createRadialGradient(c - 8, c - 8, rMax * 0.08, c, c, rMax * 0.82);
-  muscleGrad.addColorStop(0.0, '#8d151d');
-  muscleGrad.addColorStop(0.52, '#741017');
-  muscleGrad.addColorStop(0.84, '#5a0c12');
-  muscleGrad.addColorStop(1.0, '#44090e');
+  // Rich wet dark-crimson striated wall muscle
+  const muscleGrad = ctx.createRadialGradient(c - 6, c - 6, rMax * 0.12, c, c, rMax * 0.84);
+  muscleGrad.addColorStop(0.0, '#690c12');
+  muscleGrad.addColorStop(0.58, '#53070c');
+  muscleGrad.addColorStop(0.86, '#3e0508');
+  muscleGrad.addColorStop(1.0, '#2c0306');
   ctx.beginPath();
-  ctx.arc(c, c, rMax * 0.81, 0, Math.PI * 2);
+  ctx.arc(c, c, rMax * 0.84, 0, Math.PI * 2);
   ctx.fillStyle = muscleGrad;
   ctx.fill();
 
-  // Muscle fascicle bundles & pale connective fascia septa
+  // Muscle fascicle bundles & delicate pale perimysium septa
   ctx.save();
   ctx.beginPath();
-  ctx.arc(c, c, rMax * 0.80, 0, Math.PI * 2);
+  ctx.arc(c, c, rMax * 0.83, 0, Math.PI * 2);
   ctx.clip();
 
-  for (let i = 0; i < 14; i++) {
-    const a = (i / 14) * Math.PI * 2 + 0.17;
-    const dist = rMax * (0.36 + ((i * 7) % 5) * 0.07);
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2 + 0.14;
+    const dist = rMax * (0.42 + ((i * 7) % 5) * 0.065);
     const bx = c + Math.cos(a) * dist;
     const by = c + Math.sin(a) * dist;
     ctx.beginPath();
-    ctx.ellipse(bx, by, 18 + (i % 3) * 5, 11 + (i % 4) * 3, a, 0, Math.PI * 2);
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(136, 22, 30, 0.42)' : 'rgba(72, 8, 14, 0.45)';
+    ctx.ellipse(bx, by, 17 + (i % 3) * 4, 10 + (i % 4) * 3, a, 0, Math.PI * 2);
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(116, 15, 22, 0.45)' : 'rgba(42, 4, 8, 0.52)';
     ctx.fill();
-    ctx.lineWidth = 1.1;
-    ctx.strokeStyle = 'rgba(218, 162, 152, 0.24)';
+    ctx.lineWidth = 1.0;
+    ctx.strokeStyle = 'rgba(218, 168, 158, 0.22)';
     ctx.stroke();
   }
 
   // Radial intermuscular septa lines
-  ctx.strokeStyle = 'rgba(226, 178, 168, 0.30)';
-  ctx.lineWidth = 1.6;
-  for (let s = 0; s < 5; s++) {
-    const ang = (s / 5) * Math.PI * 2 + 0.32;
+  ctx.strokeStyle = 'rgba(220, 174, 166, 0.24)';
+  ctx.lineWidth = 1.3;
+  for (let s = 0; s < 6; s++) {
+    const ang = (s / 6) * Math.PI * 2 + 0.28;
     ctx.beginPath();
     ctx.moveTo(c, c);
     ctx.quadraticCurveTo(
-      c + Math.cos(ang + 0.25) * rMax * 0.42,
-      c + Math.sin(ang + 0.25) * rMax * 0.42,
-      c + Math.cos(ang) * rMax * 0.81,
-      c + Math.sin(ang) * rMax * 0.81
+      c + Math.cos(ang + 0.22) * rMax * 0.44,
+      c + Math.sin(ang + 0.22) * rMax * 0.44,
+      c + Math.cos(ang) * rMax * 0.83,
+      c + Math.sin(ang) * rMax * 0.83
     );
     ctx.stroke();
   }
@@ -1220,7 +1220,7 @@ function buildCrossSectionTexture(scene: Scene, profile: CrossSectionProfile): D
   );
   const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
   const c = size * 0.5;
-  const rMax = size * 0.49;
+  const rMax = size * 0.495;
 
   drawBaseSkinFatMuscle(ctx, size);
 
@@ -1280,82 +1280,102 @@ function buildCrossSectionTexture(scene: Scene, profile: CrossSectionProfile): D
     drawVesselLumen(ctx, c - 49, c + 4, 7.2, false);
     drawVesselLumen(ctx, c + 49, c + 4, 7.2, false);
   } else {
-    // torso_waist: abdominal/lumbar wall + posterior spine + lateral rib stubs + visceral cross-sections
-    // Peritoneal visceral cavity backdrop (deep crimson-burgundy)
-    const cavGrad = ctx.createRadialGradient(c, c + 14, 10, c, c + 10, rMax * 0.64);
-    cavGrad.addColorStop(0.0, '#5a1118');
-    cavGrad.addColorStop(0.7, '#430910');
-    cavGrad.addColorStop(1.0, '#6a131a');
+    // torso_waist: crisp layered anatomical cross-section
+    // Outer skin rim -> thin pale-yellow subcutaneous fat -> dark crimson abdominal wall muscle ->
+    // deep shadowed abdominal cavity center + pale off-white posterior vertebra/spine + dark aortic lumen.
+
+    // Subtle rectus abdominis / oblique muscle bands inside abdominal wall
+    ctx.strokeStyle = 'rgba(218, 178, 168, 0.28)';
+    ctx.lineWidth = 2.0;
     ctx.beginPath();
-    ctx.ellipse(c, c + 10, rMax * 0.64, rMax * 0.56, 0, 0, Math.PI * 2);
+    ctx.ellipse(c, c + 4, rMax * 0.72, rMax * 0.65, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Deep shadowed abdominal cavity center (dark abyssal crimson-black creates genuine depth)
+    const cavGrad = ctx.createRadialGradient(c, c + 16, 6, c, c + 14, rMax * 0.64);
+    cavGrad.addColorStop(0.0, '#120103');
+    cavGrad.addColorStop(0.52, '#1d0205');
+    cavGrad.addColorStop(0.84, '#320408');
+    cavGrad.addColorStop(1.0, '#4a070c');
+    ctx.beginPath();
+    ctx.ellipse(c, c + 12, rMax * 0.63, rMax * 0.56, 0, 0, Math.PI * 2);
     ctx.fillStyle = cavGrad;
     ctx.fill();
 
-    // Severed liver / solid viscera silhouette (anatomical right = +u)
-    ctx.beginPath();
-    ctx.ellipse(c + 34, c + 12, 26, 20, -0.3, 0, Math.PI * 2);
-    ctx.fillStyle = '#63141a';
-    ctx.fill();
-    ctx.lineWidth = 1.6;
-    ctx.strokeStyle = 'rgba(182, 74, 74, 0.55)';
-    ctx.stroke();
-
-    // Severed bowel / gastric loops & mesenteric fat (anterior / left)
-    const bowelLoops: readonly [number, number, number, number][] = [
-      [c - 28, c + 24, 18, 13],
-      [c + 2, c + 34, 21, 14],
-      [c - 34, c - 2, 16, 12],
-      [c + 18, c + 38, 15, 10],
-      [c - 10, c + 14, 14, 10],
+    // Faint recessed dark peritoneal visceral rim shadows around cavity perimeter (never muddy brown!)
+    const rimFolds: readonly [number, number, number, number][] = [
+      [c - 30, c + 24, 17, 11],
+      [c + 4, c + 34, 20, 12],
+      [c + 34, c + 16, 18, 13],
+      [c - 26, c - 2, 15, 10],
     ];
-    for (const [bx, by, brx, bry] of bowelLoops) {
+    for (const [bx, by, brx, bry] of rimFolds) {
       ctx.beginPath();
-      ctx.ellipse(bx, by, brx, bry, 0.25, 0, Math.PI * 2);
-      ctx.fillStyle = '#a3444b';
+      ctx.ellipse(bx, by, brx, bry, 0.22, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(76, 12, 18, 0.55)';
       ctx.fill();
       ctx.beginPath();
-      ctx.ellipse(bx, by, brx * 0.62, bry * 0.56, 0.25, 0, Math.PI * 2);
-      ctx.fillStyle = '#38090e';
+      ctx.ellipse(bx, by, brx * 0.62, bry * 0.54, 0.22, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(18, 2, 4, 0.85)';
       ctx.fill();
     }
 
-    // Mesenteric adipose streaks
-    ctx.strokeStyle = 'rgba(224, 184, 96, 0.42)';
-    ctx.lineWidth = 3.0;
+    // Fine pale mesenteric fat threads along recessed cavity wall
+    ctx.strokeStyle = 'rgba(232, 204, 122, 0.34)';
+    ctx.lineWidth = 2.2;
     ctx.beginPath();
-    ctx.moveTo(c - 22, c + 4);
-    ctx.quadraticCurveTo(c, c + 24, c + 24, c + 16);
+    ctx.moveTo(c - 26, c + 14);
+    ctx.quadraticCurveTo(c, c + 26, c + 28, c + 18);
     ctx.stroke();
 
-    // Posterior lumbar vertebral body + spinous process
-    drawBoneCrossSection(ctx, c, c - 44, 24, 18, 0);
+    // Pale off-white posterior lumbar vertebra / spine (cortical body + spinous process + dark canal)
     ctx.beginPath();
-    ctx.ellipse(c, c - 64, 8, 11, 0, 0, Math.PI * 2);
-    ctx.fillStyle = '#e2d7c2';
+    ctx.ellipse(c, c - 44, 27, 20, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#efe7d6';
+    ctx.fill();
+    drawBoneCrossSection(ctx, c, c - 44, 24, 17.5, 0);
+    // Spinous & transverse processes
+    ctx.beginPath();
+    ctx.ellipse(c, c - 66, 7.5, 12, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#ece3d0';
     ctx.fill();
     ctx.beginPath();
-    ctx.ellipse(c, c - 56, 6.5, 5, 0, 0, Math.PI * 2);
-    ctx.fillStyle = '#360a0f';
+    ctx.ellipse(c - 28, c - 52, 9, 5, -0.35, 0, Math.PI * 2);
+    ctx.fillStyle = '#e6dcc7';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(c + 28, c - 52, 9, 5, 0.35, 0, Math.PI * 2);
+    ctx.fillStyle = '#e6dcc7';
+    ctx.fill();
+    // Dark spinal canal / cord lumen
+    ctx.beginPath();
+    ctx.ellipse(c, c - 58, 7.0, 5.2, 0, 0, Math.PI * 2);
+    ctx.fillStyle = '#240407';
     ctx.fill();
 
-    // Lateral lower costal / rib bone stubs embedded in outer body wall
-    drawBoneCrossSection(ctx, c - 82, c - 14, 7.5, 11, 0.2);
-    drawBoneCrossSection(ctx, c + 82, c - 14, 7.5, 11, -0.2);
-    drawBoneCrossSection(ctx, c - 76, c + 22, 6.5, 10, -0.3);
-    drawBoneCrossSection(ctx, c + 76, c + 22, 6.5, 10, 0.3);
+    // Lateral lower costal / rib cross-section stubs embedded inside outer wall
+    drawBoneCrossSection(ctx, c - 84, c - 14, 7.0, 10.5, 0.2);
+    drawBoneCrossSection(ctx, c + 84, c - 14, 7.0, 10.5, -0.2);
 
-    // Abdominal aorta & inferior vena cava directly anterior to vertebral body
-    drawVesselLumen(ctx, c - 10, c - 20, 7.2, true);
+    // Distinct thick-walled abdominal aortic lumen (left-anterior to spine) & IVC lumen (right-anterior)
+    ctx.beginPath();
+    ctx.arc(c - 11, c - 20, 10.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#a84448';
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(c - 11, c - 20, 7.2, 0, Math.PI * 2);
+    ctx.fillStyle = '#140103';
+    ctx.fill();
     drawVesselLumen(ctx, c + 12, c - 18, 7.8, false);
   }
 
-  // Wet crimson blood sheen glaze across the fresh cut plane
-  const sheen = ctx.createRadialGradient(c - 18, c - 16, 4, c, c, rMax * 0.88);
-  sheen.addColorStop(0.0, 'rgba(196, 22, 28, 0.18)');
-  sheen.addColorStop(0.65, 'rgba(124, 8, 14, 0.16)');
-  sheen.addColorStop(1.0, 'rgba(64, 4, 8, 0.22)');
+  // Glossy dark arterial blood glaze across the cut plane (keeps center dark & crisp)
+  const sheen = ctx.createRadialGradient(c - 14, c - 12, 6, c, c, rMax * 0.90);
+  sheen.addColorStop(0.0, 'rgba(92, 6, 10, 0.14)');
+  sheen.addColorStop(0.68, 'rgba(56, 3, 6, 0.16)');
+  sheen.addColorStop(1.0, 'rgba(32, 2, 4, 0.24)');
   ctx.beginPath();
-  ctx.arc(c, c, rMax * 0.92, 0, Math.PI * 2);
+  ctx.arc(c, c, rMax * 0.93, 0, Math.PI * 2);
   ctx.fillStyle = sheen;
   ctx.fill();
 
@@ -1371,17 +1391,16 @@ function buildCrossSectionMaterial(
 ): PBRMaterial {
   const mat = new PBRMaterial(`dismember_cap_mat_${profile}`, scene);
   mat.albedoTexture = texture;
-  mat.albedoColor = new Color3(0.92, 0.85, 0.85);
+  mat.albedoColor = Color3.White();
+  mat.emissiveColor = Color3.Black();
   mat.metallic = 0.0;
-  mat.roughness = 0.30;
+  mat.roughness = 0.20;
   mat.clearCoat.isEnabled = true;
-  mat.clearCoat.intensity = 0.32;
-  mat.clearCoat.roughness = 0.26;
-  // Subtle dark-red emissive keeps deep anatomical tissue legible in shadows without turning into a glowing pink plate
-  mat.emissiveTexture = texture;
-  mat.emissiveColor = new Color3(0.14, 0.018, 0.022);
+  mat.clearCoat.intensity = 0.92;
+  mat.clearCoat.roughness = 0.07;
+  mat.clearCoat.indexOfRefraction = 1.48;
   mat.backFaceCulling = false;
-  mat.environmentIntensity = 0.65;
+  mat.environmentIntensity = 0.85;
   return mat;
 }
 
