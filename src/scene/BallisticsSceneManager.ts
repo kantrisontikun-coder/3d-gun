@@ -558,6 +558,7 @@ export class BallisticsSceneManager {
             entryPoint: ev.result.entryPoint,
             entryNormal: ev.result.entryNormal,
             entryMeshName: ev.result.entryMesh.name,
+            entryMesh: ev.result.entryMesh,
             exitPoint: null,
             exitNormal: null,
             exitMeshName: null,
@@ -637,6 +638,7 @@ export class BallisticsSceneManager {
             exitPoint: ev.result.exitPoint,
             exitNormal: ev.result.exitNormal,
             exitMeshName: ev.result.exitMesh?.name ?? ev.result.entryMesh.name,
+            exitMesh: ev.result.exitMesh ?? null,
             isArterial: ev.result.report.isArterialHit,
             isEmbedded: ev.isEmbedded,
             depthCm: ev.result.actualDepthCm,
@@ -776,8 +778,14 @@ export class BallisticsSceneManager {
           if (!ev.severResult) {
             this.bloodSystem?.recordSlashBlood({
               woundId: ev.woundId,
-              arcPoints: ev.result.arcPoints,
-              arcNormals: ev.result.arcNormals,
+              arcPoints:
+                ev.wrappedContourPoints && ev.wrappedContourPoints.length >= 2
+                  ? ev.wrappedContourPoints
+                  : ev.result.arcPoints,
+              arcNormals:
+                ev.wrappedContourNormals && ev.wrappedContourNormals.length >= 2
+                  ? ev.wrappedContourNormals
+                  : ev.result.arcNormals,
               isArterial: ev.result.hasMajorVesselOrHeartHit,
               maxDepthCm: ev.result.maxDepthCm,
               zOffsetSlot: ev.zOffsetSlot,
@@ -1652,6 +1660,9 @@ export class BallisticsSceneManager {
     this.dismembermentController?.syncStandingMaterialsFromOriginals();
     const st = this.getXRayState();
     this.ballistics?.setXRayMode(st.enabled);
+    this.organsRig?.setXRayVisible(st.enabled);
+    this.livingAnatomy?.setXRayVisible(st.enabled);
+    this.organPhysics?.setXRayVisible(st.enabled);
     this.stabController?.setXRayState(st.enabled, st.opacity);
     this.slashController?.setXRayMode(st.enabled);
     this.traumaRegistry.setXRayVisible(st.enabled);

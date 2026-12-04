@@ -30,6 +30,11 @@ import {
   type SlashReplaySnapshot,
 } from './meleeReplayTypes';
 import type { CommittedOrganDamage, TraumaRegistry } from './traumaRegistry';
+import {
+  classifyWoundDepthTier,
+  disposeWoundMeshSafely,
+  getCachedSlashWoundMaterial,
+} from './woundMaterials';
 
 export type QuickArcOrientation = 'horizontal' | 'diag_down' | 'diag_up';
 
@@ -52,6 +57,8 @@ export interface SlashCommittedEvent {
   readonly result: SlashSimulationResult;
   readonly zOffsetSlot: number;
   readonly severResult: SeverExecutionResult | null;
+  readonly wrappedContourPoints?: readonly Vector3[];
+  readonly wrappedContourNormals?: readonly Vector3[];
 }
 
 export interface SlashSeverExecutedEvent {
@@ -145,7 +152,7 @@ function enrichReportWithSever(
 
 interface RawArcSample { readonly point: Vector3; readonly normal: Vector3; }
 interface ResampledArc { readonly points: Vector3[]; readonly normals: Vector3[]; readonly tangents: Vector3[]; readonly lengthCm: number; }
-interface SlashTextureCache { readonly incisedWoundTex: DynamicTexture; readonly chopWoundTex: DynamicTexture; readonly bloodDropletTex: DynamicTexture; }
+interface SlashTextureCache { readonly bloodDropletTex: DynamicTexture; }
 
 const PHYSICS_STEP_COUNT = 22;
 const MIN_HIT_SPACING_WORLD = 0.005; // 0.5 cm
@@ -156,41 +163,6 @@ const TRAIL_SAMPLES = 10;
 
 // Cached <= 256x256 procedural DynamicTextures per Scene (NEVER regenerated per slash)
 const sceneTexCache = new WeakMap<Scene, SlashTextureCache>();
-
-function buildWoundTexture(scene: Scene, name: string, isChop: boolean): DynamicTexture {
-  const w = 256, h = 128;
-  const tex = new DynamicTexture(name, { width: w, height: h }, scene, true);
-  const ctx = tex.getContext();
-  ctx.clearRect(0, 0, w, h);
-  for (let x = 0; x < w; x++) {
-    const u = x / (w - 1);
-    const endTaper = isChop ? Math.pow(Math.sin(u * Math.PI), 0.38) : Math.pow(Math.sin(Math.pow(u, 0.85) * Math.PI), 0.55);
-    const halfH = Math.max(2, endTaper * h * (isChop ? 0.46 : 0.4));
-    const cy = h * 0.5;
-    const g = ctx.createLinearGradient(0, cy - halfH, 0, cy + halfH);
-    if (isChop) {
-      g.addColorStop(0.0, 'rgba(130,14,24,0)'); g.addColorStop(0.18, 'rgba(156,18,30,0.78)');
-      g.addColorStop(0.32, 'rgba(188,22,32,0.95)'); g.addColorStop(0.5, 'rgba(92,8,14,1)');
-      g.addColorStop(0.68, 'rgba(188,22,32,0.95)'); g.addColorStop(0.82, 'rgba(156,18,30,0.78)');
-      g.addColorStop(1.0, 'rgba(130,14,24,0)');
-    } else {
-      g.addColorStop(0.0, 'rgba(164,14,24,0)'); g.addColorStop(0.24, 'rgba(184,18,28,0.72)');
-      g.addColorStop(0.36, 'rgba(208,28,36,0.96)'); g.addColorStop(0.5, 'rgba(84,7,12,1)');
-      g.addColorStop(0.64, 'rgba(208,28,36,0.96)'); g.addColorStop(0.76, 'rgba(184,18,28,0.72)');
-      g.addColorStop(1.0, 'rgba(164,14,24,0)');
-    }
-    ctx.fillStyle = g;
-    ctx.fillRect(x, cy - halfH, 1.2, halfH * 2);
-    if (isChop && x % 7 === 0 && endTaper > 0.35) {
-      ctx.fillStyle = 'rgba(116,12,24,0.58)';
-      ctx.fillRect(x, cy - halfH * 0.95, 3, halfH * 0.25);
-      ctx.fillRect(x + 2, cy + halfH * 0.7, 3, halfH * 0.25);
-    }
-  }
-  tex.hasAlpha = true;
-  tex.update();
-  return tex;
-}
 
 function buildBloodDropletTexture(scene: Scene): DynamicTexture {
   const tex = new DynamicTexture('slash_blood_droplet_tex', { width: 64, height: 64 }, scene, true);
@@ -215,8 +187,6 @@ function getSlashTextureCache(scene: Scene): SlashTextureCache {
   const existing = sceneTexCache.get(scene);
   if (existing) return existing;
   const created: SlashTextureCache = {
-    incisedWoundTex: buildWoundTexture(scene, 'slash_wound_incised_tex', false),
-    chopWoundTex: buildWoundTexture(scene, 'slash_wound_chop_tex', true),
     bloodDropletTex: buildBloodDropletTexture(scene),
   };
   sceneTexCache.set(scene, created);
@@ -227,8 +197,28 @@ function getSlashTextureCache(scene: Scene): SlashTextureCache {
 /** Outer body predicate via characterLoader.ts metadata (never hardcodes a single "skin" name) */
 function isOuterBodyMesh(mesh: AbstractMesh): boolean {
   if (!mesh.isVisible || !mesh.isPickable || mesh.getTotalVertices() <= 0) return false;
-  const meta = mesh.metadata as { isCharacterBody?: boolean; isSlashVisual?: boolean; isStabVisual?: boolean } | null;
-  return Boolean(meta && meta.isCharacterBody && !meta.isSlashVisual && !meta.isStabVisual);
+  const meta = mesh.metadata as {
+    isCharacterBody?: boolean;
+    isSlashVisual?: boolean;
+    isStabVisual?: boolean;
+    isBloodVisual?: boolean;
+  } | null;
+  return Boolean(
+    meta && meta.isCharacterBody && !meta.isSlashVisual && !meta.isStabVisual && !meta.isBloodVisual
+  );
+}
+
+const ACCESSORY_EXCLUDE_RE = /ribbon|belt|flower|hair|sleeve|legring|star|glass|pin|buckle|accessory/i;
+
+/** Strict bare body/skin predicate that filters out accessories, ribbons, belts & flowers when wrapping contours */
+function isBareSkinBodyMesh(mesh: AbstractMesh): boolean {
+  if (!isOuterBodyMesh(mesh)) return false;
+  const meta = mesh.metadata as { surfaceType?: string; category?: string } | null;
+  if (meta?.surfaceType === 'accessory' || meta?.surfaceType === 'hair') return false;
+  if (meta?.category === 'hair') return false;
+  const matName = mesh.material?.name ?? '';
+  if (ACCESSORY_EXCLUDE_RE.test(mesh.name) || ACCESSORY_EXCLUDE_RE.test(matName)) return false;
+  return true;
 }
 
 /** Interleaves DOUBLESIDE ribbon indices per segment so indexCount reveals front+back progressively in sync. */
@@ -434,12 +424,7 @@ class CommittedSlashWound {
   }
 
   private disposeCachedTexMesh(mesh: Mesh | null): void {
-    if (!mesh || mesh.isDisposed()) return;
-    if (mesh.material instanceof StandardMaterial) {
-      mesh.material.diffuseTexture = null;
-      mesh.material.emissiveTexture = null;
-    }
-    mesh.dispose(false, true);
+    disposeWoundMeshSafely(mesh);
   }
 
   dispose(): void {
@@ -916,7 +901,7 @@ export class SlashController {
       if (snap.woundRibbon && !snap.woundRibbon.isDisposed()) {
         snap.woundRibbon.isVisible = true;
         if (snap.woundRibbon.subMeshes.length > 0) {
-          snap.woundRibbon.subMeshes[0].indexCount = snap.totalSegs * snap.woundIdxPerSeg;
+          snap.woundRibbon.subMeshes[0].indexCount = snap.woundTotalSegs * snap.woundIdxPerSeg;
         }
       }
       if (snap.sliceRibbon && !snap.sliceRibbon.isDisposed()) {
@@ -1138,12 +1123,6 @@ export class SlashController {
       this.setReplayWeaponVisible(true);
     }
 
-    const shouldStain = progress01 >= 0.25;
-    if (shouldStain !== this.replayStainApplied) {
-      this.replayStainApplied = shouldStain;
-      weapon.applyBloodStain(shouldStain ? snap.stainIntensity : 0, snap.stainContactRatio);
-    }
-
     const n = snap.bottomPoints.length;
     if (progress01 < 0.25) {
       const u = progress01 / 0.25;
@@ -1155,6 +1134,11 @@ export class SlashController {
         snap.tangents[0],
         snap.bladeLengthWorld
       );
+      // Reset blade bloodstain cleanly to 0 when rewinding Slow-Mo before contact
+      if (this.replayStainApplied) {
+        this.replayStainApplied = false;
+      }
+      weapon.applyBloodStain(0, 0.08);
 
       if (!snap.severed) {
         if (snap.woundRibbon && !snap.woundRibbon.isDisposed()) {
@@ -1188,19 +1172,31 @@ export class SlashController {
         this.replayScratchTan,
         snap.bladeLengthWorld
       );
+      this.replayStainApplied = true;
+      weapon.applyBloodStain(
+        snap.stainIntensity * Math.min(1, u * 1.2),
+        Math.max(0.12, Math.min(1, snap.stainContactRatio * (0.2 + 0.8 * u)))
+      );
 
       if (!snap.severed) {
-        const revealedSegs = Math.max(1, Math.min(snap.totalSegs, Math.ceil(u * snap.totalSegs)));
+        const revealedWoundSegs = Math.max(
+          1,
+          Math.min(snap.woundTotalSegs, Math.ceil(u * snap.woundTotalSegs))
+        );
+        const revealedSliceSegs = Math.max(
+          1,
+          Math.min(snap.totalSegs, Math.ceil(u * snap.totalSegs))
+        );
         if (snap.woundRibbon && !snap.woundRibbon.isDisposed()) {
           snap.woundRibbon.isVisible = true;
           if (snap.woundRibbon.subMeshes.length > 0) {
-            snap.woundRibbon.subMeshes[0].indexCount = revealedSegs * snap.woundIdxPerSeg;
+            snap.woundRibbon.subMeshes[0].indexCount = revealedWoundSegs * snap.woundIdxPerSeg;
           }
         }
         if (snap.sliceRibbon && !snap.sliceRibbon.isDisposed()) {
           snap.sliceRibbon.isVisible = this.xrayEnabled;
           if (snap.sliceRibbon.subMeshes.length > 0) {
-            snap.sliceRibbon.subMeshes[0].indexCount = revealedSegs * snap.sliceIdxPerSeg;
+            snap.sliceRibbon.subMeshes[0].indexCount = revealedSliceSegs * snap.sliceIdxPerSeg;
           }
         }
         const stepCutoff = Math.floor(u * snap.totalSegs);
@@ -1222,12 +1218,14 @@ export class SlashController {
         snap.tangents[n - 1],
         snap.bladeLengthWorld
       );
+      this.replayStainApplied = true;
+      weapon.applyBloodStain(snap.stainIntensity, snap.stainContactRatio);
 
       if (!snap.severed) {
         if (snap.woundRibbon && !snap.woundRibbon.isDisposed()) {
           snap.woundRibbon.isVisible = true;
           if (snap.woundRibbon.subMeshes.length > 0) {
-            snap.woundRibbon.subMeshes[0].indexCount = snap.totalSegs * snap.woundIdxPerSeg;
+            snap.woundRibbon.subMeshes[0].indexCount = snap.woundTotalSegs * snap.woundIdxPerSeg;
           }
         }
         if (snap.sliceRibbon && !snap.sliceRibbon.isDisposed()) {
@@ -1702,29 +1700,50 @@ export class SlashController {
     const trail = this.buildSwingTrailRibbon(slot.sequenceNumber, result);
     committed.setTransientSwingVisuals(weapon, trail.mesh);
 
-    const { mesh: woundRibbon, indicesPerSeg: woundIdxPerSeg } = this.buildWoundRibbon(
-      slot.sequenceNumber,
-      result,
-      slot.zOffset,
-      slot.normalLiftSlot
-    );
-    if (woundRibbon && woundRibbon.subMeshes.length > 0) {
-      woundRibbon.subMeshes[0].indexCount = 0;
-      committed.setWoundRibbon(woundRibbon);
+    // Dismemberment Guard: if the slash will sever via dismembermentEngine, do NOT spawn a floating
+    // wrap-around skin ribbon or slice plane across the severed gap — only bloodstain & blood spray!
+    let woundRibbon: Mesh | null = null;
+    let woundIdxPerSeg = 6;
+    let woundTotalSegs = Math.max(1, result.arcPoints.length - 1);
+    let wrappedContourPoints: readonly Vector3[] = result.arcPoints;
+    let wrappedContourNormals: readonly Vector3[] = result.arcNormals;
+    let sliceRibbon: Mesh | null = null;
+    let sliceIdxPerSeg = 6;
+    let boneMarkers: { mesh: Mesh; stepIndex: number }[] = [];
+
+    if (!severPlan) {
+      const builtWound = this.buildWoundRibbon(
+        slot.sequenceNumber,
+        result,
+        slot.zOffset,
+        slot.normalLiftSlot
+      );
+      woundRibbon = builtWound.mesh;
+      woundIdxPerSeg = builtWound.indicesPerSeg;
+      woundTotalSegs = builtWound.segmentCount;
+      wrappedContourPoints = builtWound.contourPoints;
+      wrappedContourNormals = builtWound.contourNormals;
+      if (woundRibbon && woundRibbon.subMeshes.length > 0) {
+        woundRibbon.subMeshes[0].indexCount = 0;
+        committed.setWoundRibbon(woundRibbon);
+      }
+
+      const builtSlice = this.buildSliceRibbon(
+        slot.sequenceNumber,
+        result,
+        slot.zOffset
+      );
+      sliceRibbon = builtSlice.mesh;
+      sliceIdxPerSeg = builtSlice.indicesPerSeg;
+      if (sliceRibbon && sliceRibbon.subMeshes.length > 0) {
+        sliceRibbon.subMeshes[0].indexCount = 0;
+        sliceRibbon.isVisible = this.xrayEnabled;
+        committed.setSliceRibbon(sliceRibbon);
+      }
+
+      boneMarkers = this.buildBoneImpactMarkers(slot.sequenceNumber, committed, result);
     }
 
-    const { mesh: sliceRibbon, indicesPerSeg: sliceIdxPerSeg } = this.buildSliceRibbon(
-      slot.sequenceNumber,
-      result,
-      slot.zOffset
-    );
-    if (sliceRibbon && sliceRibbon.subMeshes.length > 0) {
-      sliceRibbon.subMeshes[0].indexCount = 0;
-      sliceRibbon.isVisible = this.xrayEnabled;
-      committed.setSliceRibbon(sliceRibbon);
-    }
-
-    const boneMarkers = this.buildBoneImpactMarkers(slot.sequenceNumber, committed, result);
     const blood = this.createBloodSystems(woundId, slot.sequenceNumber, committed, result);
 
     // Register into unified TraumaRegistry (up to 30-wound FIFO cap)
@@ -1847,6 +1866,9 @@ export class SlashController {
       weapon,
       woundRibbon,
       woundIdxPerSeg,
+      woundTotalSegs,
+      wrappedContourPoints,
+      wrappedContourNormals,
       sliceRibbon,
       sliceIdxPerSeg,
       boneMarkers,
@@ -1857,47 +1879,366 @@ export class SlashController {
     return result.report;
   }
 
+  /**
+   * Exact Local Cross-Section Radial Contour Sampler (works on Torso, Waist, Neck, Arms & Legs):
+   * 1. Casts forward & reverse rays along the slash cut plane to locate local entry P_in & opposite exit P_out
+   *    on body/skin meshes ONLY (filtering out ribbons/belts/flowers/accessories & ignoring distant limbs).
+   * 2. Computes local cross-section center M = (P_in + P_out)/2 and radius R = dist(P_in, P_out)/2.
+   * 3. Casts short inward rays from M + dir * (R + 0.12) toward M across the exact angular arc penetrated
+   *    by cutDepth (shallow = front arc; deep = wraps smoothly front -> side -> back all the way to depth/exit).
+   * 4. Rejects/smooths sudden radial outlier spikes (belt buckles / seam creases) so the strip hugs bare skin cleanly.
+   */
+  private sampleWrappedSlashContour(result: SlashSimulationResult): {
+    points: Vector3[];
+    normals: Vector3[];
+    tangents: Vector3[];
+    depthWeights: number[];
+  } {
+    const fallback = (): {
+      points: Vector3[];
+      normals: Vector3[];
+      tangents: Vector3[];
+      depthWeights: number[];
+    } => {
+      const denom = Math.max(1.5, result.preset.maxBaseCutDepthCm);
+      return {
+        points: result.arcPoints.map((p) => p.clone()),
+        normals: result.arcNormals.map((n) => n.clone().normalize()),
+        tangents: result.tangents.map((t) => t.clone().normalize()),
+        depthWeights: result.actualDepthCm.map((d) => Math.max(0.15, Math.min(1, d / denom))),
+      };
+    };
+
+    const nOrig = result.arcPoints.length;
+    if (nOrig < 2) return fallback();
+
+    const cutPlane = computeSlashCutPlane(result.arcPoints, result.tangents, result.cutDir);
+    if (!cutPlane) return fallback();
+
+    const planeNormal = cutPlane.planeNormal.clone().normalize();
+    const midIdx = Math.floor(nOrig * 0.5);
+    const midPt = result.arcPoints[midIdx];
+
+    // Project cutDir into the cut plane
+    const cutDotN = Vector3.Dot(result.cutDir, planeNormal);
+    const sweepFwd = result.cutDir.subtract(planeNormal.scale(cutDotN));
+    if (sweepFwd.lengthSquared() < 1e-6) return fallback();
+    sweepFwd.normalize();
+
+    // Prefer bare body/skin meshes (filtering out ribbons/belts/flowers); fall back to outer body if clothed
+    const probeStart = midPt.subtract(sweepFwd.scale(0.22));
+    const fwdRay = new Ray(probeStart, sweepFwd, 0.78);
+    let bodyPred: (m: AbstractMesh) => boolean = isBareSkinBodyMesh;
+    let fwdHits = (this.scene.multiPickWithRay(fwdRay, bodyPred) ?? [])
+      .filter((h) => Boolean(h.hit && h.pickedMesh && isFiniteVec3(h.pickedPoint) && h.distance >= 0.01))
+      .sort((a, b) => a.distance - b.distance);
+
+    if (fwdHits.length === 0) {
+      bodyPred = isOuterBodyMesh;
+      fwdHits = (this.scene.multiPickWithRay(fwdRay, bodyPred) ?? [])
+        .filter((h) => Boolean(h.hit && h.pickedMesh && isFiniteVec3(h.pickedPoint) && h.distance >= 0.01))
+        .sort((a, b) => a.distance - b.distance);
+    }
+    if (fwdHits.length === 0) return fallback();
+
+    // Find P_in closest to midPt along the forward ray
+    let pInHit = fwdHits[0];
+    let bestInDist = Vector3.Distance(pInHit.pickedPoint!, midPt);
+    for (let i = 1; i < fwdHits.length; i++) {
+      const d = Vector3.Distance(fwdHits[i].pickedPoint!, midPt);
+      if (d < bestInDist) {
+        bestInDist = d;
+        pInHit = fwdHits[i];
+      }
+    }
+    if (bestInDist > 0.085) return fallback();
+    const pIn = pInHit.pickedPoint!.clone();
+
+    // Find opposite-side exit P_out via reverse ray (hits exterior back faces reliably on single-sided meshes!)
+    // Cap probe distance to 0.40 m so we stay strictly on the local body segment and ignore distant limbs.
+    const revOrigin = pIn.add(sweepFwd.scale(0.40));
+    const revRay = new Ray(revOrigin, sweepFwd.scale(-1), 0.38);
+    const revHits = (this.scene.multiPickWithRay(revRay, bodyPred) ?? [])
+      .filter((h) => Boolean(h.hit && h.pickedMesh && isFiniteVec3(h.pickedPoint)))
+      .sort((a, b) => a.distance - b.distance);
+
+    // Choose the exit hit closest to pIn along the contiguous segment (thickness 4.5 cm .. 36 cm)
+    let pOut: Vector3 | null = null;
+    for (let i = revHits.length - 1; i >= 0; i--) {
+      const pt = revHits[i].pickedPoint!;
+      const thick = Vector3.Dot(pt.subtract(pIn), sweepFwd);
+      if (thick >= 0.045 && thick <= 0.36) {
+        pOut = pt.clone();
+        break;
+      }
+    }
+    // Fallback: check forward multiPick hits past pIn if reverse ray missed
+    if (!pOut) {
+      for (let i = 0; i < fwdHits.length; i++) {
+        const pt = fwdHits[i].pickedPoint!;
+        const thick = Vector3.Dot(pt.subtract(pIn), sweepFwd);
+        if (thick >= 0.045 && thick <= 0.36) {
+          pOut = pt.clone();
+        }
+      }
+    }
+    if (!pOut) return fallback();
+
+    const M = pIn.add(pOut).scale(0.5);
+    const R = Vector3.Distance(pIn, pOut) * 0.5;
+    if (!Number.isFinite(R) || R < 0.022 || R > 0.22) return fallback();
+
+    // Build orthonormal basis (U, V) strictly in the cut plane:
+    // U points from center M toward entry P_in (angle = 0); V aligns with user's slash sweep direction.
+    const U = pIn.subtract(M);
+    if (U.lengthSquared() < 1e-8) return fallback();
+    U.normalize();
+    const V = Vector3.Cross(planeNormal, U);
+    if (V.lengthSquared() < 1e-8) return fallback();
+    V.normalize();
+
+    const primarySweep = result.arcPoints[nOrig - 1].subtract(result.arcPoints[0]);
+    if (Vector3.Dot(V, primarySweep) < 0) {
+      V.scaleInPlace(-1);
+    }
+
+    // Measure drawn front arc angles around M
+    const startRel = result.arcPoints[0].subtract(M);
+    const endRel = result.arcPoints[nOrig - 1].subtract(M);
+    let thetaStart = Math.atan2(Vector3.Dot(startRel, V), Vector3.Dot(startRel, U));
+    let thetaEnd = Math.atan2(Vector3.Dot(endRel, V), Vector3.Dot(endRel, U));
+    if (thetaStart > thetaEnd) {
+      const tmp = thetaStart;
+      thetaStart = thetaEnd;
+      thetaEnd = tmp;
+    }
+
+    // Determine exact angular arc penetrated by cutDepth:
+    // Shallow (< 25% thickness) stays on front drawn arc; deeper cuts wrap front -> side -> back!
+    const depthWorld = Math.max(0.004, result.maxDepthCm * SLASH_CM_TO_WORLD);
+    const penFrac = Math.max(0, Math.min(1, depthWorld / Math.max(0.04, 2 * R)));
+    let arcMin = thetaStart;
+    let arcMax = thetaEnd;
+    if (penFrac >= 0.25) {
+      const cosHalf = Math.max(-0.985, Math.min(1, 1 - depthWorld / Math.max(0.025, R)));
+      const penHalfAngle = Math.acos(cosHalf);
+      const wrapHalf = Math.min(Math.PI * 0.96, Math.max(Math.abs(thetaStart), Math.abs(thetaEnd), penHalfAngle));
+      arcMin = -wrapHalf;
+      arcMax = wrapHalf;
+    }
+
+    const totalArcRad = Math.max(0.25, arcMax - arcMin);
+    const sampleCount = Math.max(24, Math.min(46, Math.round((totalArcRad / Math.PI) * 26)));
+
+    const dirs: Vector3[] = [];
+    const radii: number[] = new Array<number>(sampleCount).fill(NaN);
+    const rawPts: (Vector3 | null)[] = new Array<Vector3 | null>(sampleCount).fill(null);
+    const rawNorms: (Vector3 | null)[] = new Array<Vector3 | null>(sampleCount).fill(null);
+
+    const probeStartOffset = R + 0.12;
+    const probeLen = R + 0.115;
+    let validCount = 0;
+
+    for (let i = 0; i < sampleCount; i++) {
+      const frac = i / (sampleCount - 1);
+      const theta = arcMin + frac * totalArcRad;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      const dir = new Vector3(
+        U.x * cosT + V.x * sinT,
+        U.y * cosT + V.y * sinT,
+        U.z * cosT + V.z * sinT
+      ).normalize();
+      dirs.push(dir);
+
+      const rayOrigin = M.add(dir.scale(probeStartOffset));
+      const inwardRay = new Ray(rayOrigin, dir.scale(-1), probeLen);
+      const hit = this.scene.pickWithRay(inwardRay, bodyPred, false);
+      if (hit && hit.hit && isFiniteVec3(hit.pickedPoint)) {
+        const pt = hit.pickedPoint;
+        const r = Vector3.Dot(pt.subtract(M), dir);
+        // Reject hits on distant limbs or wild background geometry
+        if (Number.isFinite(r) && r >= R * 0.28 && r <= R * 1.55) {
+          radii[i] = r;
+          rawPts[i] = pt.clone();
+          const hn = hit.getNormal(true);
+          if (isFiniteVec3(hn) && hn.lengthSquared() > 1e-6) {
+            const nVec = hn.clone().normalize();
+            if (Vector3.Dot(nVec, dir) < 0) nVec.scaleInPlace(-1);
+            rawNorms[i] = nVec;
+          } else {
+            rawNorms[i] = dir.clone();
+          }
+          validCount++;
+        }
+      }
+    }
+
+    if (validCount < Math.max(6, Math.floor(sampleCount * 0.45))) {
+      return fallback();
+    }
+
+    // Outlier rejection: suppress sudden radial spikes (e.g. belt buckles / clothing folds) using local median
+    const cleanRadii = radii.slice();
+    const spikeTol = Math.max(0.015, R * 0.2);
+    for (let i = 0; i < sampleCount; i++) {
+      if (!Number.isFinite(radii[i])) continue;
+      const win: number[] = [];
+      for (let k = Math.max(0, i - 3); k <= Math.min(sampleCount - 1, i + 3); k++) {
+        if (Number.isFinite(radii[k])) win.push(radii[k]);
+      }
+      if (win.length >= 3) {
+        win.sort((a, b) => a - b);
+        const med = win[Math.floor(win.length * 0.5)];
+        if (Math.abs(radii[i] - med) > spikeTol) {
+          cleanRadii[i] = NaN;
+          rawPts[i] = null;
+        }
+      }
+    }
+
+    // Linearly interpolate missing / rejected radial samples from nearest valid neighbors
+    for (let i = 0; i < sampleCount; i++) {
+      if (Number.isFinite(cleanRadii[i])) continue;
+      let prev = i - 1;
+      while (prev >= 0 && !Number.isFinite(cleanRadii[prev])) prev--;
+      let next = i + 1;
+      while (next < sampleCount && !Number.isFinite(cleanRadii[next])) next++;
+      if (prev >= 0 && next < sampleCount) {
+        const w = (i - prev) / (next - prev);
+        cleanRadii[i] = cleanRadii[prev] * (1 - w) + cleanRadii[next] * w;
+      } else if (prev >= 0) {
+        cleanRadii[i] = cleanRadii[prev];
+      } else if (next < sampleCount) {
+        cleanRadii[i] = cleanRadii[next];
+      } else {
+        cleanRadii[i] = R;
+      }
+    }
+
+    // Gentle 1-pass Laplacian radial smoothing (keeps endpoints anchored flush on skin)
+    const smoothRadii = cleanRadii.slice();
+    for (let i = 1; i < sampleCount - 1; i++) {
+      smoothRadii[i] = cleanRadii[i - 1] * 0.2 + cleanRadii[i] * 0.6 + cleanRadii[i + 1] * 0.2;
+    }
+
+    const points: Vector3[] = [];
+    const normals: Vector3[] = [];
+    for (let i = 0; i < sampleCount; i++) {
+      const projectedPt = M.add(dirs[i].scale(smoothRadii[i]));
+      const origPt = rawPts[i];
+      // Blend slightly toward exact hit point when close so the ribbon hugs bare skin tightly
+      if (origPt && Vector3.Distance(origPt, projectedPt) < 0.006) {
+        points.push(Vector3.Lerp(projectedPt, origPt, 0.55));
+      } else {
+        points.push(projectedPt);
+      }
+      normals.push((rawNorms[i] ?? dirs[i]).clone());
+    }
+
+    // Smooth outward normals & compute tangents along contour
+    const smoothNorms: Vector3[] = [];
+    const tangents: Vector3[] = [];
+    const depthWeights: number[] = [];
+    const maxRefDepth = Math.max(1.5, result.preset.maxBaseCutDepthCm);
+    const peakDepthNorm = Math.max(0.2, Math.min(1, result.maxDepthCm / maxRefDepth));
+
+    for (let i = 0; i < sampleCount; i++) {
+      const nPrev = normals[Math.max(0, i - 1)];
+      const nCur = normals[i];
+      const nNext = normals[Math.min(sampleCount - 1, i + 1)];
+      const nAvg = nPrev.scale(0.2).add(nCur.scale(0.6)).add(nNext.scale(0.2));
+      smoothNorms.push(nAvg.lengthSquared() > 1e-6 ? nAvg.normalize() : dirs[i].clone());
+
+      const tan = points[Math.min(sampleCount - 1, i + 1)].subtract(points[Math.max(0, i - 1)]);
+      tangents.push(tan.lengthSquared() > 1e-8 ? tan.normalize() : V.clone());
+
+      const u = i / (sampleCount - 1);
+      // Taper depth smoothly toward ends (deepest through center/sides of slash, pointed at ends)
+      const bell = Math.pow(Math.sin(u * Math.PI), 0.5);
+      depthWeights.push(peakDepthNorm * (0.25 + 0.75 * bell));
+    }
+
+    return { points, normals: smoothNorms, tangents, depthWeights };
+  }
+
   private buildWoundRibbon(
     seqNum: number,
     result: SlashSimulationResult,
-    zOffset: number,
+    _zOffset: number,
     normalLiftSlot: number
-  ): { mesh: Mesh | null; indicesPerSeg: number } {
-    const n = result.arcPoints.length;
-    if (n < 2) return { mesh: null, indicesPerSeg: 6 };
-    const leftPath: Vector3[] = [], rightPath: Vector3[] = [];
+  ): {
+    mesh: Mesh | null;
+    indicesPerSeg: number;
+    segmentCount: number;
+    contourPoints: Vector3[];
+    contourNormals: Vector3[];
+  } {
+    const wrapped = this.sampleWrappedSlashContour(result);
+    const n = wrapped.points.length;
+    if (n < 2) {
+      return {
+        mesh: null,
+        indicesPerSeg: 6,
+        segmentCount: 0,
+        contourPoints: [],
+        contourNormals: [],
+      };
+    }
+
+    const leftPath: Vector3[] = [];
+    const rightPath: Vector3[] = [];
     const isChop = result.preset.woundClass === 'chop';
-    // Incremental surface lift + incremental zOffset guarantees zero Z-fighting on criss-crossing slashes
-    const surfaceLift = 0.002 + (normalLiftSlot % 15) * 0.00018;
+    const hasBoneHit =
+      result.boneImpactPoints.length > 0 || result.report.boneFindings.length > 0;
+    const hasOrganHit = result.report.damagedStructures.some(
+      (s) => s.organId !== null && s.organId !== 'ribcage' && s.organId !== 'spine'
+    );
+    const { tier, cue } = classifyWoundDepthTier(result.maxDepthCm, hasBoneHit, hasOrganHit);
+
+    // Width multiplier makes the 3 visual depth tiers unmistakably distinct directly on the 3D model
+    const tierWidthScale = tier === 'superficial' ? 0.52 : tier === 'moderate' ? 1.0 : 1.38;
+    // Skin-hugging +0.002 normal lift + micro slot increment (zero Z-fighting on overlapping cuts)
+    const surfaceLift = 0.002 + (normalLiftSlot % 15) * 0.00014;
 
     for (let i = 0; i < n; i++) {
-      const lifted = result.arcPoints[i].add(result.arcNormals[i].scale(surfaceLift));
-      let side = Vector3.Cross(result.tangents[i], result.arcNormals[i]);
+      const u = i / (n - 1);
+      const lifted = wrapped.points[i].add(wrapped.normals[i].scale(surfaceLift));
+      let side = Vector3.Cross(wrapped.tangents[i], wrapped.normals[i]);
       if (side.lengthSquared() < 1e-6) {
-        side = Vector3.Cross(result.tangents[i], Math.abs(Vector3.Dot(result.tangents[i], Vector3.Up())) > 0.95 ? Vector3.Right() : Vector3.Up());
+        side = Vector3.Cross(
+          wrapped.tangents[i],
+          Math.abs(Vector3.Dot(wrapped.tangents[i], Vector3.Up())) > 0.95 ? Vector3.Right() : Vector3.Up()
+        );
       }
       side.normalize();
-      const depthRatio = Math.min(1, result.actualDepthCm[i] / Math.max(1.5, result.preset.maxBaseCutDepthCm));
-      const halfW = (isChop ? 0.35 + depthRatio * 1.15 : 0.16 + depthRatio * 0.78) * SLASH_CM_TO_WORLD;
+
+      // Smooth pointed taper at both ends so ZERO flat rectangular corners poke outside the silhouette
+      const endTaper = Math.pow(Math.sin(u * Math.PI), 0.58);
+      const depthWeight = wrapped.depthWeights[i];
+      const baseHalfW = (isChop ? 0.34 + depthWeight * 0.96 : 0.16 + depthWeight * 0.72) * tierWidthScale;
+      const halfW = Math.max(0.0004, baseHalfW * endTaper * SLASH_CM_TO_WORLD);
       leftPath.push(lifted.add(side.scale(halfW)));
       rightPath.push(lifted.subtract(side.scale(halfW)));
     }
 
-    const ribbon = MeshBuilder.CreateRibbon(`slash_wound_ribbon_${seqNum}`, { pathArray: [leftPath, rightPath], sideOrientation: Mesh.DOUBLESIDE }, this.scene);
-    const indicesPerSeg = interleaveDoubleSideRibbonIndices(ribbon, n - 1);
-    const cache = getSlashTextureCache(this.scene);
-    const mat = new StandardMaterial(`slash_wound_mat_${seqNum}`, this.scene);
-    mat.diffuseTexture = isChop ? cache.chopWoundTex : cache.incisedWoundTex;
-    mat.diffuseTexture.hasAlpha = true;
-    mat.useAlphaFromDiffuseTexture = true;
-    mat.emissiveColor = new Color3(0.16, 0.01, 0.015);
-    mat.specularColor = new Color3(0.68, 0.28, 0.30);
-    mat.specularPower = 64;
-    mat.backFaceCulling = false;
-    mat.zOffset = zOffset;
-    ribbon.material = mat;
+    // Single-sided ribbon + material.backFaceCulling = false -> strictly 6 indices per quad segment!
+    const ribbon = MeshBuilder.CreateRibbon(
+      `slash_wound_ribbon_${seqNum}`,
+      { pathArray: [leftPath, rightPath], sideOrientation: Mesh.FRONTSIDE },
+      this.scene
+    );
+    ribbon.material = getCachedSlashWoundMaterial(this.scene, { isChop, tier, cue });
+    ribbon.isPickable = false;
     ribbon.renderingGroupId = 0;
-    return { mesh: ribbon, indicesPerSeg };
+
+    return {
+      mesh: ribbon,
+      indicesPerSeg: 6,
+      segmentCount: n - 1,
+      contourPoints: wrapped.points,
+      contourNormals: wrapped.normals,
+    };
   }
 
   private buildSliceRibbon(
@@ -2019,8 +2360,16 @@ export class SlashController {
   }
 
   private startSlashAnimation(
-    committed: CommittedSlashWound, zOffsetSlot: number, weapon: BuiltSlashWeapon,
-    woundRibbon: Mesh | null, woundIdxPerSeg: number, sliceRibbon: Mesh | null, sliceIdxPerSeg: number,
+    committed: CommittedSlashWound,
+    zOffsetSlot: number,
+    weapon: BuiltSlashWeapon,
+    woundRibbon: Mesh | null,
+    woundIdxPerSeg: number,
+    woundTotalSegs: number,
+    wrappedContourPoints: readonly Vector3[],
+    wrappedContourNormals: readonly Vector3[],
+    sliceRibbon: Mesh | null,
+    sliceIdxPerSeg: number,
     boneMarkers: { mesh: Mesh; stepIndex: number }[],
     trail: { mesh: Mesh; mat: StandardMaterial; outerPts: Vector3[]; innerPts: Vector3[] },
     blood: { castOff: ParticleSystem; woundDrips: ParticleSystem; arterialSpurt: ParticleSystem | null; dripEmitterPos: Vector3; castOffEmitterPos: Vector3 },
@@ -2160,6 +2509,7 @@ export class SlashController {
         stainContactRatio: contactRatio,
         woundRibbon,
         woundIdxPerSeg,
+        woundTotalSegs,
         sliceRibbon,
         sliceIdxPerSeg,
         totalSegs: segCount,
@@ -2181,6 +2531,8 @@ export class SlashController {
         result,
         zOffsetSlot,
         severResult: executedSeverResult,
+        wrappedContourPoints,
+        wrappedContourNormals,
       });
       recordedSnapshot.latestBloodMeshes = this.bloodSystem?.getWoundBloodMeshes(committed.woundId) ?? [];
     };
@@ -2189,7 +2541,7 @@ export class SlashController {
       triggerSeverIfPlanned();
       if (!executedSeverResult) {
         if (woundRibbon && !woundRibbon.isDisposed() && woundRibbon.subMeshes.length > 0) {
-          woundRibbon.subMeshes[0].indexCount = segCount * woundIdxPerSeg;
+          woundRibbon.subMeshes[0].indexCount = woundTotalSegs * woundIdxPerSeg;
         }
         if (sliceRibbon && !sliceRibbon.isDisposed() && sliceRibbon.subMeshes.length > 0) {
           sliceRibbon.subMeshes[0].indexCount = segCount * sliceIdxPerSeg;
@@ -2312,9 +2664,17 @@ export class SlashController {
         lastCheckedStep = curStep;
 
         if (!executedSeverResult) {
-          const revealedSegs = Math.max(0, Math.min(segCount, Math.ceil(cutProgress * segCount)));
-          if (woundRibbon && !woundRibbon.isDisposed() && woundRibbon.subMeshes.length > 0) woundRibbon.subMeshes[0].indexCount = revealedSegs * woundIdxPerSeg;
-          if (sliceRibbon && !sliceRibbon.isDisposed() && sliceRibbon.subMeshes.length > 0) sliceRibbon.subMeshes[0].indexCount = revealedSegs * sliceIdxPerSeg;
+          const revealedWoundSegs = Math.max(
+            0,
+            Math.min(woundTotalSegs, Math.ceil(cutProgress * woundTotalSegs))
+          );
+          const revealedSliceSegs = Math.max(0, Math.min(segCount, Math.ceil(cutProgress * segCount)));
+          if (woundRibbon && !woundRibbon.isDisposed() && woundRibbon.subMeshes.length > 0) {
+            woundRibbon.subMeshes[0].indexCount = revealedWoundSegs * woundIdxPerSeg;
+          }
+          if (sliceRibbon && !sliceRibbon.isDisposed() && sliceRibbon.subMeshes.length > 0) {
+            sliceRibbon.subMeshes[0].indexCount = revealedSliceSegs * sliceIdxPerSeg;
+          }
 
           for (const bm of boneMarkers) {
             if (bm.stepIndex <= curStep && !bm.mesh.isDisposed()) {

@@ -22,6 +22,7 @@ export interface BuiltOrgansRig {
   materials: OrganMaterialSet;
   setSkeletonVisible: (visible: boolean) => void;
   isSkeletonVisible: () => boolean;
+  setXRayVisible: (visible: boolean) => void;
   setOrganDamageState: (organId: OrganId, level: OrganDamageLevel) => void;
   clearAllDamageHighlights: () => void;
   updateDamagePulse: (timeSec: number) => void;
@@ -1007,15 +1008,32 @@ export function buildFullBodyOrgansRig(scene: Scene): BuiltOrgansRig {
   appendixMesh.parent = organGroups.largeIntestine;
   registerMesh('largeIntestine', appendixMesh);
 
-  // --- Skeleton visibility & ballistic damage pulse ---
+  // --- Skeleton & X-Ray visibility ---
   let skeletonVisible = true;
-  const setSkeletonVisible = (visible: boolean) => {
-    skeletonVisible = visible;
-    for (const m of [...organMeshes.spine, ...organMeshes.ribcage]) {
-      // Hide from camera rendering while keeping isVisible=true so ballistic raycasting still respects bone density
-      m.layerMask = visible ? 0x0fffffff : 0;
+  let xrayVisible = false;
+
+  const syncOrganLayerMasks = () => {
+    for (const m of allOrganMeshes) {
+      if (m.isDisposed()) continue;
+      const isSkel = m.metadata?.isSkeleton === true;
+      // Hide from camera rendering while keeping isVisible=true so ballistic/stab/slash raycasting still hits organs
+      const showToCamera = xrayVisible && (!isSkel || skeletonVisible);
+      m.layerMask = showToCamera ? 0x0fffffff : 0;
     }
   };
+
+  const setSkeletonVisible = (visible: boolean) => {
+    skeletonVisible = visible;
+    syncOrganLayerMasks();
+  };
+
+  const setXRayVisible = (visible: boolean) => {
+    xrayVisible = visible;
+    syncOrganLayerMasks();
+  };
+
+  // Start hidden from camera until X-Ray is enabled so slim anime torsos never show organ clipping
+  syncOrganLayerMasks();
 
   const organMatMap: Record<OrganId, PBRMaterial[]> = {
     brain: [materials.brain],
@@ -1098,6 +1116,7 @@ export function buildFullBodyOrgansRig(scene: Scene): BuiltOrgansRig {
     materials,
     setSkeletonVisible,
     isSkeletonVisible: () => skeletonVisible,
+    setXRayVisible,
     setOrganDamageState,
     clearAllDamageHighlights,
     updateDamagePulse,

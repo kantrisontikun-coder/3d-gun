@@ -24,14 +24,17 @@ export const STAB_REPLAY_PHASES: MeleeReplayPhaseLabels = {
 
 export function createStabReplayPhases(
   isHiltStopped: boolean,
-  actualDepthCm: number
+  actualDepthCm: number,
+  withdrawInTimeline = false
 ): MeleeReplayPhaseLabels {
   return {
     phase1: STAB_REPLAY_PHASES.phase1,
     phase2: STAB_REPLAY_PHASES.phase2,
-    phase3: isHiltStopped
-      ? '3/3 สุดด้าม / ปักคา'
-      : `3/3 ปักคา (ลึก ${actualDepthCm.toFixed(1)} ซม.)`,
+    phase3: withdrawInTimeline
+      ? '3/3 ดึงอาวุธออก • เลือดออก ×2'
+      : isHiltStopped
+        ? '3/3 สุดด้าม / ปักคา'
+        : `3/3 ปักคา (ลึก ${actualDepthCm.toFixed(1)} ซม.)`,
   };
 }
 
@@ -56,15 +59,19 @@ export interface StabReplaySnapshot {
   /** Strictly clamped <= bladeLengthWorld so guard/ricasso z = 0 never passes entryPoint */
   readonly clampedEmbedDepthWorld: number;
   readonly approachPullbackWorld: number;
-  /** Normalized progress t in [0.25, 0.75] when blade tip reaches exit skin (> 1 if non-perforating) */
+  /** Normalized progress t in [0.25, penetrationEndT] when blade tip reaches exit skin (> 1 if non-perforating) */
   readonly exitProgress: number;
+  /** True when blade withdraws smoothly during [0.70, 1.00] and hides at t >= 0.99 */
+  withdrawInTimeline: boolean;
+  /** End of penetration phase: 0.70 for immediate/withdrawn replay, 0.75 for embedded replay */
+  penetrationEndT: number;
   readonly stainTarget: number;
   readonly maxDepthRatio: number;
   readonly latestEntryWound: Mesh | null;
   readonly latestExitWound: Mesh | null;
   latestBloodMeshes: readonly Mesh[];
   readonly severed: false;
-  readonly phases: MeleeReplayPhaseLabels;
+  phases: MeleeReplayPhaseLabels;
 }
 
 export interface SlashReplayBoneMarker {
@@ -92,6 +99,7 @@ export interface SlashReplaySnapshot {
   readonly stainContactRatio: number;
   readonly woundRibbon: Mesh | null;
   readonly woundIdxPerSeg: number;
+  readonly woundTotalSegs: number;
   readonly sliceRibbon: Mesh | null;
   readonly sliceIdxPerSeg: number;
   readonly totalSegs: number;
@@ -106,9 +114,10 @@ export type MeleeReplaySnapshot = StabReplaySnapshot | SlashReplaySnapshot;
 
 export function getMeleePhaseLabel(
   phases: MeleeReplayPhaseLabels,
-  progress01: number
+  progress01: number,
+  phase2EndT = 0.75
 ): string {
   if (progress01 < 0.25) return phases.phase1;
-  if (progress01 < 0.75) return phases.phase2;
+  if (progress01 < phase2EndT) return phases.phase2;
   return phases.phase3;
 }
