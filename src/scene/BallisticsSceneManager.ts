@@ -27,6 +27,7 @@ import { DismembermentController } from '../dismembermentEngine';
 import { CumulativeVitalsSimulator } from '../medical/vitalsSimulator';
 import { type MeleeAudioEngine, meleeAudioEngine } from '../meleeAudioEngine';
 import { OrganPhysicsController } from '../organPhysics';
+import { OrificeBleedingEngine } from '../orificeBleedingEngine';
 import { VisceralPhysicsEngine } from '../visceralPhysicsEngine';
 import type {
   AmmoTypeId,
@@ -173,6 +174,7 @@ export class BallisticsSceneManager {
   private slashController: SlashController | null = null;
   private dismembermentController: DismembermentController | null = null;
   private visceralPhysics: VisceralPhysicsEngine | null = null;
+  private orificeBleeding: OrificeBleedingEngine | null = null;
 
   private floorMat: PBRMaterial;
   private ringMat: PBRMaterial;
@@ -509,7 +511,7 @@ export class BallisticsSceneManager {
           }
         },
         onScrubberStateChanged: (state) => {
-          this.syncImpactProgress(state.progress);
+          this.syncImpactProgress(state.progress, state.playing, state.speed);
           if (this.simulatorMode === 'firearm') {
             this.callbacks.onScrubberChanged?.(state);
           }
@@ -526,6 +528,12 @@ export class BallisticsSceneManager {
         this.vitals.addRealtimeBloodLossMl(deltaMl);
         this.emitTimeLapseState();
       }
+    );
+    this.orificeBleeding = new OrificeBleedingEngine(this.scene, this.subjectRig);
+    this.orificeBleeding.bindCharacter(
+      this.character.meshes,
+      this.character.worldBounds,
+      this.activeCharacterId
     );
     this.livingAnatomy = new LivingAnatomyController(
       this.scene,
@@ -570,6 +578,7 @@ export class BallisticsSceneManager {
             hiltBruise: ev.result.hiltBruise,
             zOffsetSlot: ev.zOffsetSlot,
           });
+          this.orificeBleeding?.recordStabTrauma(ev.woundId, ev.result, ev.isEmbedded);
 
           // Organ soft-body shockwave impulse + physiological state flags for stab trauma
           const stabEnergy = Math.max(
@@ -657,6 +666,7 @@ export class BallisticsSceneManager {
           this.vitals.setStabEmbedded(woundId, isEmbedded);
           this.traumaRegistry.setWoundEmbedded(woundId, isEmbedded);
           this.bloodSystem?.setStabEmbedded(woundId, isEmbedded);
+          this.orificeBleeding?.setStabEmbedded(woundId, isEmbedded);
 
           // Apply subtle yank recoil to surrounding organs when an embedded blade is pulled out
           if (!isEmbedded) {
@@ -686,6 +696,7 @@ export class BallisticsSceneManager {
         },
         onReplayStateChanged: (state) => {
           this.visceralPhysics?.onScrub(state.progress, 'stab', state.playing);
+          this.orificeBleeding?.syncReplayProgress('stab', state.progress, state.playing, state.speed);
           if (this.simulatorMode === 'stab') {
             this.callbacks.onScrubberChanged?.(state);
           }
@@ -739,6 +750,7 @@ export class BallisticsSceneManager {
             arterialSpurtPoints: severResult.arterialSpurtPoints,
             zOffsetSlot: ev.zOffsetSlot,
           });
+          this.orificeBleeding?.recordDismemberment(severResult.zone);
 
           // Pause upward breathing drift & spring updates on hidden/severed upper organs immediately
           if (severResult.hiddenOrganMeshes.length > 0 || severResult.zone === 'torso_waist') {
@@ -816,6 +828,7 @@ export class BallisticsSceneManager {
               zOffsetSlot: ev.zOffsetSlot,
             });
           }
+          this.orificeBleeding?.recordSlashTrauma(ev.woundId, ev.result, Boolean(ev.severResult));
 
           // Organ soft-body impulse + physiological trauma flags on slash cut
           const midPt =
@@ -907,6 +920,7 @@ export class BallisticsSceneManager {
         },
         onReplayStateChanged: (state) => {
           this.visceralPhysics?.onScrub(state.progress, 'slash', state.playing);
+          this.orificeBleeding?.syncReplayProgress('slash', state.progress, state.playing, state.speed);
           if (this.simulatorMode === 'slash') {
             this.callbacks.onScrubberChanged?.(state);
           }
@@ -968,6 +982,11 @@ export class BallisticsSceneManager {
       this.organsRig
     );
     this.visceralPhysics?.setCharacterBounds(this.character.worldBounds);
+    this.orificeBleeding?.bindCharacter(
+      this.character.meshes,
+      this.character.worldBounds,
+      charId
+    );
 
     this.applyCalibration(this.calibration, false);
     this.callbacks.onXRayChanged?.(prevXRay.enabled, prevXRay.opacity);
@@ -1131,6 +1150,7 @@ export class BallisticsSceneManager {
       if (this.timeLapsePlaying && this.vitals.getTotalShots() > 0) {
         this.timeLapseMinutes = Math.min(30, this.timeLapseMinutes + dt * 5.0);
         this.bloodSystem?.setTimeLapseMinutes(this.timeLapseMinutes);
+        this.orificeBleeding?.setTimeLapseMinutes(this.timeLapseMinutes);
         this.livingAnatomy?.setTimeLapseMinutes(this.timeLapseMinutes);
         if (this.timeLapseMinutes >= 30) {
           this.timeLapsePlaying = false;
@@ -1146,6 +1166,7 @@ export class BallisticsSceneManager {
       this.weaponRig?.update(this.camera, dt, this.camera.target);
       this.ballistics?.update(dt, this.elapsedTotalSec);
       this.bloodSystem?.update(dt, liveVitals);
+      this.orificeBleeding?.update(dt, liveVitals);
       this.dismembermentController?.update(physDt);
 
       if (this.organPhysics) {
@@ -1253,6 +1274,10 @@ export class BallisticsSceneManager {
     return this.dismembermentController;
   }
 
+  getOrificeBleedingEngine(): OrificeBleedingEngine | null {
+    return this.orificeBleeding;
+  }
+
   // --- Weapon, Ammo & Distance ---
   setWeapon(weaponId: WeaponId): void {
     this.activeWeaponId = weaponId;
@@ -1321,6 +1346,7 @@ export class BallisticsSceneManager {
     // (Blood sites, back/forward spatter, GI/fracture marks & subject recoil wait until bullet actually hits u >= 0.35 / exits u >= 0.85!)
     this.vitals.recordShot(report);
     this.bloodSystem?.recordShotBlood(report);
+    this.orificeBleeding?.recordFirearmTrauma(report);
     this.livingAnatomy?.recordShotPathology(report);
     this.visceralPhysics?.handleFirearmShot(report);
 
@@ -1340,7 +1366,7 @@ export class BallisticsSceneManager {
     }
 
     this.pendingImpactRecoil = { report, dir: ray.direction.clone(), fired: false };
-    this.syncImpactProgress(0);
+    this.syncImpactProgress(0, true, this.ballistics?.getSlowMoSpeed());
     this.emitTimeLapseState();
     this.emitCumulativeTraumaReport(true);
 
@@ -1374,8 +1400,9 @@ export class BallisticsSceneManager {
     return report;
   }
 
-  private syncImpactProgress(u01: number): void {
+  private syncImpactProgress(u01: number, playing?: boolean, speed?: SlowMoSpeed): void {
     this.bloodSystem?.syncLatestShotProgress(u01);
+    this.orificeBleeding?.syncReplayProgress('firearm', u01, playing, speed);
     this.livingAnatomy?.syncLatestShotProgress(u01);
     this.visceralPhysics?.onScrub(u01, 'firearm', true);
     if (this.pendingImpactRecoil) {
@@ -1414,10 +1441,12 @@ export class BallisticsSceneManager {
   setTimeLapseMinutes(minutes: number): void {
     this.timeLapseMinutes = Math.max(0, Math.min(30, minutes));
     this.bloodSystem?.setTimeLapseMinutes(this.timeLapseMinutes);
+    this.orificeBleeding?.setTimeLapseMinutes(this.timeLapseMinutes);
     this.livingAnatomy?.setTimeLapseMinutes(this.timeLapseMinutes);
     // Immediately reflect blood pool growth, lung collapse, fluids & skin pallor even in static frames
     const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
     this.bloodSystem?.update(0.5, liveVitals);
+    this.orificeBleeding?.update(0.5, liveVitals, true);
     if (this.organPhysics) {
       this.syncOrganPhysicsState(liveVitals);
       this.organPhysics.update(0.016);
@@ -1438,6 +1467,7 @@ export class BallisticsSceneManager {
     if (playing && this.timeLapseMinutes >= 29.8) {
       this.timeLapseMinutes = 0;
       this.bloodSystem?.setTimeLapseMinutes(0);
+      this.orificeBleeding?.setTimeLapseMinutes(0);
       this.livingAnatomy?.setTimeLapseMinutes(0);
     }
     this.timeLapsePlaying = playing;
@@ -1493,6 +1523,7 @@ export class BallisticsSceneManager {
   setGraphicsQuality(mode: GraphicsQualityMode): void {
     this.graphicsQuality = mode;
     this.bloodSystem?.setGraphicsMode(mode);
+    this.orificeBleeding?.setGraphicsMode(mode);
     this.ballistics?.setGraphicsMode(mode);
     this.glowLayer.blurKernelSize = mode === 'smooth' ? 14 : 28;
     this.glowLayer.intensity = mode === 'smooth' ? 0.55 : 0.9;
@@ -1533,7 +1564,7 @@ export class BallisticsSceneManager {
       return;
     }
     this.ballistics?.setPlaybackProgress(u01);
-    this.syncImpactProgress(u01);
+    this.syncImpactProgress(u01, false, this.ballistics?.getSlowMoSpeed());
     this.ballistics?.updateScreenPins(this.camera, this.canvas);
   }
 
@@ -1634,6 +1665,7 @@ export class BallisticsSceneManager {
     this.dismembermentController?.reset();
     this.visceralPhysics?.reset();
     this.bloodSystem?.clearAll();
+    this.orificeBleeding?.reset();
     this.livingAnatomy?.reset();
     this.organPhysics?.reset();
     this.character?.setSkinPallor(0);
@@ -1704,6 +1736,7 @@ export class BallisticsSceneManager {
     this.character?.setXRayMode(enabled, opacity);
     this.dismembermentController?.syncStandingMaterialsFromOriginals();
     const st = this.getXRayState();
+    this.ballistics?.setXRayMode(st.enabled);
     this.organsRig?.setXRayVisible(st.enabled);
     this.livingAnatomy?.setXRayVisible(st.enabled);
     this.organPhysics?.setXRayVisible(st.enabled);
@@ -1884,6 +1917,8 @@ export class BallisticsSceneManager {
     this.visceralPhysics = null;
     this.bloodSystem?.dispose();
     this.bloodSystem = null;
+    this.orificeBleeding?.dispose();
+    this.orificeBleeding = null;
     this.character?.dispose();
     this.character = null;
     this.stabImpulseMap.clear();

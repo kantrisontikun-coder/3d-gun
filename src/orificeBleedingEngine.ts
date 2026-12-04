@@ -1,0 +1,2895 @@
+import {
+  AbstractMesh,
+  Color3,
+  DynamicTexture,
+  Matrix,
+  Mesh,
+  MeshBuilder,
+  PBRMaterial,
+  PickingInfo,
+  Quaternion,
+  Ray,
+  Scene,
+  TransformNode,
+  Vector3,
+  VertexBuffer,
+} from '@babylonjs/core';
+import type { SeverableZoneId } from './dismembermentEngine';
+import type { SlashSimulationResult } from './scene/slashEngine';
+import type { StabSimulationResult } from './scene/stabEngine';
+import type {
+  AnatomicalZoneId,
+  CharacterId,
+  GraphicsQualityMode,
+  OrganId,
+  ShotReport,
+  SimulatorMode,
+  SlowMoSpeed,
+  VitalsSnapshot,
+} from './types';
+
+// ============================================================================
+// Public Types & Clinical Metadata
+// ============================================================================
+
+export type FacialOrificeId =
+  | 'mouth_center'
+  | 'mouth_left'
+  | 'mouth_right'
+  | 'nostril_left'
+  | 'nostril_right'
+  | 'ear_left'
+  | 'ear_right'
+  | 'eye_left'
+  | 'eye_right';
+
+export type OrificeBloodKind = 'frothy' | 'arterial' | 'venous_gi' | 'coagulopathic';
+
+export type OrificeSyndromeId =
+  | 'hemoptysis'
+  | 'hematemesis'
+  | 'epistaxis'
+  | 'otorrhagia'
+  | 'hemolacria'
+  | 'atls_class4_coagulopathy';
+
+export interface OrificeSyndromeSummary {
+  readonly id: OrificeSyndromeId;
+  readonly labelEn: string;
+  readonly labelTh: string;
+  readonly bloodKind: OrificeBloodKind;
+  readonly severity01: number;
+  readonly orifices: readonly FacialOrificeId[];
+}
+
+export interface OrificeChannelState {
+  readonly id: FacialOrificeId;
+  readonly active: boolean;
+  readonly reveal01: number;
+  readonly intensity01: number;
+  readonly bloodKind: OrificeBloodKind;
+}
+
+export interface OrificeBleedingStateSnapshot {
+  readonly bound: boolean;
+  readonly headDetached: boolean;
+  readonly atlsClass4Active: boolean;
+  readonly atlsShockFactor: number;
+  readonly activeEventCount: number;
+  readonly syndromes: readonly OrificeSyndromeSummary[];
+  readonly channels: readonly OrificeChannelState[];
+}
+
+// ============================================================================
+// Constants & Tuning Parameters (1 scene unit = 1 m = 100 cm)
+// ============================================================================
+
+const ALL_ORIFICE_IDS: readonly FacialOrificeId[] = [
+  'mouth_center',
+  'mouth_left',
+  'mouth_right',
+  'nostril_left',
+  'nostril_right',
+  'ear_left',
+  'ear_right',
+  'eye_left',
+  'eye_right',
+];
+
+const MOUTH_ORIFICES: ReadonlySet<FacialOrificeId> = new Set([
+  'mouth_center',
+  'mouth_left',
+  'mouth_right',
+]);
+
+const GRAVITY_DOWN = new Vector3(0, -1, 0);
+
+/** Fine facial contour tracing parameters (sub-centimeter scale for nose/lips/eyelids/ears) */
+const FACE_SURFACE_LIFT = 0.0014; // 1.4 mm above skin prevents Z-fighting without visible gap
+const FACE_PROBE_OFFSET = 0.014; // 1.4 cm outward probe start
+const FACE_MAX_SNAP_DIST = 0.019; // 1.9 cm max jump so trails never teleport across nose/chin gaps
+const FACE_TRACE_STEP = 0.0042; // 4.2 mm step resolution for crisp cheek/lip/chin curves
+
+/** Slow-Mo time dilation multipliers for airborne droplets & pulsatile flow */
+const SLOW_MO_TIME_SCALE: Readonly<Record<SlowMoSpeed, number>> = {
+  normal: 1.0,
+  slow: 0.30,
+  ultra: 0.14,
+};
+
+/** Stab withdrawal surge timing (matches bloodSystem.ts / vitalsSimulator.ts) */
+const STAB_WITHDRAWAL_SURGE_SEC = 2.5;
+const MAX_LEDGER_EVENTS = 28;
+
+const BLOOD_KIND_PRIORITY: Readonly<Record<OrificeBloodKind, number>> = {
+  coagulopathic: 1,
+  venous_gi: 2,
+  arterial: 3,
+  frothy: 4,
+};
+
+const SYNDROME_LABELS: Readonly<
+  Record<OrificeSyndromeId, { readonly en: string; readonly th: string }>
+> = {
+  hemoptysis: {
+    en: 'Hemoptysis (Frothy Pulmonary Bleed)',
+    th: 'กระอักเลือดเป็นฟอง (Hemoptysis • ปอด/ทางเดินหายใจ)',
+  },
+  hematemesis: {
+    en: 'Hematemesis (Upper GI Bleed)',
+    th: 'อาเจียนเป็นเลือดคล้ำ (Hematemesis • ทางเดินอาหารส่วนต้น)',
+  },
+  epistaxis: {
+    en: 'Epistaxis (Nasal Hemorrhage)',
+    th: 'เลือดกำเดาไหล (Epistaxis)',
+  },
+  otorrhagia: {
+    en: 'Otorrhagia (Basilar Skull / Ear Bleed)',
+    th: 'เลือดออกหู (Otorrhagia • ฐานกะโหลกร้าว/แรงดันสมอง)',
+  },
+  hemolacria: {
+    en: 'Hemolacria (Orbital / Conjunctival Bleed)',
+    th: 'เลือดออกตา (Hemolacria • เบ้าตา/เยื่อบุตา)',
+  },
+  atls_class4_coagulopathy: {
+    en: 'ATLS Class IV Coagulopathic Orifice Oozing',
+    th: 'เลือดซึมจากทวารใบหน้า (ATLS Class IV • ภาวะช็อกรุนแรง/แข็งตัวผิดปกติ)',
+  },
+};
+
+// ============================================================================
+// Internal Data Structures
+// ============================================================================
+
+interface TracedFacePath {
+  readonly pointsWorld: Vector3[];
+  readonly normalsWorld: Vector3[];
+  readonly overhangWorld: Vector3 | null;
+  readonly overhangNormalWorld: Vector3 | null;
+}
+
+interface OrificeRibbonVisual {
+  readonly mesh: Mesh;
+  readonly segmentCount: number;
+  readonly indicesPerSeg: number;
+  readonly startProgress: number;
+  readonly endProgress: number;
+}
+
+interface OrificeAnchorRig {
+  readonly id: FacialOrificeId;
+  readonly root: TransformNode;
+  readonly anchorLocal: Vector3;
+  readonly normalLocal: Vector3;
+  readonly poolDisc: Mesh;
+  readonly poolMaxScale: number;
+  readonly frothDisc: Mesh | null;
+  readonly frothMaxScale: number;
+  readonly primaryRibbon: OrificeRibbonVisual | null;
+  readonly satelliteRibbon: OrificeRibbonVisual | null;
+  readonly overhangLocal: Vector3 | null;
+  readonly overhangTriggerProgress: number;
+  dripTimerSec: number;
+  lastAppliedReveal: number;
+  lastAppliedKind: OrificeBloodKind;
+  lastAppliedIntensity: number;
+}
+
+interface OrificeContribution {
+  readonly intensity: number; // 0..1
+  readonly bloodKind: OrificeBloodKind;
+}
+
+interface PendingOrificeBurst {
+  readonly orifices: readonly FacialOrificeId[];
+  readonly bloodKind: OrificeBloodKind;
+  readonly count: number;
+  readonly speedBase: number;
+  readonly spreadRad: number;
+  fired: boolean;
+}
+
+interface OrificeTraumaEvent {
+  readonly id: string;
+  readonly mode: SimulatorMode;
+  readonly appearAtU: number;
+  fullRevealU: number;
+  isLatestInMode: boolean;
+  isEmbedded: boolean;
+  withdrawalSurgeRemainingSec: number;
+  liveGrowthProgress: number; // 0..1 organic post-impact elongation
+  readonly contributions: Partial<Record<FacialOrificeId, OrificeContribution>>;
+  readonly syndromes: readonly OrificeSyndromeId[];
+  readonly pendingBurst: PendingOrificeBurst | null;
+}
+
+interface AirborneOrificeDroplet {
+  readonly mesh: Mesh;
+  readonly sourceEventId: string | null;
+  readonly velocity: Vector3;
+  age: number;
+  readonly lifetime: number;
+  readonly gravity: number;
+  readonly baseRadius: number;
+}
+
+interface ModeReplayState {
+  progress: number;
+  playing: boolean;
+  speed: SlowMoSpeed;
+}
+
+interface FaceAnchorSpec {
+  readonly id: FacialOrificeId;
+  readonly worldPos: Vector3;
+  readonly worldNormal: Vector3;
+  readonly baseWidthWorld: number;
+  readonly poolMaxScale: number;
+  readonly maxSteps: number;
+  readonly meanderBias: number;
+  readonly seed: number;
+  readonly buildSatellite: boolean;
+}
+
+// ============================================================================
+// Pure Utility Helpers
+// ============================================================================
+
+function clamp01(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function isFiniteVec(v: Vector3 | null | undefined): v is Vector3 {
+  return (
+    v !== null &&
+    v !== undefined &&
+    Number.isFinite(v.x) &&
+    Number.isFinite(v.y) &&
+    Number.isFinite(v.z)
+  );
+}
+
+/**
+ * Interleaves DOUBLESIDE ribbon triangle indices per longitudinal segment so
+ * `subMeshes[0].indexCount = revealedSegs * indicesPerSeg` smoothly reveals
+ * both front & back faces with zero per-frame raycasts or geometry rebuilds.
+ */
+function interleaveDoubleSideIndices(mesh: Mesh, segmentCount: number): number {
+  const raw = mesh.getIndices();
+  if (!raw || segmentCount <= 0) return 6;
+  const expected = segmentCount * 12;
+  if (raw.length === expected) {
+    const half = segmentCount * 6;
+    const out = new Uint32Array(expected);
+    for (let s = 0; s < segmentCount; s++) {
+      for (let k = 0; k < 6; k++) {
+        out[s * 12 + k] = raw[s * 6 + k];
+        out[s * 12 + 6 + k] = raw[half + s * 6 + k];
+      }
+    }
+    mesh.setIndices(out);
+    return 12;
+  }
+  return 6;
+}
+
+/**
+ * Cached 64x128 pure-white feathered ribbon alpha mask (<= 256x256).
+ * Pure-white RGB guarantees PBR albedoColor tinting never double-darkens blood.
+ */
+function createFacialStreakMaskTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture(
+    'tex_orifice_streak_mask',
+    { width: 64, height: 128 },
+    scene,
+    true
+  );
+  tex.hasAlpha = true;
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.clearRect(0, 0, 64, 128);
+
+  const gradX = ctx.createLinearGradient(0, 0, 64, 0);
+  gradX.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
+  gradX.addColorStop(0.18, 'rgba(255, 255, 255, 0.86)');
+  gradX.addColorStop(0.38, 'rgba(255, 255, 255, 1.0)');
+  gradX.addColorStop(0.62, 'rgba(255, 255, 255, 1.0)');
+  gradX.addColorStop(0.82, 'rgba(255, 255, 255, 0.86)');
+  gradX.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = gradX;
+  ctx.fillRect(0, 0, 64, 128);
+
+  ctx.globalCompositeOperation = 'destination-in';
+  const gradY = ctx.createLinearGradient(0, 0, 0, 128);
+  gradY.addColorStop(0.0, 'rgba(255, 255, 255, 0.65)');
+  gradY.addColorStop(0.05, 'rgba(255, 255, 255, 1.0)');
+  gradY.addColorStop(0.94, 'rgba(255, 255, 255, 1.0)');
+  gradY.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = gradY;
+  ctx.fillRect(0, 0, 64, 128);
+  ctx.globalCompositeOperation = 'source-over';
+
+  tex.update();
+  return tex;
+}
+
+/** Cached 64x64 soft-edged orifice meniscus/well alpha mask (<= 256x256) */
+function createOrificePoolTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('tex_orifice_pool_mask', { width: 64, height: 64 }, scene, true);
+  tex.hasAlpha = true;
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.clearRect(0, 0, 64, 64);
+
+  const g = ctx.createRadialGradient(32, 30, 3, 32, 32, 30);
+  g.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+  g.addColorStop(0.52, 'rgba(255, 255, 255, 0.92)');
+  g.addColorStop(0.82, 'rgba(255, 255, 255, 0.45)');
+  g.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(32, 32, 30, 0, Math.PI * 2);
+  ctx.fill();
+
+  tex.update();
+  return tex;
+}
+
+/**
+ * Cached 64x64 aerated pinkish-white micro-bubble froth texture (<= 256x256)
+ * used over the lips/mouth during pulmonary hemoptysis to distinguish frothy
+ * oxygenated airway blood from dark venous GI hematemesis.
+ */
+function createFrothyHemoptysisTexture(scene: Scene): DynamicTexture {
+  const tex = new DynamicTexture('tex_orifice_froth_foam', { width: 64, height: 64 }, scene, true);
+  tex.hasAlpha = true;
+  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
+  ctx.clearRect(0, 0, 64, 64);
+
+  const base = ctx.createRadialGradient(32, 32, 4, 32, 32, 28);
+  base.addColorStop(0.0, 'rgba(245, 170, 178, 0.72)');
+  base.addColorStop(0.65, 'rgba(232, 132, 142, 0.48)');
+  base.addColorStop(1.0, 'rgba(220, 110, 120, 0.0)');
+  ctx.fillStyle = base;
+  ctx.beginPath();
+  ctx.arc(32, 32, 28, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Aerated micro-bubbles
+  const bubbles: readonly [number, number, number][] = [
+    [24, 24, 4.2],
+    [38, 22, 3.6],
+    [32, 34, 4.8],
+    [20, 36, 3.0],
+    [43, 35, 3.4],
+    [29, 44, 2.8],
+    [37, 43, 2.5],
+    [28, 28, 2.2],
+    [41, 28, 2.0],
+    [22, 30, 2.1],
+    [34, 26, 2.4],
+    [16, 32, 2.0],
+    [47, 31, 1.8],
+  ];
+  for (const [bx, by, br] of bubbles) {
+    const bg = ctx.createRadialGradient(bx - br * 0.25, by - br * 0.25, 0.4, bx, by, br);
+    bg.addColorStop(0.0, 'rgba(255, 244, 246, 0.95)');
+    bg.addColorStop(0.6, 'rgba(255, 210, 216, 0.72)');
+    bg.addColorStop(1.0, 'rgba(230, 120, 132, 0.0)');
+    ctx.fillStyle = bg;
+    ctx.beginPath();
+    ctx.arc(bx, by, br, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  tex.update();
+  return tex;
+}
+
+function makeWetBloodRibbonMaterial(
+  name: string,
+  scene: Scene,
+  maskTex: DynamicTexture,
+  albedo: Color3,
+  emissive: Color3,
+  roughness: number
+): PBRMaterial {
+  const mat = new PBRMaterial(name, scene);
+  mat.albedoTexture = maskTex;
+  mat.useAlphaFromAlbedoTexture = true;
+  mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+  mat.albedoColor = albedo;
+  mat.emissiveColor = emissive;
+  mat.metallic = 0.0;
+  mat.roughness = roughness;
+  mat.clearCoat.isEnabled = true;
+  mat.clearCoat.intensity = 0.92;
+  mat.clearCoat.roughness = 0.07;
+  mat.backFaceCulling = false;
+  mat.twoSidedLighting = true;
+  mat.zOffset = -4.6;
+  return mat;
+}
+
+function makeWetBloodDropletMaterial(
+  name: string,
+  scene: Scene,
+  albedo: Color3,
+  emissive: Color3,
+  roughness: number
+): PBRMaterial {
+  const mat = new PBRMaterial(name, scene);
+  mat.albedoColor = albedo;
+  mat.emissiveColor = emissive;
+  mat.metallic = 0.0;
+  mat.roughness = roughness;
+  mat.clearCoat.isEnabled = true;
+  mat.clearCoat.intensity = 0.9;
+  mat.clearCoat.roughness = 0.08;
+  return mat;
+}
+
+function addOrificeContrib(
+  map: Partial<Record<FacialOrificeId, OrificeContribution>>,
+  id: FacialOrificeId,
+  intensity: number,
+  bloodKind: OrificeBloodKind
+): void {
+  const clamped = clamp01(intensity);
+  if (clamped <= 0.01) return;
+  const existing = map[id];
+  if (!existing) {
+    map[id] = { intensity: clamped, bloodKind };
+    return;
+  }
+  const nextIntensity = Math.min(1, Math.max(existing.intensity, clamped) + Math.min(existing.intensity, clamped) * 0.2);
+  const nextKind =
+    BLOOD_KIND_PRIORITY[bloodKind] > BLOOD_KIND_PRIORITY[existing.bloodKind] && clamped >= existing.intensity * 0.65
+      ? bloodKind
+      : existing.bloodKind;
+  map[id] = { intensity: nextIntensity, bloodKind: nextKind };
+}
+
+function isExcludedFacialSubMesh(mesh: AbstractMesh): boolean {
+  const matName = ((mesh.metadata?.materialName as string | undefined) ?? mesh.material?.name ?? '').toLowerCase();
+  const nodeName = mesh.name.toLowerCase();
+  const combined = `${matName} ${nodeName}`;
+  return (
+    combined.includes('eye') ||
+    combined.includes('lash') ||
+    combined.includes('brow') ||
+    combined.includes('mouthin') ||
+    combined.includes('mouthtooth') ||
+    combined.includes('noseline') ||
+    combined.includes('facial') ||
+    combined.includes('hair') ||
+    combined.includes('cloth') ||
+    combined.includes('glass') ||
+    combined.includes('star') ||
+    combined.includes('bag') ||
+    combined.includes('belt') ||
+    combined.includes('shoe') ||
+    combined.includes('glove') ||
+    combined.includes('pants') ||
+    matName === 'material'
+  );
+}
+
+// ============================================================================
+// Standalone Slow-Mo-Synchronized Facial Orifice Bleeding Engine
+// ============================================================================
+
+/**
+ * Standalone, Slow-Mo-Synchronized 3D Facial Orifice Bleeding Engine.
+ *
+ * Models clinically accurate facial orifice hemorrhage across all 4 trauma pathways:
+ *  1. Firearm (`ShotReport`): Ballistic cavitation, basilar skull fracture otorrhagia/epistaxis/hemolacria,
+ *     pulmonary frothy hemoptysis, upper-GI hematemesis — synced to exact projectile organ-hit progress `u`.
+ *  2. Stab (`StabSimulationResult`): Penetrating airway/lung/GI/cranial/neck orifice bleeding with
+ *     Tamponade (1.0x embedded) vs Withdrawal Surge (1.8x + fresh gush) & Slow-Mo scrub sync.
+ *  3. Slash (`SlashSimulationResult` + `SeverableZoneId`): Deep cervical/thoracic/abdominal/facial
+ *     incised & chop hemorrhage + automatic head-detachment guard on `neck_head` / `torso_waist` severing.
+ *  4. ATLS Shock Class IV (`VitalsSnapshot.atlsClass === 4`): Reversible Trauma-Induced Coagulopathy
+ *     (TIC/DIC) & terminal agonal mucosal oozing from mouth corners, nostrils, and conjunctivae.
+ *
+ * Mobile WebGL & Performance Safety:
+ *  - Fixed 9-orifice visual rig pre-traced ONCE on `bindCharacter()` -> ZERO per-frame raycasts,
+ *    ZERO ribbon Z-fighting across unlimited cumulative wounds, ZERO extra `ParticleSystem` instances.
+ *  - Cached procedural textures <= 64x128 NEVER disposed on `reset()`.
+ *  - All meshes marked `isPickable = false` and `metadata = { isBloodVisual: true, isOrificeBloodVisual: true }`.
+ */
+export class OrificeBleedingEngine {
+  private readonly scene: Scene;
+  private readonly bodyRoot: TransformNode;
+  private readonly worldRoot: TransformNode;
+
+  // Cached procedural textures (created once, <= 64x128, NEVER disposed on reset)
+  private readonly streakMaskTex: DynamicTexture;
+  private readonly poolMaskTex: DynamicTexture;
+  private readonly frothTex: DynamicTexture;
+
+  // Shared PBR wet-blood materials (created once, NEVER disposed on reset)
+  private readonly matStreakFrothy: PBRMaterial;
+  private readonly matStreakArterial: PBRMaterial;
+  private readonly matStreakVenousGi: PBRMaterial;
+  private readonly matStreakCoagulopathic: PBRMaterial;
+
+  private readonly matPoolFrothy: PBRMaterial;
+  private readonly matPoolArterial: PBRMaterial;
+  private readonly matPoolVenousGi: PBRMaterial;
+  private readonly matPoolCoagulopathic: PBRMaterial;
+  private readonly matFrothOverlay: PBRMaterial;
+
+  private readonly matDropFrothy: PBRMaterial;
+  private readonly matDropArterial: PBRMaterial;
+  private readonly matDropVenousGi: PBRMaterial;
+  private readonly matDropCoagulopathic: PBRMaterial;
+
+  // Character-bound 9-orifice visual rigs (rebuilt cleanly only on bindCharacter / character swap)
+  private readonly orificeRigs = new Map<FacialOrificeId, OrificeAnchorRig>();
+  private readonly facialTraceMeshes = new Set<AbstractMesh>();
+  private characterBounds: { min: Vector3; max: Vector3; size: Vector3 } | null = null;
+  private bound = false;
+
+  // Event ledger & airborne droplets
+  private readonly events: OrificeTraumaEvent[] = [];
+  private readonly droplets: AirborneOrificeDroplet[] = [];
+  private eventSeq = 0;
+
+  // Replay & physiological state
+  private activeReplayMode: SimulatorMode = 'firearm';
+  private readonly modeReplayState: Record<SimulatorMode, ModeReplayState> = {
+    firearm: { progress: 1, playing: false, speed: 'slow' },
+    stab: { progress: 1, playing: false, speed: 'ultra' },
+    slash: { progress: 1, playing: false, speed: 'ultra' },
+  };
+  private timeLapseMinutes = 0;
+  private graphicsMode: GraphicsQualityMode = 'high';
+  private headDetached = false;
+  private currentShockFactor = 0;
+  private atlsClass4Active = false;
+  private pulseClockSec = 0;
+
+  // Scratch vectors (zero per-frame heap allocations in update loop)
+  private readonly scratchWorldPos = Vector3.Zero();
+  private readonly scratchWorldNorm = Vector3.Zero();
+  private readonly scratchDir = Vector3.Zero();
+  private readonly scratchU = Vector3.Zero();
+  private readonly scratchV = Vector3.Zero();
+  private readonly scratchRefUp = new Vector3(0, 1, 0);
+  private readonly scratchRefRight = new Vector3(1, 0, 0);
+
+  // Cached latest per-orifice evaluation for O(1) snapshot inspection
+  private readonly channelReveal = new Map<FacialOrificeId, number>();
+  private readonly channelIntensity = new Map<FacialOrificeId, number>();
+  private readonly channelKind = new Map<FacialOrificeId, OrificeBloodKind>();
+
+  constructor(scene: Scene, subjectRig: TransformNode) {
+    this.scene = scene;
+
+    // Body-attached facial blood follows subjectRig kinetic impact recoil & shudder seamlessly
+    this.bodyRoot = new TransformNode('orifice_bleeding_body_root', scene);
+    this.bodyRoot.parent = subjectRig;
+
+    // World-space falling chin drips & frothy cough droplets stay anchored in world space
+    this.worldRoot = new TransformNode('orifice_bleeding_world_root', scene);
+
+    this.streakMaskTex = createFacialStreakMaskTexture(scene);
+    this.poolMaskTex = createOrificePoolTexture(scene);
+    this.frothTex = createFrothyHemoptysisTexture(scene);
+
+    // 1. Bright aerated frothy pulmonary hemoptysis (#CC1826)
+    this.matStreakFrothy = makeWetBloodRibbonMaterial(
+      'mat_orifice_streak_frothy',
+      scene,
+      this.streakMaskTex,
+      new Color3(0.80, 0.10, 0.15),
+      new Color3(0.22, 0.024, 0.032),
+      0.13
+    );
+    this.matPoolFrothy = makeWetBloodRibbonMaterial(
+      'mat_orifice_pool_frothy',
+      scene,
+      this.poolMaskTex,
+      new Color3(0.80, 0.10, 0.15),
+      new Color3(0.22, 0.024, 0.032),
+      0.13
+    );
+    this.matPoolFrothy.zOffset = -4.9;
+
+    // 2. Bright-deep arterial cranial/maxillofacial crimson (#B20E19)
+    this.matStreakArterial = makeWetBloodRibbonMaterial(
+      'mat_orifice_streak_arterial',
+      scene,
+      this.streakMaskTex,
+      new Color3(0.70, 0.055, 0.095),
+      new Color3(0.18, 0.012, 0.018),
+      0.14
+    );
+    this.matPoolArterial = makeWetBloodRibbonMaterial(
+      'mat_orifice_pool_arterial',
+      scene,
+      this.poolMaskTex,
+      new Color3(0.70, 0.055, 0.095),
+      new Color3(0.18, 0.012, 0.018),
+      0.14
+    );
+    this.matPoolArterial.zOffset = -4.9;
+
+    // 3. Dark viscous upper-GI hematemesis burgundy-crimson (#5E060D)
+    this.matStreakVenousGi = makeWetBloodRibbonMaterial(
+      'mat_orifice_streak_venous_gi',
+      scene,
+      this.streakMaskTex,
+      new Color3(0.37, 0.024, 0.050),
+      new Color3(0.11, 0.006, 0.012),
+      0.17
+    );
+    this.matPoolVenousGi = makeWetBloodRibbonMaterial(
+      'mat_orifice_pool_venous_gi',
+      scene,
+      this.poolMaskTex,
+      new Color3(0.37, 0.024, 0.050),
+      new Color3(0.11, 0.006, 0.012),
+      0.17
+    );
+    this.matPoolVenousGi.zOffset = -4.9;
+
+    // 4. ATLS Class IV coagulopathic dark sluggish crimson ooze (#4E080F)
+    this.matStreakCoagulopathic = makeWetBloodRibbonMaterial(
+      'mat_orifice_streak_coag',
+      scene,
+      this.streakMaskTex,
+      new Color3(0.42, 0.032, 0.056),
+      new Color3(0.13, 0.008, 0.014),
+      0.19
+    );
+    this.matPoolCoagulopathic = makeWetBloodRibbonMaterial(
+      'mat_orifice_pool_coag',
+      scene,
+      this.poolMaskTex,
+      new Color3(0.42, 0.032, 0.056),
+      new Color3(0.13, 0.008, 0.014),
+      0.19
+    );
+    this.matPoolCoagulopathic.zOffset = -4.9;
+
+    // 5. Frothy hemoptysis oral micro-bubble foam overlay
+    this.matFrothOverlay = new PBRMaterial('mat_orifice_froth_overlay', scene);
+    this.matFrothOverlay.albedoTexture = this.frothTex;
+    this.matFrothOverlay.useAlphaFromAlbedoTexture = true;
+    this.matFrothOverlay.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    this.matFrothOverlay.albedoColor = new Color3(0.98, 0.72, 0.76);
+    this.matFrothOverlay.emissiveColor = new Color3(0.24, 0.06, 0.08);
+    this.matFrothOverlay.metallic = 0.0;
+    this.matFrothOverlay.roughness = 0.22;
+    this.matFrothOverlay.clearCoat.isEnabled = true;
+    this.matFrothOverlay.clearCoat.intensity = 0.75;
+    this.matFrothOverlay.backFaceCulling = false;
+    this.matFrothOverlay.zOffset = -5.4;
+
+    // 6. Droplet sphere materials
+    this.matDropFrothy = makeWetBloodDropletMaterial(
+      'mat_orifice_drop_frothy',
+      scene,
+      new Color3(0.84, 0.14, 0.19),
+      new Color3(0.24, 0.032, 0.042),
+      0.14
+    );
+    this.matDropArterial = makeWetBloodDropletMaterial(
+      'mat_orifice_drop_arterial',
+      scene,
+      new Color3(0.72, 0.06, 0.10),
+      new Color3(0.18, 0.012, 0.018),
+      0.14
+    );
+    this.matDropVenousGi = makeWetBloodDropletMaterial(
+      'mat_orifice_drop_venous_gi',
+      scene,
+      new Color3(0.40, 0.025, 0.052),
+      new Color3(0.12, 0.007, 0.012),
+      0.17
+    );
+    this.matDropCoagulopathic = makeWetBloodDropletMaterial(
+      'mat_orifice_drop_coag',
+      scene,
+      new Color3(0.45, 0.034, 0.058),
+      new Color3(0.13, 0.008, 0.014),
+      0.18
+    );
+
+    for (const id of ALL_ORIFICE_IDS) {
+      this.channelReveal.set(id, 0);
+      this.channelIntensity.set(id, 0);
+      this.channelKind.set(id, 'arterial');
+    }
+  }
+
+  // ==========================================================================
+  // Character Binding & Sub-Millimeter Facial Landmark Detection
+  // ==========================================================================
+
+  /**
+   * Discovers all 9 facial orifice anchors on the active character model, snaps
+   * them flush to the 3D face mesh via one-time raycasts, and pre-computes
+   * surface-hugging cheek/philtrum/chin/neck trickle ribbons (ZERO per-frame raycasts).
+   */
+  bindCharacter(
+    meshes: readonly AbstractMesh[],
+    worldBounds: { min: Vector3; max: Vector3; size: Vector3 },
+    _characterId?: CharacterId
+  ): void {
+    this.disposeOrificeRigs();
+    this.facialTraceMeshes.clear();
+    this.characterBounds = {
+      min: worldBounds.min.clone(),
+      max: worldBounds.max.clone(),
+      size: worldBounds.size.clone(),
+    };
+
+    // Helper: on shared-VertexBuffer MMD GLBs (e.g. lynae.glb), getBoundingInfo().boundingBox
+    // spans the entire 1.62m body for every primitive. Compute true per-primitive indexed world bounds
+    // when a face/eye/nose/mouth mesh's raw AABB height exceeds 0.36m.
+    const boundsCache = new Map<AbstractMesh, { min: Vector3; max: Vector3 }>();
+    const getPrimitiveBounds = (m: AbstractMesh): { min: Vector3; max: Vector3 } => {
+      const cached = boundsCache.get(m);
+      if (cached) return cached;
+      const bb = m.getBoundingInfo().boundingBox;
+      const rawH = bb.maximumWorld.y - bb.minimumWorld.y;
+      if (rawH <= 0.36) {
+        const res = { min: bb.minimumWorld.clone(), max: bb.maximumWorld.clone() };
+        boundsCache.set(m, res);
+        return res;
+      }
+      const positions = m.getVerticesData(VertexBuffer.PositionKind);
+      const indices = m.getIndices();
+      if (positions && indices && indices.length > 0) {
+        const worldMat = m.getWorldMatrix();
+        const mn = new Vector3(Infinity, Infinity, Infinity);
+        const mx = new Vector3(-Infinity, -Infinity, -Infinity);
+        const tmpLocal = Vector3.Zero();
+        const tmpWorld = Vector3.Zero();
+        const maxVertIdx = Math.floor(positions.length / 3);
+        for (let i = 0; i < indices.length; i++) {
+          const vi = indices[i];
+          if (vi < 0 || vi >= maxVertIdx) continue;
+          const base = vi * 3;
+          tmpLocal.set(positions[base], positions[base + 1], positions[base + 2]);
+          Vector3.TransformCoordinatesToRef(tmpLocal, worldMat, tmpWorld);
+          if (tmpWorld.x < mn.x) mn.x = tmpWorld.x;
+          if (tmpWorld.y < mn.y) mn.y = tmpWorld.y;
+          if (tmpWorld.z < mn.z) mn.z = tmpWorld.z;
+          if (tmpWorld.x > mx.x) mx.x = tmpWorld.x;
+          if (tmpWorld.y > mx.y) mx.y = tmpWorld.y;
+          if (tmpWorld.z > mx.z) mx.z = tmpWorld.z;
+        }
+        if (Number.isFinite(mn.x) && Number.isFinite(mx.x)) {
+          const res = { min: mn, max: mx };
+          boundsCache.set(m, res);
+          return res;
+        }
+      }
+      const fallback = { min: bb.minimumWorld.clone(), max: bb.maximumWorld.clone() };
+      boundsCache.set(m, fallback);
+      return fallback;
+    };
+
+    // 1. Identify outer facial + upper-body skin meshes (strictly excluding eyes/lashes/mouth-interior/hair/cloth)
+    let primaryFaceMesh: AbstractMesh | null = null;
+    let bestFaceScore = -1;
+
+    const eyeMeshes: AbstractMesh[] = [];
+    const noseMeshes: AbstractMesh[] = [];
+    const mouthMeshes: AbstractMesh[] = [];
+
+    for (const m of meshes) {
+      if (m.isDisposed() || m.getTotalVertices() <= 0) continue;
+      m.computeWorldMatrix(true);
+      m.refreshBoundingInfo(false, false);
+
+      const meta = (m.metadata && typeof m.metadata === 'object' ? m.metadata : {}) as {
+        category?: string;
+        surfaceType?: string;
+        isCharacterBody?: boolean;
+        materialName?: string;
+      };
+      const matLow = (meta.materialName ?? m.material?.name ?? '').toLowerCase();
+
+      if (matLow.includes('eye') && !matLow.includes('brow') && !matLow.includes('lash')) {
+        eyeMeshes.push(m);
+      } else if (matLow.includes('noseline') || matLow.includes('nose')) {
+        noseMeshes.push(m);
+      } else if (matLow.includes('mouthtooth') || matLow.includes('mouthin') || matLow.includes('mouth')) {
+        mouthMeshes.push(m);
+      }
+
+      if (meta.isCharacterBody && !isExcludedFacialSubMesh(m)) {
+        const isFaceCandidate =
+          meta.category === 'face' || matLow === 'face' || matLow.includes('face_nevus');
+        const pb = isFaceCandidate
+          ? getPrimitiveBounds(m)
+          : {
+              min: m.getBoundingInfo().boundingBox.minimumWorld,
+              max: m.getBoundingInfo().boundingBox.maximumWorld,
+            };
+        const size = pb.max.subtract(pb.min);
+        const vol = Math.max(0, size.x) * Math.max(0, size.y) * Math.max(0, size.z);
+
+        // Candidate for primary face skin mesh (e.g. Face_Nevus on char1, Face on lynae)
+        if (isFaceCandidate && size.y <= 0.36) {
+          const score = vol * 10000 + (m.getIndices()?.length ?? m.getTotalVertices()) * 0.002;
+          if (score > bestFaceScore) {
+            bestFaceScore = score;
+            primaryFaceMesh = m;
+          }
+          // Skip tiny inner-face patch meshes (< 6cm wide) from contour tracing
+          if (size.x >= 0.06 && size.y >= 0.06) {
+            this.facialTraceMeshes.add(m);
+          }
+        } else if (meta.surfaceType === 'skin' || pb.max.y >= worldBounds.max.y * 0.72) {
+          this.facialTraceMeshes.add(m);
+        }
+      }
+    }
+
+    if (primaryFaceMesh) {
+      this.facialTraceMeshes.add(primaryFaceMesh);
+    }
+
+    // 2. Measure face bounding box (with anatomical fallback if model lacks dedicated face mesh)
+    let faceMin: Vector3;
+    let faceMax: Vector3;
+    if (primaryFaceMesh) {
+      const pb = getPrimitiveBounds(primaryFaceMesh);
+      faceMin = pb.min.clone();
+      faceMax = pb.max.clone();
+    } else {
+      const h = Math.max(1.2, worldBounds.size.y);
+      const cx = (worldBounds.min.x + worldBounds.max.x) * 0.5;
+      const cz = (worldBounds.min.z + worldBounds.max.z) * 0.5;
+      faceMin = new Vector3(cx - 0.078, worldBounds.max.y - h * 0.145, cz - 0.04);
+      faceMax = new Vector3(cx + 0.078, worldBounds.max.y - h * 0.055, cz + 0.05);
+    }
+
+    const faceW = Math.max(0.11, faceMax.x - faceMin.x);
+    const faceH = Math.max(0.11, faceMax.y - faceMin.y);
+    const faceD = Math.max(0.06, faceMax.z - faceMin.z);
+    const faceCenterX = (faceMin.x + faceMax.x) * 0.5;
+    const faceFrontZ = faceMax.z;
+
+    // 3. Detect exact nose tip via frontal midline raycast sweep (+Z -> -Z)
+    let noseTipY = faceMin.y + faceH * 0.345;
+    let noseTipZ = faceFrontZ;
+
+    if (noseMeshes.length > 0) {
+      let nMinY = Infinity;
+      let nMaxY = -Infinity;
+      let nMaxZ = -Infinity;
+      for (const nm of noseMeshes) {
+        const pb = getPrimitiveBounds(nm);
+        if (pb.max.y - pb.min.y > 0.12) continue;
+        nMinY = Math.min(nMinY, pb.min.y);
+        nMaxY = Math.max(nMaxY, pb.max.y);
+        nMaxZ = Math.max(nMaxZ, pb.max.z);
+      }
+      if (Number.isFinite(nMinY) && Number.isFinite(nMaxY)) {
+        noseTipY = (nMinY + nMaxY) * 0.5;
+        noseTipZ = nMaxZ;
+      }
+    } else if (primaryFaceMesh) {
+      const sweepStartY = faceMin.y + faceH * 0.16;
+      const sweepEndY = faceMin.y + faceH * 0.50;
+      const samples = 24;
+      let bestZ = -Infinity;
+      let bestY = noseTipY;
+      for (let i = 0; i <= samples; i++) {
+        const sy = sweepStartY + (i / samples) * (sweepEndY - sweepStartY);
+        const hit = this.pickFaceMeshSurface(
+          new Vector3(faceCenterX, sy, faceFrontZ + 0.05),
+          new Vector3(0, 0, -1),
+          0.14,
+          primaryFaceMesh
+        );
+        if (hit && hit.point.z > bestZ) {
+          bestZ = hit.point.z;
+          bestY = hit.point.y;
+        }
+      }
+      if (Number.isFinite(bestZ)) {
+        noseTipY = bestY;
+        noseTipZ = bestZ;
+      }
+    }
+
+    // 4. Detect exact eye lower-lid Y & horizontal offset from eye sub-meshes when available
+    let eyeBottomY = faceMin.y + faceH * 0.435;
+    let eyeOffsetX = faceW * 0.155;
+    if (eyeMeshes.length > 0) {
+      let eMinY = Infinity;
+      let eMaxX = 0;
+      for (const em of eyeMeshes) {
+        const pb = getPrimitiveBounds(em);
+        if (pb.max.y - pb.min.y > 0.12) continue;
+        eMinY = Math.min(eMinY, pb.min.y);
+        eMaxX = Math.max(eMaxX, Math.abs(pb.max.x - faceCenterX), Math.abs(pb.min.x - faceCenterX));
+      }
+      if (Number.isFinite(eMinY) && eMinY > faceMin.y && eMinY < faceMax.y) {
+        eyeBottomY = eMinY - 0.0016;
+      }
+      if (eMaxX > 0.015 && eMaxX < faceW * 0.45) {
+        // Place hemolacria tear origin at inner-to-mid lower lid margin where tears overflow
+        eyeOffsetX = eMaxX * 0.56;
+      }
+    }
+
+    // 5. Detect exact mouth opening Y & corner half-width from mouth sub-meshes when available
+    let mouthY = Math.max(faceMin.y + faceH * 0.15, noseTipY - faceH * 0.155);
+    let mouthCornerX = faceW * 0.092;
+    if (mouthMeshes.length > 0) {
+      let mMinY = Infinity;
+      let mMaxY = -Infinity;
+      let mHalfX = 0;
+      for (const mm of mouthMeshes) {
+        const pb = getPrimitiveBounds(mm);
+        const w = pb.max.x - pb.min.x;
+        // Prefer teeth/lips width over deep inner-cavity width
+        if (w > 0.008 && w < 0.045) {
+          mMinY = Math.min(mMinY, pb.min.y);
+          mMaxY = Math.max(mMaxY, pb.max.y);
+          mHalfX = Math.max(mHalfX, w * 0.5);
+        }
+      }
+      if (Number.isFinite(mMinY) && Number.isFinite(mMaxY)) {
+        const candY = (mMinY + mMaxY) * 0.5 - 0.0015;
+        if (candY > faceMin.y + faceH * 0.10 && candY < noseTipY - faceH * 0.08) {
+          mouthY = candY;
+        }
+      }
+      if (mHalfX >= 0.008 && mHalfX <= 0.024) {
+        mouthCornerX = Math.max(0.011, Math.min(0.017, mHalfX * 0.92));
+      }
+    }
+
+    const nostrilY = Math.max(mouthY + faceH * 0.06, noseTipY - faceH * 0.058);
+    const nostrilOffsetX = Math.max(0.0055, Math.min(0.0085, faceW * 0.044));
+
+    const earY = Math.min(faceMax.y - faceH * 0.22, noseTipY + faceH * 0.06);
+    const earCandidateZs = [
+      faceMin.z + faceD * 0.24,
+      faceMin.z + faceD * 0.34,
+      faceMin.z + faceD * 0.44,
+    ];
+
+    // 6. Snap every orifice anchor onto the actual 3D face mesh surface
+    // Note Babylon left-handed space: +Z = front, +X = anatomical right, -X = anatomical left
+    const snapFront = (
+      x: number,
+      y: number,
+      fallbackZ: number,
+      fallbackNormal: Vector3
+    ): { pos: Vector3; norm: Vector3 } => {
+      const hit = this.pickFaceMeshSurface(
+        new Vector3(x, y, faceFrontZ + 0.055),
+        new Vector3(0, 0, -1),
+        0.16,
+        primaryFaceMesh
+      );
+      if (hit) {
+        return { pos: hit.point, norm: hit.normal };
+      }
+      return {
+        pos: new Vector3(x, y, fallbackZ),
+        norm: fallbackNormal.clone().normalize(),
+      };
+    };
+
+    const snapEar = (sideSign: 1 | -1): { pos: Vector3; norm: Vector3 } => {
+      let bestHit: { point: Vector3; normal: Vector3 } | null = null;
+      let bestAbsX = -1;
+      for (const ez of earCandidateZs) {
+        const origin = new Vector3(faceCenterX + sideSign * (faceW * 0.5 + 0.045), earY, ez);
+        const dir = new Vector3(-sideSign, 0, 0);
+        const hit = this.pickFaceMeshSurface(origin, dir, faceW * 0.55, primaryFaceMesh);
+        if (hit && Math.abs(hit.point.x - faceCenterX) > bestAbsX) {
+          bestAbsX = Math.abs(hit.point.x - faceCenterX);
+          bestHit = hit;
+        }
+      }
+      if (bestHit) {
+        return { pos: bestHit.point, norm: bestHit.normal };
+      }
+      return {
+        pos: new Vector3(faceCenterX + sideSign * (faceW * 0.44), earY, earCandidateZs[1]),
+        norm: new Vector3(sideSign * 0.92, -0.05, 0.38).normalize(),
+      };
+    };
+
+    const mouthCenterSnap = snapFront(faceCenterX, mouthY, noseTipZ - 0.015, new Vector3(0, -0.08, 1));
+    const mouthLeftSnap = snapFront(
+      faceCenterX - mouthCornerX,
+      mouthY + 0.001,
+      noseTipZ - 0.018,
+      new Vector3(-0.22, -0.06, 0.97)
+    );
+    const mouthRightSnap = snapFront(
+      faceCenterX + mouthCornerX,
+      mouthY + 0.001,
+      noseTipZ - 0.018,
+      new Vector3(0.22, -0.06, 0.97)
+    );
+    const nostrilLeftSnap = snapFront(
+      faceCenterX - nostrilOffsetX,
+      nostrilY,
+      noseTipZ - 0.008,
+      new Vector3(-0.18, -0.22, 0.96)
+    );
+    const nostrilRightSnap = snapFront(
+      faceCenterX + nostrilOffsetX,
+      nostrilY,
+      noseTipZ - 0.008,
+      new Vector3(0.18, -0.22, 0.96)
+    );
+    const eyeLeftSnap = snapFront(
+      faceCenterX - eyeOffsetX,
+      eyeBottomY,
+      noseTipZ - 0.022,
+      new Vector3(-0.28, -0.05, 0.96)
+    );
+    const eyeRightSnap = snapFront(
+      faceCenterX + eyeOffsetX,
+      eyeBottomY,
+      noseTipZ - 0.022,
+      new Vector3(0.28, -0.05, 0.96)
+    );
+    const earLeftSnap = snapEar(-1);
+    const earRightSnap = snapEar(1);
+
+    const anchorSpecs: readonly FaceAnchorSpec[] = [
+      {
+        id: 'mouth_center',
+        worldPos: mouthCenterSnap.pos,
+        worldNormal: mouthCenterSnap.norm,
+        baseWidthWorld: 0.0068,
+        poolMaxScale: 0.0155,
+        maxSteps: 34,
+        meanderBias: 0.0,
+        seed: 1.31,
+        buildSatellite: true,
+      },
+      {
+        id: 'mouth_left',
+        worldPos: mouthLeftSnap.pos,
+        worldNormal: mouthLeftSnap.norm,
+        baseWidthWorld: 0.0046,
+        poolMaxScale: 0.0095,
+        maxSteps: 30,
+        meanderBias: -0.045,
+        seed: 2.74,
+        buildSatellite: false,
+      },
+      {
+        id: 'mouth_right',
+        worldPos: mouthRightSnap.pos,
+        worldNormal: mouthRightSnap.norm,
+        baseWidthWorld: 0.0046,
+        poolMaxScale: 0.0095,
+        maxSteps: 30,
+        meanderBias: 0.045,
+        seed: 3.92,
+        buildSatellite: false,
+      },
+      {
+        id: 'nostril_left',
+        worldPos: nostrilLeftSnap.pos,
+        worldNormal: nostrilLeftSnap.norm,
+        baseWidthWorld: 0.0038,
+        poolMaxScale: 0.0072,
+        maxSteps: 26,
+        meanderBias: -0.03,
+        seed: 5.18,
+        buildSatellite: false,
+      },
+      {
+        id: 'nostril_right',
+        worldPos: nostrilRightSnap.pos,
+        worldNormal: nostrilRightSnap.norm,
+        baseWidthWorld: 0.0038,
+        poolMaxScale: 0.0072,
+        maxSteps: 26,
+        meanderBias: 0.03,
+        seed: 6.45,
+        buildSatellite: false,
+      },
+      {
+        id: 'ear_left',
+        worldPos: earLeftSnap.pos,
+        worldNormal: earLeftSnap.norm,
+        baseWidthWorld: 0.0048,
+        poolMaxScale: 0.0092,
+        maxSteps: 32,
+        meanderBias: 0.02,
+        seed: 8.12,
+        buildSatellite: true,
+      },
+      {
+        id: 'ear_right',
+        worldPos: earRightSnap.pos,
+        worldNormal: earRightSnap.norm,
+        baseWidthWorld: 0.0048,
+        poolMaxScale: 0.0092,
+        maxSteps: 32,
+        meanderBias: -0.02,
+        seed: 9.63,
+        buildSatellite: true,
+      },
+      {
+        id: 'eye_left',
+        worldPos: eyeLeftSnap.pos,
+        worldNormal: eyeLeftSnap.norm,
+        baseWidthWorld: 0.0030,
+        poolMaxScale: 0.0068,
+        maxSteps: 24,
+        meanderBias: -0.025,
+        seed: 11.27,
+        buildSatellite: false,
+      },
+      {
+        id: 'eye_right',
+        worldPos: eyeRightSnap.pos,
+        worldNormal: eyeRightSnap.norm,
+        baseWidthWorld: 0.0030,
+        poolMaxScale: 0.0068,
+        maxSteps: 24,
+        meanderBias: 0.025,
+        seed: 12.84,
+        buildSatellite: false,
+      },
+    ];
+
+    this.bodyRoot.computeWorldMatrix(true);
+    const invBodyWorld = Matrix.Invert(this.bodyRoot.getWorldMatrix());
+
+    for (const spec of anchorSpecs) {
+      const rig = this.buildOrificeRig(spec, invBodyWorld);
+      this.orificeRigs.set(spec.id, rig);
+    }
+
+    this.bound = true;
+    this.recomputeAllOrificeVisuals(true);
+  }
+
+  private pickFaceMeshSurface(
+    origin: Vector3,
+    dir: Vector3,
+    length: number,
+    preferredFaceMesh: AbstractMesh | null
+  ): { point: Vector3; normal: Vector3 } | null {
+    const ray = new Ray(origin, dir, length);
+    const pred = (m: AbstractMesh): boolean => {
+      if (preferredFaceMesh && m === preferredFaceMesh) return true;
+      return this.facialTraceMeshes.has(m);
+    };
+    const hits = this.scene.multiPickWithRay(ray, pred) ?? [];
+    let best: PickingInfo | null = null;
+    let bestDist = Infinity;
+    for (const h of hits) {
+      if (!h || !h.hit || !h.pickedMesh || !isFiniteVec(h.pickedPoint)) continue;
+      if (preferredFaceMesh && best?.pickedMesh === preferredFaceMesh && h.pickedMesh !== preferredFaceMesh) {
+        continue;
+      }
+      const isBetterPreferred =
+        preferredFaceMesh !== null &&
+        h.pickedMesh === preferredFaceMesh &&
+        best?.pickedMesh !== preferredFaceMesh;
+      if (isBetterPreferred || h.distance < bestDist) {
+        bestDist = h.distance;
+        best = h;
+      }
+    }
+    if (!best || !isFiniteVec(best.pickedPoint)) return null;
+    let norm = best.getNormal(true);
+    if (!isFiniteVec(norm) || norm.lengthSquared() < 1e-6) {
+      norm = dir.scale(-1);
+    } else {
+      norm = norm.normalize();
+      if (Vector3.Dot(norm, dir) > 0) {
+        norm.scaleInPlace(-1);
+      }
+    }
+    return { point: best.pickedPoint.clone(), normal: norm };
+  }
+
+  private pickNearestFacialTracePoint(
+    probeOrigin: Vector3,
+    rayDir: Vector3,
+    rayLen: number,
+    predict: Vector3,
+    prevY: number
+  ): { point: Vector3; normal: Vector3 | null } | null {
+    const ray = new Ray(probeOrigin, rayDir, rayLen);
+    const hits = this.scene.multiPickWithRay(ray, (m) => this.facialTraceMeshes.has(m)) ?? [];
+    let bestHit: PickingInfo | null = null;
+    let bestDist = Infinity;
+    for (const h of hits) {
+      if (!h || !h.hit || !h.pickedMesh || !isFiniteVec(h.pickedPoint)) continue;
+      if (h.pickedPoint.y > prevY + 0.002) continue;
+      const dist = Vector3.Distance(h.pickedPoint, predict);
+      if (dist > FACE_MAX_SNAP_DIST) continue;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestHit = h;
+      }
+    }
+    if (!bestHit || !isFiniteVec(bestHit.pickedPoint)) return null;
+    const rawNorm = bestHit.getNormal(true);
+    const validNorm =
+      isFiniteVec(rawNorm) && rawNorm.lengthSquared() > 1e-6 ? rawNorm.normalize() : null;
+    return { point: bestHit.pickedPoint.clone(), normal: validNorm };
+  }
+
+  /**
+   * Pre-computes a fine-resolution (4.2 mm/step) surface-hugging facial contour
+   * blood trail from an orifice down the philtrum/lips/cheeks/chin/jawline.
+   * Runs ONCE during `bindCharacter()` — zero per-frame raycasts.
+   */
+  private traceFacialContourPath(
+    startWorldPos: Vector3,
+    startWorldNormal: Vector3,
+    maxSteps: number,
+    seed: number,
+    meanderBias: number,
+    extraLift = 0
+  ): TracedFacePath {
+    const startNorm = startWorldNormal.clone().normalize();
+    const lift = FACE_SURFACE_LIFT + extraLift;
+    const pointsWorld: Vector3[] = [startWorldPos.add(startNorm.scale(lift))];
+    const normalsWorld: Vector3[] = [startNorm.clone()];
+
+    let p = startWorldPos.clone();
+    let normal = startNorm.clone();
+    let overhangWorld: Vector3 | null = null;
+    let overhangNormalWorld: Vector3 | null = null;
+
+    // Stop cleanly near collarbones so facial trails never cross down onto torso clothing
+    const floorStopY = this.characterBounds
+      ? this.characterBounds.min.y + this.characterBounds.size.y * 0.72
+      : 1.18;
+
+    for (let step = 1; step <= maxSteps; step++) {
+      if (p.y <= floorStopY) break;
+
+      const gDotN = Vector3.Dot(GRAVITY_DOWN, normal);
+      const tangentDown = GRAVITY_DOWN.subtract(normal.scale(gDotN));
+      if (gDotN > 0.78 || tangentDown.lengthSquared() < 0.04) {
+        overhangWorld = p.add(normal.scale(lift));
+        overhangNormalWorld = normal.clone();
+        break;
+      }
+      tangentDown.normalize();
+
+      const sideRaw = Vector3.Cross(normal, tangentDown);
+      const moveDir = tangentDown.clone();
+      if (sideRaw.lengthSquared() > 1e-6) {
+        sideRaw.normalize();
+        const organic =
+          meanderBias +
+          Math.sin(step * 0.62 + seed * 2.71) * 0.055 +
+          Math.cos(step * 1.18 + seed * 1.63) * 0.025;
+        moveDir.addInPlace(sideRaw.scale(organic)).normalize();
+      }
+
+      const predict = p.add(moveDir.scale(FACE_TRACE_STEP));
+      const probeOrigin = predict.add(normal.scale(FACE_PROBE_OFFSET));
+      const inwardDir = normal.scale(-1);
+
+      let hit = this.pickNearestFacialTracePoint(
+        probeOrigin,
+        inwardDir,
+        FACE_PROBE_OFFSET + FACE_MAX_SNAP_DIST,
+        predict,
+        p.y
+      );
+
+      // Gentle inward-to-head-center fallback for curved jawlines, chins & lateral necks
+      if (!hit) {
+        const headAxis = new Vector3(0, probeOrigin.y, -0.006);
+        const axisDir = headAxis.subtract(probeOrigin);
+        if (axisDir.lengthSquared() > 1e-6) {
+          axisDir.normalize();
+          hit = this.pickNearestFacialTracePoint(
+            probeOrigin,
+            axisDir,
+            FACE_PROBE_OFFSET + FACE_MAX_SNAP_DIST + 0.008,
+            predict,
+            p.y
+          );
+        }
+      }
+
+      if (!hit) {
+        overhangWorld = p.add(normal.scale(lift));
+        overhangNormalWorld = normal.clone();
+        break;
+      }
+
+      let nextNorm = hit.normal ?? normal.clone();
+      if (Vector3.Dot(nextNorm, normal) < 0) {
+        nextNorm = nextNorm.scale(-1);
+      }
+      if (Vector3.Dot(nextNorm, normal) < 0.05) {
+        // Sharp chin/jawline fold -> clean gravity overhang drop-off point!
+        overhangWorld = p.add(normal.scale(lift));
+        overhangNormalWorld = normal.clone();
+        break;
+      }
+
+      const smoothed = normal.scale(0.28).add(nextNorm.scale(0.72));
+      if (smoothed.lengthSquared() > 1e-6) smoothed.normalize();
+      else smoothed.copyFrom(normal);
+
+      const lifted = hit.point.add(smoothed.scale(lift));
+      if (Vector3.Distance(lifted, pointsWorld[pointsWorld.length - 1]) < 0.001) {
+        break;
+      }
+
+      pointsWorld.push(lifted);
+      normalsWorld.push(smoothed);
+      p = hit.point;
+      normal = smoothed;
+    }
+
+    // Fallback straight-down 3-point micro-trail if facial mesh lacked geometry under the anchor
+    if (pointsWorld.length < 2) {
+      const down = GRAVITY_DOWN.subtract(startNorm.scale(Vector3.Dot(GRAVITY_DOWN, startNorm)));
+      if (down.lengthSquared() > 1e-4) down.normalize();
+      else down.set(0, -1, 0);
+      for (let i = 1; i <= 4; i++) {
+        pointsWorld.push(pointsWorld[0].add(down.scale(i * 0.006)));
+        normalsWorld.push(startNorm.clone());
+      }
+    }
+
+    return { pointsWorld, normalsWorld, overhangWorld, overhangNormalWorld };
+  }
+
+  private buildFacialRibbon(opts: {
+    name: string;
+    path: TracedFacePath;
+    invBodyWorld: Matrix;
+    parent: TransformNode;
+    baseWidthWorld: number;
+    seed: number;
+    startProgress: number;
+    endProgress: number;
+  }): OrificeRibbonVisual | null {
+    const n = opts.path.pointsWorld.length;
+    if (n < 2) return null;
+
+    const localPts: Vector3[] = [];
+    const localNorms: Vector3[] = [];
+    for (let i = 0; i < n; i++) {
+      localPts.push(Vector3.TransformCoordinates(opts.path.pointsWorld[i], opts.invBodyWorld));
+      const ln = Vector3.TransformNormal(opts.path.normalsWorld[i], opts.invBodyWorld);
+      localNorms.push(ln.lengthSquared() > 1e-6 ? ln.normalize() : new Vector3(0, 0, 1));
+    }
+
+    const leftPath: Vector3[] = [];
+    const rightPath: Vector3[] = [];
+
+    for (let i = 0; i < n; i++) {
+      const u = i / (n - 1);
+      const prev = localPts[Math.max(0, i - 1)];
+      const next = localPts[Math.min(n - 1, i + 1)];
+      const flowDir = next.subtract(prev);
+      if (flowDir.lengthSquared() < 1e-8) flowDir.set(0, -1, 0);
+      else flowDir.normalize();
+
+      let side = Vector3.Cross(localNorms[i], flowDir);
+      if (side.lengthSquared() < 1e-6) {
+        side = Vector3.Cross(
+          Math.abs(Vector3.Dot(flowDir, Vector3.Right())) > 0.9 ? Vector3.Forward() : Vector3.Right(),
+          flowDir
+        );
+      }
+      side.normalize();
+
+      // Wider pooled meniscus at orifice -> natural organic taper -> glossy teardrop bead tip
+      const crownBoost = u < 0.16 ? 1.0 + 0.52 * Math.pow(1 - u / 0.16, 1.4) : 1.0;
+      const bodyTaper = 0.92 - 0.36 * Math.pow(u, 0.78);
+      const ripple = 1.0 + 0.12 * Math.sin(u * 16.0 + opts.seed * 3.9);
+      let tipProfile = 1.0;
+      if (u > 0.86) {
+        const tipT = (u - 0.86) / 0.14;
+        tipProfile =
+          tipT < 0.55
+            ? 1.0 + 0.34 * Math.sin((tipT / 0.55) * Math.PI)
+            : Math.max(0.2, 1.0 - ((tipT - 0.55) / 0.45) * 0.8);
+      }
+
+      const halfWidth = Math.max(
+        0.00085,
+        opts.baseWidthWorld * 0.5 * crownBoost * bodyTaper * ripple * tipProfile
+      );
+
+      leftPath.push(localPts[i].add(side.scale(halfWidth)));
+      rightPath.push(localPts[i].subtract(side.scale(halfWidth)));
+    }
+
+    const ribbon = MeshBuilder.CreateRibbon(
+      opts.name,
+      {
+        pathArray: [leftPath, rightPath],
+        sideOrientation: Mesh.DOUBLESIDE,
+      },
+      this.scene
+    );
+    const segmentCount = n - 1;
+    const indicesPerSeg = interleaveDoubleSideIndices(ribbon, segmentCount);
+    ribbon.material = this.matStreakArterial;
+    ribbon.isPickable = false;
+    ribbon.isVisible = false;
+    ribbon.metadata = { isBloodVisual: true, isOrificeBloodVisual: true };
+    ribbon.parent = opts.parent;
+    ribbon.renderingGroupId = 0;
+
+    if (ribbon.subMeshes.length > 0) {
+      ribbon.subMeshes[0].indexCount = 0;
+    }
+
+    return {
+      mesh: ribbon,
+      segmentCount,
+      indicesPerSeg,
+      startProgress: opts.startProgress,
+      endProgress: opts.endProgress,
+    };
+  }
+
+  private buildOrificeRig(spec: FaceAnchorSpec, invBodyWorld: Matrix): OrificeAnchorRig {
+    const root = new TransformNode(`orifice_rig_${spec.id}`, this.scene);
+    root.parent = this.bodyRoot;
+
+    const anchorWorldLifted = spec.worldPos.add(spec.worldNormal.scale(FACE_SURFACE_LIFT + 0.0004));
+    const anchorLocal = Vector3.TransformCoordinates(anchorWorldLifted, invBodyWorld);
+    const nLocalRaw = Vector3.TransformNormal(spec.worldNormal, invBodyWorld);
+    const normalLocal = nLocalRaw.lengthSquared() > 1e-6 ? nLocalRaw.normalize() : new Vector3(0, 0, 1);
+
+    let upTangent = GRAVITY_DOWN.scale(-1).subtract(
+      normalLocal.scale(Vector3.Dot(GRAVITY_DOWN.scale(-1), normalLocal))
+    );
+    if (upTangent.lengthSquared() < 1e-4) upTangent = new Vector3(0, 0, 1);
+    else upTangent.normalize();
+    const alignedQuat = Quaternion.FromLookDirectionRH(normalLocal, upTangent);
+
+    // 1. Orifice opening well / meniscus disc
+    const poolDisc = MeshBuilder.CreateDisc(
+      `orifice_pool_${spec.id}`,
+      { radius: 0.5, tessellation: 14 },
+      this.scene
+    );
+    poolDisc.material = this.matPoolArterial;
+    poolDisc.isPickable = false;
+    poolDisc.isVisible = false;
+    poolDisc.metadata = { isBloodVisual: true, isOrificeBloodVisual: true };
+    poolDisc.parent = root;
+    poolDisc.position.copyFrom(anchorLocal);
+    poolDisc.rotationQuaternion = alignedQuat.clone();
+    poolDisc.scaling.set(0.001, 0.001, 1);
+    poolDisc.renderingGroupId = 0;
+
+    // 2. Frothy hemoptysis foam overlay disc (for oral orifices)
+    let frothDisc: Mesh | null = null;
+    const frothMaxScale = spec.poolMaxScale * 1.18;
+    if (MOUTH_ORIFICES.has(spec.id)) {
+      frothDisc = MeshBuilder.CreateDisc(
+        `orifice_froth_${spec.id}`,
+        { radius: 0.5, tessellation: 14 },
+        this.scene
+      );
+      frothDisc.material = this.matFrothOverlay;
+      frothDisc.isPickable = false;
+      frothDisc.isVisible = false;
+      frothDisc.metadata = { isBloodVisual: true, isOrificeBloodVisual: true };
+      frothDisc.parent = root;
+      frothDisc.position.copyFrom(anchorLocal.add(normalLocal.scale(0.00055)));
+      frothDisc.rotationQuaternion = alignedQuat.clone();
+      frothDisc.scaling.set(0.001, 0.001, 1);
+      frothDisc.renderingGroupId = 0;
+    }
+
+    // 3. Primary pre-traced surface-hugging facial blood ribbon
+    const primaryPath = this.traceFacialContourPath(
+      spec.worldPos,
+      spec.worldNormal,
+      spec.maxSteps,
+      spec.seed,
+      spec.meanderBias,
+      0
+    );
+    const primaryRibbon = this.buildFacialRibbon({
+      name: `orifice_ribbon_primary_${spec.id}`,
+      path: primaryPath,
+      invBodyWorld,
+      parent: root,
+      baseWidthWorld: spec.baseWidthWorld,
+      seed: spec.seed,
+      startProgress: 0.08,
+      endProgress: 1.0,
+    });
+
+    // 4. Optional fine satellite trickle (mouth_center, ear_left, ear_right) for multi-stream realism
+    let satelliteRibbon: OrificeRibbonVisual | null = null;
+    if (spec.buildSatellite) {
+      const sideSign = spec.id === 'ear_left' ? 1 : -1;
+      const gDotN = Vector3.Dot(GRAVITY_DOWN, spec.worldNormal);
+      const downTan = GRAVITY_DOWN.subtract(spec.worldNormal.scale(gDotN));
+      const sideAxis =
+        downTan.lengthSquared() > 1e-4
+          ? Vector3.Cross(spec.worldNormal, downTan.normalize())
+          : Vector3.Right();
+      if (sideAxis.lengthSquared() > 1e-6) {
+        sideAxis.normalize();
+        const satPredict = spec.worldPos.add(sideAxis.scale(sideSign * 0.0048));
+        const satProbe = satPredict.add(spec.worldNormal.scale(FACE_PROBE_OFFSET));
+        const satHit = this.pickNearestFacialTracePoint(
+          satProbe,
+          spec.worldNormal.scale(-1),
+          FACE_PROBE_OFFSET + FACE_MAX_SNAP_DIST,
+          satPredict,
+          spec.worldPos.y + 0.006
+        );
+        if (satHit) {
+          const satNorm =
+            satHit.normal && Vector3.Dot(satHit.normal, spec.worldNormal) > 0
+              ? satHit.normal
+              : spec.worldNormal;
+          const satPath = this.traceFacialContourPath(
+            satHit.point,
+            satNorm,
+            Math.round(spec.maxSteps * 0.68),
+            spec.seed + 7.4,
+            spec.meanderBias + sideSign * 0.05,
+            0.00018
+          );
+          satelliteRibbon = this.buildFacialRibbon({
+            name: `orifice_ribbon_sat_${spec.id}`,
+            path: satPath,
+            invBodyWorld,
+            parent: root,
+            baseWidthWorld: spec.baseWidthWorld * 0.64,
+            seed: spec.seed + 7.4,
+            startProgress: 0.28,
+            endProgress: 0.96,
+          });
+        }
+      }
+    }
+
+    const overhangLocal = primaryPath.overhangWorld
+      ? Vector3.TransformCoordinates(primaryPath.overhangWorld, invBodyWorld)
+      : null;
+
+    return {
+      id: spec.id,
+      root,
+      anchorLocal,
+      normalLocal,
+      poolDisc,
+      poolMaxScale: spec.poolMaxScale,
+      frothDisc,
+      frothMaxScale,
+      primaryRibbon,
+      satelliteRibbon,
+      overhangLocal,
+      overhangTriggerProgress: 0.78,
+      dripTimerSec: 0,
+      lastAppliedReveal: -1,
+      lastAppliedKind: 'arterial',
+      lastAppliedIntensity: -1,
+    };
+  }
+
+  // ==========================================================================
+  // Trauma Recording: Firearm, Stab, Slash & Dismemberment
+  // ==========================================================================
+
+  private finalizePreviousEventsInMode(mode: SimulatorMode): void {
+    for (let i = 0; i < this.events.length; i++) {
+      const ev = this.events[i];
+      if (ev.mode === mode && ev.isLatestInMode) {
+        ev.isLatestInMode = false;
+        if (ev.pendingBurst) ev.pendingBurst.fired = true;
+      }
+    }
+  }
+
+  private pushTraumaEvent(event: OrificeTraumaEvent): void {
+    this.events.push(event);
+    while (this.events.length > MAX_LEDGER_EVENTS) {
+      this.events.shift();
+    }
+  }
+
+  /**
+   * Records a Firearm impact and derives physiologically accurate facial orifice
+   * hemorrhage synchronized to exact projectile penetration progress `u ∈ [0, 1]`.
+   */
+  recordFirearmTrauma(report: ShotReport): void {
+    this.finalizePreviousEventsInMode('firearm');
+    this.activeReplayMode = 'firearm';
+    this.modeReplayState.firearm.progress = 0;
+
+    const contributions: Partial<Record<FacialOrificeId, OrificeContribution>> = {};
+    const syndromeSet = new Set<OrificeSyndromeId>();
+
+    // Energy & weapon severity scaling
+    const energyFactor = Math.max(
+      0.7,
+      Math.min(
+        1.5,
+        (report.weapon.category === 'rifle'
+          ? 1.25
+          : report.weapon.category === 'shotgun'
+            ? 1.22
+            : 0.96) * (report.weapon.bleedingMult ?? 1.0)
+      )
+    );
+
+    // Side bias from primary hit (+X = anatomical right, -X = anatomical left)
+    const hitX = report.primaryHitWorldPos?.x ?? 0;
+    const rightBias = hitX > 0.015 ? 1.15 : hitX < -0.015 ? 0.82 : 1.0;
+    const leftBias = hitX < -0.015 ? 1.15 : hitX > 0.015 ? 0.82 : 1.0;
+
+    // Collect organ impacts by severity tier
+    const organTier = new Map<OrganId, number>();
+    const setTier = (id: OrganId, tier: number) => {
+      organTier.set(id, Math.max(organTier.get(id) ?? 0, tier));
+    };
+    for (const id of report.directOrgans) setTier(id, 1.0);
+    for (const id of report.fragmentOrgans) setTier(id, 0.72);
+    for (const id of report.shockwaveOrgans) setTier(id, 0.44);
+
+    const zones = new Set<AnatomicalZoneId>(report.zonesHit);
+
+    // Track earliest relevant organ normalizedDepth for exact Slow-Mo sync
+    let earliestNormDepth = 1.0;
+    const trackOrganDepth = (targetId: OrganId) => {
+      for (const step of report.organPathSteps) {
+        if (step.organId === targetId) {
+          earliestNormDepth = Math.min(earliestNormDepth, clamp01(step.normalizedDepth));
+        }
+      }
+    };
+
+    // 1. Brain / Basilar Skull / ICP Blast -> Otorrhagia, Epistaxis, Hemolacria, Oral Bleed
+    const brainSev = organTier.get('brain') ?? 0;
+    if (brainSev > 0) {
+      trackOrganDepth('brain');
+      const isDirect = brainSev >= 0.7;
+      const bKind: OrificeBloodKind = isDirect ? 'arterial' : 'venous_gi';
+      const base = Math.min(1, brainSev * energyFactor);
+      addOrificeContrib(contributions, 'ear_left', base * 0.95 * leftBias, bKind);
+      addOrificeContrib(contributions, 'ear_right', base * 0.95 * rightBias, bKind);
+      addOrificeContrib(contributions, 'nostril_left', base * 0.92 * leftBias, bKind);
+      addOrificeContrib(contributions, 'nostril_right', base * 0.92 * rightBias, bKind);
+      addOrificeContrib(contributions, 'mouth_center', base * 0.82, bKind);
+      addOrificeContrib(contributions, 'mouth_left', base * 0.76 * leftBias, bKind);
+      addOrificeContrib(contributions, 'mouth_right', base * 0.76 * rightBias, bKind);
+      if (isDirect || energyFactor >= 1.1) {
+        addOrificeContrib(contributions, 'eye_left', base * 0.78 * leftBias, 'arterial');
+        addOrificeContrib(contributions, 'eye_right', base * 0.78 * rightBias, 'arterial');
+        syndromeSet.add('hemolacria');
+      }
+      syndromeSet.add('otorrhagia');
+      syndromeSet.add('epistaxis');
+    }
+
+    // 2. Direct Head/Face Zone Hit (maxillofacial / nasal / orbital / temporal)
+    if (zones.has('head_face')) {
+      earliestNormDepth = Math.min(earliestNormDepth, 0.08);
+      const base = Math.min(1, 0.74 * energyFactor);
+      addOrificeContrib(contributions, 'nostril_left', base * 0.90 * leftBias, 'arterial');
+      addOrificeContrib(contributions, 'nostril_right', base * 0.90 * rightBias, 'arterial');
+      addOrificeContrib(contributions, 'mouth_center', base * 0.85, 'arterial');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.72 * leftBias, 'arterial');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.72 * rightBias, 'arterial');
+      addOrificeContrib(contributions, 'ear_left', base * 0.52 * leftBias, 'arterial');
+      addOrificeContrib(contributions, 'ear_right', base * 0.52 * rightBias, 'arterial');
+      if (energyFactor >= 1.05 || Math.abs(hitX) <= 0.048) {
+        addOrificeContrib(contributions, 'eye_left', base * 0.58 * leftBias, 'arterial');
+        addOrificeContrib(contributions, 'eye_right', base * 0.58 * rightBias, 'arterial');
+        syndromeSet.add('hemolacria');
+      }
+      syndromeSet.add('epistaxis');
+      syndromeSet.add('otorrhagia');
+    }
+
+    // 3. Lungs -> Frothy Pulmonary Hemoptysis (+ retrograde nasal overflow on severe hits)
+    const lungSev = organTier.get('lungs') ?? 0;
+    if (lungSev > 0) {
+      trackOrganDepth('lungs');
+      const base = Math.min(1, lungSev * energyFactor);
+      addOrificeContrib(contributions, 'mouth_center', base * 0.96, 'frothy');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.84 * leftBias, 'frothy');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.84 * rightBias, 'frothy');
+      if (lungSev >= 0.7) {
+        addOrificeContrib(contributions, 'nostril_left', base * 0.52, 'frothy');
+        addOrificeContrib(contributions, 'nostril_right', base * 0.52, 'frothy');
+        syndromeSet.add('epistaxis');
+      }
+      syndromeSet.add('hemoptysis');
+    }
+
+    // 4. Neck (Trachea / Larynx / Pharynx / Carotid) -> Severe Airway Hemoptysis + Nasal Bleed
+    if (zones.has('neck')) {
+      earliestNormDepth = Math.min(earliestNormDepth, 0.12);
+      const base = Math.min(1, 0.86 * energyFactor);
+      addOrificeContrib(contributions, 'mouth_center', base * 0.94, 'frothy');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.84 * leftBias, 'frothy');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.84 * rightBias, 'frothy');
+      addOrificeContrib(contributions, 'nostril_left', base * 0.46, 'arterial');
+      addOrificeContrib(contributions, 'nostril_right', base * 0.46, 'arterial');
+      syndromeSet.add('hemoptysis');
+      syndromeSet.add('epistaxis');
+    }
+
+    // 5. Heart / Aorta -> Acute Pulmonary Congestion / Massive Hemoptysis
+    const cardiacSev = Math.max(organTier.get('heart') ?? 0, organTier.get('aorta') ?? 0);
+    if (cardiacSev >= 0.6) {
+      if (organTier.has('heart')) trackOrganDepth('heart');
+      if (organTier.has('aorta')) trackOrganDepth('aorta');
+      const base = Math.min(1, cardiacSev * energyFactor);
+      addOrificeContrib(contributions, 'mouth_center', base * 0.88, 'frothy');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.80, 'frothy');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.80, 'frothy');
+      addOrificeContrib(contributions, 'nostril_left', base * 0.44, 'arterial');
+      addOrificeContrib(contributions, 'nostril_right', base * 0.44, 'arterial');
+      syndromeSet.add('hemoptysis');
+    }
+
+    // 6. Upper GI (Esophagus / Stomach / Duodenum) -> Dark Venous Hematemesis
+    const giSev = Math.max(
+      organTier.get('esophagus') ?? 0,
+      organTier.get('stomach') ?? 0,
+      organTier.get('duodenum') ?? 0
+    );
+    if (giSev > 0) {
+      if (organTier.has('esophagus')) trackOrganDepth('esophagus');
+      if (organTier.has('stomach')) trackOrganDepth('stomach');
+      if (organTier.has('duodenum')) trackOrganDepth('duodenum');
+      const base = Math.min(1, giSev * energyFactor);
+      addOrificeContrib(contributions, 'mouth_center', base * 0.88, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.78, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.78, 'venous_gi');
+      syndromeSet.add('hematemesis');
+    }
+
+    // 7. Severe Hepatic / Splenic / Ribcage Contusion secondary trickle
+    const hepaticSev = Math.max(organTier.get('liver') ?? 0, organTier.get('spleen') ?? 0);
+    if (hepaticSev >= 0.7 && giSev === 0) {
+      if (organTier.has('liver')) trackOrganDepth('liver');
+      if (organTier.has('spleen')) trackOrganDepth('spleen');
+      const base = Math.min(0.62, hepaticSev * 0.52 * energyFactor);
+      addOrificeContrib(contributions, 'mouth_left', base * leftBias, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_right', base * rightBias, 'venous_gi');
+      syndromeSet.add('hematemesis');
+    }
+    const ribSev = organTier.get('ribcage') ?? 0;
+    if (ribSev >= 0.7 && lungSev === 0 && energyFactor >= 1.05) {
+      trackOrganDepth('ribcage');
+      const sideOrifice: FacialOrificeId = hitX >= 0 ? 'mouth_right' : 'mouth_left';
+      addOrificeContrib(contributions, sideOrifice, 0.36, 'frothy');
+      syndromeSet.add('hemoptysis');
+    }
+
+    if (Object.keys(contributions).length === 0) {
+      // No direct facial-orifice-triggering organ hit on this shot (ATLS Class IV may still trigger later)
+      this.recomputeAllOrificeVisuals(false);
+      return;
+    }
+
+    // Map exact organ normalizedDepth onto Firearm Slow-Mo penetration phase [0.35, 0.77]
+    const depthOffset = earliestNormDepth <= 0.99 ? earliestNormDepth * 0.38 : 0.05;
+    const appearAtU = Math.max(0.35, Math.min(0.74, 0.35 + depthOffset));
+
+    const pendingBurst = this.buildPendingBurst(contributions, energyFactor);
+    const id = `firearm_orifice_${report.shotNumber}_${++this.eventSeq}`;
+    this.pushTraumaEvent({
+      id,
+      mode: 'firearm',
+      appearAtU,
+      fullRevealU: 0.85,
+      isLatestInMode: true,
+      isEmbedded: false,
+      withdrawalSurgeRemainingSec: 0,
+      liveGrowthProgress: 0.24,
+      contributions,
+      syndromes: Array.from(syndromeSet),
+      pendingBurst,
+    });
+
+    this.recomputeAllOrificeVisuals(false);
+  }
+
+  /**
+   * Records a penetrating Stab wound with Tamponade awareness and Slow-Mo timeline sync.
+   */
+  recordStabTrauma(woundId: string, result: StabSimulationResult, isEmbedded: boolean): void {
+    this.finalizePreviousEventsInMode('stab');
+    this.activeReplayMode = 'stab';
+    this.modeReplayState.stab.progress = 1;
+    this.modeReplayState.stab.playing = false;
+
+    const contributions: Partial<Record<FacialOrificeId, OrificeContribution>> = {};
+    const syndromeSet = new Set<OrificeSyndromeId>();
+
+    const depthFactor = Math.max(0.55, Math.min(1.45, result.actualDepthCm / 10));
+    const perfBoost = result.isPerforating ? 1.22 : 1.0;
+    const severityScale = Math.min(1.45, depthFactor * perfBoost);
+
+    const hitX = result.entryPoint.x;
+    const rightBias = hitX > 0.015 ? 1.15 : hitX < -0.015 ? 0.82 : 1.0;
+    const leftBias = hitX < -0.015 ? 1.15 : hitX > 0.015 ? 0.82 : 1.0;
+
+    const hitOrgans = new Set<OrganId>();
+    let earliestDepthRatio = 1.0;
+    const maxDepth = Math.max(1, result.actualDepthCm);
+    for (const s of result.report.penetratedStructures) {
+      if (s.isBoneStopImpact) continue;
+      if (s.organId) {
+        hitOrgans.add(s.organId);
+        earliestDepthRatio = Math.min(earliestDepthRatio, clamp01(s.entryDepthCm / maxDepth));
+      }
+    }
+
+    const region = this.classifyHeightRegion(result.entryPoint.y);
+
+    // 1. Cranial / Brain / Facial Stab
+    if (hitOrgans.has('brain') || region === 'head_face') {
+      const isBrain = hitOrgans.has('brain');
+      const base = Math.min(1, (isBrain ? 0.92 : 0.72) * severityScale);
+      addOrificeContrib(contributions, 'nostril_left', base * 0.90 * leftBias, 'arterial');
+      addOrificeContrib(contributions, 'nostril_right', base * 0.90 * rightBias, 'arterial');
+      addOrificeContrib(contributions, 'mouth_center', base * 0.80, 'arterial');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.74 * leftBias, 'arterial');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.74 * rightBias, 'arterial');
+      addOrificeContrib(contributions, 'ear_left', base * (isBrain ? 0.88 : 0.48) * leftBias, 'arterial');
+      addOrificeContrib(contributions, 'ear_right', base * (isBrain ? 0.88 : 0.48) * rightBias, 'arterial');
+      if (isBrain) {
+        addOrificeContrib(contributions, 'eye_left', base * 0.68 * leftBias, 'arterial');
+        addOrificeContrib(contributions, 'eye_right', base * 0.68 * rightBias, 'arterial');
+        syndromeSet.add('hemolacria');
+      }
+      syndromeSet.add('epistaxis');
+      syndromeSet.add('otorrhagia');
+      if (region === 'head_face') earliestDepthRatio = Math.min(earliestDepthRatio, 0.12);
+    }
+
+    // 2. Neck / Airway / Lungs / Heart / Aorta -> Frothy Hemoptysis
+    if (hitOrgans.has('lungs') || region === 'neck' || hitOrgans.has('heart') || hitOrgans.has('aorta')) {
+      const isDirectAirway = hitOrgans.has('lungs') || region === 'neck';
+      const base = Math.min(1, (isDirectAirway ? 0.88 : 0.82) * severityScale);
+      addOrificeContrib(contributions, 'mouth_center', base * 0.94, 'frothy');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.84 * leftBias, 'frothy');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.84 * rightBias, 'frothy');
+      if (base >= 0.68) {
+        addOrificeContrib(contributions, 'nostril_left', base * 0.46, 'frothy');
+        addOrificeContrib(contributions, 'nostril_right', base * 0.46, 'frothy');
+        syndromeSet.add('epistaxis');
+      }
+      syndromeSet.add('hemoptysis');
+      if (region === 'neck') earliestDepthRatio = Math.min(earliestDepthRatio, 0.15);
+    }
+
+    // 3. Upper GI (Esophagus / Stomach / Duodenum) -> Venous Hematemesis
+    if (hitOrgans.has('esophagus') || hitOrgans.has('stomach') || hitOrgans.has('duodenum')) {
+      const base = Math.min(1, 0.82 * severityScale);
+      addOrificeContrib(contributions, 'mouth_center', base * 0.86, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.78, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.78, 'venous_gi');
+      syndromeSet.add('hematemesis');
+    } else if (hitOrgans.has('liver') || hitOrgans.has('spleen')) {
+      const base = Math.min(0.60, 0.48 * severityScale);
+      addOrificeContrib(contributions, 'mouth_left', base * leftBias, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_right', base * rightBias, 'venous_gi');
+      syndromeSet.add('hematemesis');
+    }
+
+    if (Object.keys(contributions).length === 0) {
+      this.recomputeAllOrificeVisuals(false);
+      return;
+    }
+
+    const penEndT = isEmbedded ? 0.75 : 0.70;
+    const appearAtU = Math.max(
+      0.27,
+      Math.min(penEndT - 0.10, 0.25 + (earliestDepthRatio <= 0.99 ? earliestDepthRatio : 0.18) * (penEndT - 0.28))
+    );
+
+    const pendingBurst = this.buildPendingBurst(contributions, severityScale);
+    if (pendingBurst && !this.headDetached) {
+      // Live stab puncture occurs right at blade contact -> fire immediate expulsion burst!
+      pendingBurst.fired = true;
+      this.fireOrificeBurst(pendingBurst, woundId);
+    }
+
+    this.pushTraumaEvent({
+      id: woundId,
+      mode: 'stab',
+      appearAtU,
+      fullRevealU: penEndT,
+      isLatestInMode: true,
+      isEmbedded,
+      withdrawalSurgeRemainingSec: 0,
+      liveGrowthProgress: isEmbedded ? 0.42 : 0.58,
+      contributions,
+      syndromes: Array.from(syndromeSet),
+      pendingBurst,
+    });
+
+    this.recomputeAllOrificeVisuals(false);
+  }
+
+  /**
+   * Synchronizes blade Tamponade vs Withdrawal surge for a committed stab wound.
+   * Removing an embedded blade triggers a 2.5s loss-of-tamponade surge & oral/nasal gush.
+   */
+  setStabEmbedded(woundId: string, isEmbedded: boolean): void {
+    for (let i = 0; i < this.events.length; i++) {
+      const ev = this.events[i];
+      if (ev.id !== woundId || ev.mode !== 'stab') continue;
+      const wasEmbedded = ev.isEmbedded;
+      ev.isEmbedded = isEmbedded;
+      if (!isEmbedded) {
+        ev.fullRevealU = 0.70; // Matches StabReplaySnapshot.penetrationEndT on withdrawn replay
+      }
+      if (wasEmbedded && !isEmbedded) {
+        ev.withdrawalSurgeRemainingSec = STAB_WITHDRAWAL_SURGE_SEC;
+        if (ev.pendingBurst && !this.headDetached) {
+          this.fireOrificeBurst(ev.pendingBurst, ev.id, 1.35);
+        }
+      } else if (isEmbedded) {
+        ev.withdrawalSurgeRemainingSec = 0;
+      }
+    }
+    this.recomputeAllOrificeVisuals(false);
+  }
+
+  /**
+   * Records a Slash or Chop wound synchronized to the curved sweep timeline `[0.25, 0.75]`.
+   */
+  recordSlashTrauma(woundId: string, result: SlashSimulationResult, severed = false): void {
+    this.finalizePreviousEventsInMode('slash');
+    this.activeReplayMode = 'slash';
+    this.modeReplayState.slash.progress = 1;
+    this.modeReplayState.slash.playing = false;
+
+    if (severed && this.headDetached) {
+      this.recomputeAllOrificeVisuals(false);
+      return;
+    }
+
+    const contributions: Partial<Record<FacialOrificeId, OrificeContribution>> = {};
+    const syndromeSet = new Set<OrificeSyndromeId>();
+
+    const hitOrgans = new Set<OrganId>();
+    for (const s of result.report.damagedStructures) {
+      if (s.organId) hitOrgans.add(s.organId);
+    }
+
+    const midPt =
+      result.arcPoints.length > 0
+        ? result.arcPoints[Math.floor(result.arcPoints.length * 0.5)]
+        : null;
+    const hitX = midPt?.x ?? 0;
+    const rightBias = hitX > 0.015 ? 1.15 : hitX < -0.015 ? 0.82 : 1.0;
+    const leftBias = hitX < -0.015 ? 1.15 : hitX > 0.015 ? 0.82 : 1.0;
+
+    const depthScale = Math.max(0.55, Math.min(1.45, result.maxDepthCm / 5.5));
+    const chopBoost = result.report.woundType === 'Chop Wound' ? 1.18 : 1.0;
+    const severityScale = Math.min(1.45, depthScale * chopBoost);
+
+    const region = midPt ? this.classifyHeightRegion(midPt.y) : 'torso';
+
+    // 1. Cranial / Facial Slash or Chop
+    if (hitOrgans.has('brain') || (region === 'head_face' && result.maxDepthCm >= 1.4)) {
+      const isBrain = hitOrgans.has('brain');
+      const base = Math.min(1, (isBrain ? 0.94 : 0.76) * severityScale);
+      addOrificeContrib(contributions, 'nostril_left', base * 0.88 * leftBias, 'arterial');
+      addOrificeContrib(contributions, 'nostril_right', base * 0.88 * rightBias, 'arterial');
+      addOrificeContrib(contributions, 'mouth_center', base * 0.84, 'arterial');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.78 * leftBias, 'arterial');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.78 * rightBias, 'arterial');
+      addOrificeContrib(contributions, 'ear_left', base * (isBrain ? 0.88 : 0.54) * leftBias, 'arterial');
+      addOrificeContrib(contributions, 'ear_right', base * (isBrain ? 0.88 : 0.54) * rightBias, 'arterial');
+      if (isBrain || result.maxDepthCm >= 3.2) {
+        addOrificeContrib(contributions, 'eye_left', base * 0.65 * leftBias, 'arterial');
+        addOrificeContrib(contributions, 'eye_right', base * 0.65 * rightBias, 'arterial');
+        syndromeSet.add('hemolacria');
+      }
+      syndromeSet.add('epistaxis');
+      syndromeSet.add('otorrhagia');
+    }
+
+    // 2. Deep Neck / Throat Slash (Trachea/Carotid) OR Lungs / Heart / Aorta Slash -> Frothy Hemoptysis
+    if (
+      (region === 'neck' && result.maxDepthCm >= 1.6) ||
+      hitOrgans.has('lungs') ||
+      hitOrgans.has('heart') ||
+      hitOrgans.has('aorta')
+    ) {
+      const base = Math.min(1, (region === 'neck' ? 0.94 : 0.86) * severityScale);
+      addOrificeContrib(contributions, 'mouth_center', base * 0.95, 'frothy');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.86 * leftBias, 'frothy');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.86 * rightBias, 'frothy');
+      if (base >= 0.65) {
+        addOrificeContrib(contributions, 'nostril_left', base * 0.48, 'frothy');
+        addOrificeContrib(contributions, 'nostril_right', base * 0.48, 'frothy');
+        syndromeSet.add('epistaxis');
+      }
+      syndromeSet.add('hemoptysis');
+    }
+
+    // 3. Deep Upper-GI Slash (Esophagus / Stomach / Duodenum / Massive Liver-Spleen) -> Hematemesis
+    if (hitOrgans.has('esophagus') || hitOrgans.has('stomach') || hitOrgans.has('duodenum')) {
+      const base = Math.min(1, 0.84 * severityScale);
+      addOrificeContrib(contributions, 'mouth_center', base * 0.86, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_left', base * 0.78, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_right', base * 0.78, 'venous_gi');
+      syndromeSet.add('hematemesis');
+    } else if ((hitOrgans.has('liver') || hitOrgans.has('spleen')) && result.maxDepthCm >= 3.0) {
+      const base = Math.min(0.62, 0.50 * severityScale);
+      addOrificeContrib(contributions, 'mouth_left', base * leftBias, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_right', base * rightBias, 'venous_gi');
+      syndromeSet.add('hematemesis');
+    }
+
+    if (Object.keys(contributions).length === 0) {
+      this.recomputeAllOrificeVisuals(false);
+      return;
+    }
+
+    const totalSteps = Math.max(1, result.arcPoints.length - 1);
+    const stepFrac =
+      result.majorVesselStepIndex >= 0 ? clamp01(result.majorVesselStepIndex / totalSteps) : 0.24;
+    const appearAtU = Math.max(0.27, Math.min(0.62, 0.25 + stepFrac * 0.42));
+
+    const pendingBurst = this.buildPendingBurst(contributions, severityScale);
+    if (pendingBurst && !this.headDetached) {
+      pendingBurst.fired = true;
+      this.fireOrificeBurst(pendingBurst, woundId);
+    }
+
+    this.pushTraumaEvent({
+      id: woundId,
+      mode: 'slash',
+      appearAtU,
+      fullRevealU: 0.75,
+      isLatestInMode: true,
+      isEmbedded: false,
+      withdrawalSurgeRemainingSec: 0,
+      liveGrowthProgress: 0.55,
+      contributions,
+      syndromes: Array.from(syndromeSet),
+      pendingBurst,
+    });
+
+    this.recomputeAllOrificeVisuals(false);
+  }
+
+  /**
+   * Handles complete biomechanical dismemberment.
+   * On `neck_head` (decapitation) or `torso_waist` (bisection), the standing head detaches
+   * and falls — immediately suppress standing facial blood so zero meshes ever float in air.
+   */
+  recordDismemberment(zone: SeverableZoneId): void {
+    if (zone === 'neck_head' || zone === 'torso_waist') {
+      this.headDetached = true;
+      this.clearAirborneDroplets();
+      this.recomputeAllOrificeVisuals(true);
+    }
+  }
+
+  // ==========================================================================
+  // Slow-Mo Playback, Scrubbing, Time-Lapse & Graphics Controls
+  // ==========================================================================
+
+  /**
+   * Synchronizes the latest attack's facial orifice bleeding deterministically to
+   * normalized Slow-Mo timeline progress `progress01 ∈ [0, 1]` across Firearm, Stab, and Slash.
+   * Earlier committed wounds remain 100% visible and untouched.
+   */
+  syncReplayProgress(
+    mode: SimulatorMode,
+    progress01: number,
+    playing?: boolean,
+    speed?: SlowMoSpeed
+  ): void {
+    const u = clamp01(progress01);
+    this.activeReplayMode = mode;
+    const st = this.modeReplayState[mode];
+    const prevU = st.progress;
+    st.progress = u;
+    if (playing !== undefined) st.playing = playing;
+    if (speed !== undefined) st.speed = speed;
+
+    // Check latest event in this mode for burst firing / rewind re-arming
+    for (let i = 0; i < this.events.length; i++) {
+      const ev = this.events[i];
+      if (ev.mode !== mode || !ev.isLatestInMode) continue;
+
+      if (u < ev.appearAtU) {
+        // Rewound before impact -> re-arm expulsion burst and clear droplets from this event
+        if (ev.pendingBurst && ev.pendingBurst.fired) {
+          ev.pendingBurst.fired = false;
+        }
+        if (prevU >= ev.appearAtU) {
+          this.clearDropletsForEvent(ev.id);
+        }
+      } else if (ev.pendingBurst && !ev.pendingBurst.fired && !this.headDetached) {
+        ev.pendingBurst.fired = true;
+        this.fireOrificeBurst(ev.pendingBurst, ev.id);
+      }
+    }
+
+    this.recomputeAllOrificeVisuals(false);
+  }
+
+  setTimeLapseMinutes(minutes: number): void {
+    this.timeLapseMinutes = Math.max(0, Math.min(30, Number.isFinite(minutes) ? minutes : 0));
+    this.recomputeAllOrificeVisuals(false);
+  }
+
+  setGraphicsMode(mode: GraphicsQualityMode): void {
+    this.graphicsMode = mode;
+    this.recomputeAllOrificeVisuals(true);
+  }
+
+  // ==========================================================================
+  // Per-Frame Update (Slow-Mo Time Dilation, ATLS Class IV, Pulsatile Drips)
+  // ==========================================================================
+
+  update(dtRaw: number, currentVitals: VitalsSnapshot, instant = false): void {
+    if (!this.bound) return;
+    const dt = Math.max(0, Math.min(dtRaw, 0.1));
+
+    // Determine whether we are actively scrubbing/replaying in Slow-Mo
+    const activeState = this.modeReplayState[this.activeReplayMode];
+    const isMidReplay = activeState.progress < 0.995;
+    const isPausedMidReplay = isMidReplay && !activeState.playing;
+    const effectiveTimeScale = isPausedMidReplay
+      ? 0
+      : isMidReplay
+        ? SLOW_MO_TIME_SCALE[activeState.speed]
+        : 1.0;
+    const simDt = dt * effectiveTimeScale;
+
+    this.pulseClockSec += simDt;
+
+    // 1. Update airborne orifice droplets (frothy spray & chin gravity drips) with Slow-Mo time dilation
+    if (simDt > 0) {
+      for (let i = this.droplets.length - 1; i >= 0; i--) {
+        const d = this.droplets[i];
+        d.age += simDt;
+        if (d.age >= d.lifetime || d.mesh.position.y <= 0.004) {
+          if (!d.mesh.isDisposed()) d.mesh.dispose(false, false);
+          this.droplets.splice(i, 1);
+          continue;
+        }
+        d.velocity.y -= d.gravity * simDt;
+        d.mesh.position.addInPlace(d.velocity.scale(simDt));
+        const lifeFrac = Math.max(0.2, 1 - d.age / d.lifetime);
+        d.mesh.scaling.set(lifeFrac * 0.8, lifeFrac * 1.45, lifeFrac * 0.8);
+      }
+    }
+
+    // 2. Evaluate ATLS Shock Class IV state (reversible with Time-Lapse & gated on pre-impact Slow-Mo)
+    const gatePreImpact = this.isPreImpactCleanFrame();
+    const class4Target =
+      !this.headDetached && !gatePreImpact && currentVitals.atlsClass === 4
+        ? this.computeAtlsClass4Severity(currentVitals)
+        : 0;
+
+    // Fast tracking when scrubbing Time-Lapse or exiting Class IV, smooth ramp during live play
+    const prevShock = this.currentShockFactor;
+    if (instant) {
+      this.currentShockFactor = class4Target;
+    } else {
+      const shockLerp = Math.min(1, dt * (class4Target > this.currentShockFactor ? 3.2 : 6.0));
+      this.currentShockFactor += (class4Target - this.currentShockFactor) * shockLerp;
+      if (Math.abs(this.currentShockFactor - class4Target) < 0.004) {
+        this.currentShockFactor = class4Target;
+      }
+    }
+    this.atlsClass4Active = this.currentShockFactor > 0.02;
+
+    // 3. Advance live post-impact trickle growth & stab withdrawal surge
+    let anyGrowthChanged = Math.abs(this.currentShockFactor - prevShock) > 0.001;
+    if (simDt > 0 && !this.headDetached) {
+      for (let i = 0; i < this.events.length; i++) {
+        const ev = this.events[i];
+        const gate = this.getEventReplayGate(ev);
+        if (gate <= 0.01) continue;
+
+        let surgeMult = 1.0;
+        if (ev.withdrawalSurgeRemainingSec > 0) {
+          ev.withdrawalSurgeRemainingSec = Math.max(0, ev.withdrawalSurgeRemainingSec - simDt);
+          surgeMult = 2.4;
+        }
+        const tamponadeMult = ev.mode === 'stab' ? (ev.isEmbedded ? 1.0 : 1.8) : 1.0;
+        const maxLive = ev.mode === 'stab' && ev.isEmbedded ? 0.72 : 1.0;
+        if (ev.liveGrowthProgress < maxLive) {
+          ev.liveGrowthProgress = Math.min(
+            maxLive,
+            ev.liveGrowthProgress + simDt * 0.095 * tamponadeMult * surgeMult
+          );
+          anyGrowthChanged = true;
+        }
+      }
+    }
+
+    if (anyGrowthChanged) {
+      this.recomputeAllOrificeVisuals(false);
+    }
+
+    // 4. Periodic chin/jawline overhang gravity drips & respiratory/cardiac pulse modulation
+    if (simDt > 0 && !this.headDetached) {
+      this.bodyRoot.computeWorldMatrix(false);
+      const bodyWorld = this.bodyRoot.getWorldMatrix();
+
+      const hrFactor = currentVitals.hrBpm > 10 ? Math.max(0.45, Math.min(1.6, currentVitals.hrBpm / 75)) : 0.35;
+      const rrCyclesPerSec = Math.max(0.18, Math.min(0.8, currentVitals.rrPerMin / 60));
+      const breathWave = 0.5 + 0.5 * Math.sin(this.pulseClockSec * rrCyclesPerSec * Math.PI * 2);
+
+      for (const rig of this.orificeRigs.values()) {
+        const reveal = this.channelReveal.get(rig.id) ?? 0;
+        const intensity = this.channelIntensity.get(rig.id) ?? 0;
+        const kind = this.channelKind.get(rig.id) ?? 'arterial';
+
+        // Subtle frothy lip foam breathing pulse on active hemoptysis
+        if (rig.frothDisc && rig.frothDisc.isVisible && !rig.frothDisc.isDisposed()) {
+          const pulseScale = rig.frothMaxScale * Math.min(1, reveal * 1.15) * (0.90 + 0.14 * breathWave);
+          rig.frothDisc.scaling.set(pulseScale, pulseScale * 0.86, 1);
+        }
+
+        // Overhang gravity drip off chin/jaw once trickle reaches tip
+        if (rig.overhangLocal && reveal >= rig.overhangTriggerProgress && intensity >= 0.32) {
+          const baseInterval =
+            kind === 'frothy' ? 0.85 : kind === 'arterial' ? 0.95 : kind === 'venous_gi' ? 1.25 : 1.75;
+          const interval = baseInterval / (0.65 + 0.55 * intensity * hrFactor);
+          rig.dripTimerSec += simDt;
+          if (rig.dripTimerSec >= interval) {
+            rig.dripTimerSec = 0;
+            Vector3.TransformCoordinatesToRef(rig.overhangLocal, bodyWorld, this.scratchWorldPos);
+            this.scratchDir.set(0, -1, 0);
+            this.spawnDropletBurst(
+              this.scratchWorldPos,
+              this.scratchDir,
+              1,
+              0.08,
+              0.12,
+              kind,
+              0.0028,
+              null
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // ==========================================================================
+  // Visual State Evaluation (O(9) Constant Time, Zero Z-Fighting)
+  // ==========================================================================
+
+  private computeAtlsClass4Severity(vitals: VitalsSnapshot): number {
+    // Base 0.45 at 40% loss -> 1.0 at >=52% loss or agonal arrest (statusColor === 'black' / HR <= 45)
+    const lossRamp = clamp01((vitals.bloodLossPct - 39) / 14);
+    const arrestBoost = vitals.statusColor === 'black' || vitals.hrBpm <= 45 ? 0.35 : 0;
+    return clamp01(0.42 + lossRamp * 0.58 + arrestBoost);
+  }
+
+  /**
+   * Returns true if the ONLY recorded trauma in the current session is an un-impacted
+   * latest replay frame (`u < appearAtU`), preventing ATLS Class IV from appearing at `u = 0`
+   * before the bullet/blade even contacts the character.
+   */
+  private isPreImpactCleanFrame(): boolean {
+    const modeState = this.modeReplayState[this.activeReplayMode];
+    if (modeState.progress >= 0.995) return false;
+
+    let hasCommittedPrior = false;
+    let hasLatestBeforeImpact = false;
+    for (let i = 0; i < this.events.length; i++) {
+      const ev = this.events[i];
+      if (ev.mode === this.activeReplayMode && ev.isLatestInMode) {
+        if (modeState.progress < ev.appearAtU) {
+          hasLatestBeforeImpact = true;
+        }
+      } else {
+        hasCommittedPrior = true;
+      }
+    }
+
+    if (hasLatestBeforeImpact && !hasCommittedPrior) return true;
+
+    // Also gate pure ATLS Class IV when total events === 0 and latest firearm/melee shot is before contact
+    const contactThreshold = this.activeReplayMode === 'firearm' ? 0.35 : 0.25;
+    if (this.events.length === 0 && modeState.progress < contactThreshold) {
+      return true;
+    }
+    return false;
+  }
+
+  private getEventReplayGate(ev: OrificeTraumaEvent): number {
+    if (!ev.isLatestInMode || ev.mode !== this.activeReplayMode) {
+      return 1.0;
+    }
+    const u = this.modeReplayState[ev.mode].progress;
+    if (u < ev.appearAtU) return 0;
+    if (u >= ev.fullRevealU) return 1.0;
+    const span = Math.max(0.05, ev.fullRevealU - ev.appearAtU);
+    return clamp01((u - ev.appearAtU) / span);
+  }
+
+  private recomputeAllOrificeVisuals(force: boolean): void {
+    if (!this.bound) return;
+
+    const timeLapseT01 = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.62);
+
+    for (const id of ALL_ORIFICE_IDS) {
+      let bestReveal = 0;
+      let bestIntensity = 0;
+      let bestKind: OrificeBloodKind = 'arterial';
+      let bestKindScore = 0;
+
+      if (!this.headDetached) {
+        // 1. Accumulate trauma-specific events (Firearm, Stab, Slash)
+        for (let i = 0; i < this.events.length; i++) {
+          const ev = this.events[i];
+          const contrib = ev.contributions[id];
+          if (!contrib) continue;
+
+          const replayGate = this.getEventReplayGate(ev);
+          if (replayGate <= 0.001) continue;
+
+          const targetGrowth = Math.max(timeLapseT01, ev.liveGrowthProgress, 0.28);
+          const effectiveReveal = clamp01(targetGrowth * replayGate * (0.55 + 0.45 * contrib.intensity));
+          const effectiveIntensity = clamp01(contrib.intensity * (0.4 + 0.6 * replayGate));
+
+          if (effectiveReveal > bestReveal) bestReveal = effectiveReveal;
+          if (effectiveIntensity > bestIntensity) bestIntensity = effectiveIntensity;
+
+          const score = BLOOD_KIND_PRIORITY[contrib.bloodKind] * 0.55 + effectiveIntensity;
+          if (score > bestKindScore) {
+            bestKindScore = score;
+            bestKind = contrib.bloodKind;
+          }
+        }
+
+        // 2. Blend ATLS Shock Class IV coagulopathic orifice oozing (reversible!)
+        if (this.currentShockFactor > 0.01) {
+          const shockWeight = this.getAtlsClass4OrificeWeight(id, this.currentShockFactor);
+          if (shockWeight > 0.01) {
+            const shockReveal = clamp01(
+              shockWeight * Math.max(0.45, 0.55 + 0.45 * timeLapseT01)
+            );
+            if (shockReveal > bestReveal) bestReveal = shockReveal;
+            if (shockWeight > bestIntensity) bestIntensity = shockWeight;
+            if (bestKindScore === 0) {
+              bestKind = 'coagulopathic';
+              bestKindScore = 0.5;
+            }
+          }
+        }
+      }
+
+      this.channelReveal.set(id, bestReveal);
+      this.channelIntensity.set(id, bestIntensity);
+      this.channelKind.set(id, bestKind);
+
+      const rig = this.orificeRigs.get(id);
+      if (rig) {
+        this.applyRigVisualState(rig, bestReveal, bestIntensity, bestKind, force);
+      }
+    }
+  }
+
+  private getAtlsClass4OrificeWeight(id: FacialOrificeId, shock01: number): number {
+    switch (id) {
+      case 'mouth_left':
+      case 'mouth_right':
+        return shock01 * 0.88;
+      case 'nostril_left':
+      case 'nostril_right':
+        return shock01 * 0.72;
+      case 'mouth_center':
+        return shock01 >= 0.55 ? clamp01((shock01 - 0.45) / 0.55) * 0.68 : 0;
+      case 'eye_left':
+      case 'eye_right':
+        return shock01 >= 0.62 ? clamp01((shock01 - 0.58) / 0.42) * 0.54 : 0;
+      case 'ear_left':
+      case 'ear_right':
+        return 0; // Otorrhagia is reserved for cranial/basilar skull trauma, not pure systemic shock
+    }
+  }
+
+  private getMaterialsForKind(kind: OrificeBloodKind): {
+    streak: PBRMaterial;
+    pool: PBRMaterial;
+    drop: PBRMaterial;
+  } {
+    switch (kind) {
+      case 'frothy':
+        return {
+          streak: this.matStreakFrothy,
+          pool: this.matPoolFrothy,
+          drop: this.matDropFrothy,
+        };
+      case 'venous_gi':
+        return {
+          streak: this.matStreakVenousGi,
+          pool: this.matPoolVenousGi,
+          drop: this.matDropVenousGi,
+        };
+      case 'coagulopathic':
+        return {
+          streak: this.matStreakCoagulopathic,
+          pool: this.matPoolCoagulopathic,
+          drop: this.matDropCoagulopathic,
+        };
+      case 'arterial':
+      default:
+        return {
+          streak: this.matStreakArterial,
+          pool: this.matPoolArterial,
+          drop: this.matDropArterial,
+        };
+    }
+  }
+
+  private applyRigVisualState(
+    rig: OrificeAnchorRig,
+    reveal01: number,
+    intensity01: number,
+    kind: OrificeBloodKind,
+    force: boolean
+  ): void {
+    if (
+      !force &&
+      Math.abs(rig.lastAppliedReveal - reveal01) < 0.003 &&
+      Math.abs(rig.lastAppliedIntensity - intensity01) < 0.003 &&
+      rig.lastAppliedKind === kind
+    ) {
+      return;
+    }
+
+    rig.lastAppliedReveal = reveal01;
+    rig.lastAppliedIntensity = intensity01;
+    rig.lastAppliedKind = kind;
+
+    const visible = reveal01 > 0.012 && !this.headDetached;
+    const mats = this.getMaterialsForKind(kind);
+
+    // 1. Orifice opening pool / meniscus disc
+    if (!rig.poolDisc.isDisposed()) {
+      rig.poolDisc.isVisible = visible;
+      if (visible) {
+        if (rig.poolDisc.material !== mats.pool) rig.poolDisc.material = mats.pool;
+        const poolRamp = Math.min(1, reveal01 * 2.4);
+        const s = rig.poolMaxScale * (0.35 + 0.65 * poolRamp) * (0.72 + 0.28 * intensity01);
+        rig.poolDisc.scaling.set(s, s * 0.84, 1);
+        rig.poolDisc.visibility = Math.min(1, 0.35 + 0.65 * poolRamp);
+      } else {
+        rig.poolDisc.visibility = 0;
+      }
+    }
+
+    // 2. Frothy oral foam overlay (only when mouth has active pulmonary hemoptysis)
+    if (rig.frothDisc && !rig.frothDisc.isDisposed()) {
+      const showFroth = visible && kind === 'frothy' && intensity01 >= 0.30;
+      rig.frothDisc.isVisible = showFroth;
+      if (showFroth) {
+        const frothRamp = Math.min(1, reveal01 * 1.9);
+        const s = rig.frothMaxScale * (0.4 + 0.6 * frothRamp) * (0.78 + 0.22 * intensity01);
+        rig.frothDisc.scaling.set(s, s * 0.86, 1);
+        rig.frothDisc.visibility = Math.min(0.92, 0.3 + 0.62 * frothRamp * intensity01);
+      } else {
+        rig.frothDisc.visibility = 0;
+      }
+    }
+
+    // 3. Surface-hugging trickle ribbons (progressive zero-raycast subMeshes[0].indexCount reveal)
+    this.applyRibbonReveal(rig.primaryRibbon, visible, reveal01, mats.streak);
+    const allowSat = visible && this.graphicsMode === 'high' && intensity01 >= 0.58;
+    this.applyRibbonReveal(rig.satelliteRibbon, allowSat, reveal01, mats.streak);
+  }
+
+  private applyRibbonReveal(
+    ribbon: OrificeRibbonVisual | null,
+    visible: boolean,
+    reveal01: number,
+    mat: PBRMaterial
+  ): void {
+    if (!ribbon || ribbon.mesh.isDisposed() || ribbon.mesh.subMeshes.length === 0) return;
+    if (!visible) {
+      ribbon.mesh.isVisible = false;
+      ribbon.mesh.subMeshes[0].indexCount = 0;
+      return;
+    }
+    const span = Math.max(0.05, ribbon.endProgress - ribbon.startProgress);
+    const localU = clamp01((reveal01 - ribbon.startProgress) / span);
+    if (localU <= 0.006) {
+      ribbon.mesh.isVisible = false;
+      ribbon.mesh.subMeshes[0].indexCount = 0;
+      return;
+    }
+    if (ribbon.mesh.material !== mat) ribbon.mesh.material = mat;
+    ribbon.mesh.isVisible = true;
+    ribbon.mesh.visibility = Math.min(1, 0.32 + 0.68 * Math.min(1, localU * 2.5));
+    const segs = Math.max(1, Math.min(ribbon.segmentCount, Math.ceil(localU * ribbon.segmentCount)));
+    ribbon.mesh.subMeshes[0].indexCount = segs * ribbon.indicesPerSeg;
+  }
+
+  // ==========================================================================
+  // Expulsion Bursts & Airborne Droplet Pool (Zero Extra ParticleSystems)
+  // ==========================================================================
+
+  private buildPendingBurst(
+    contributions: Partial<Record<FacialOrificeId, OrificeContribution>>,
+    severityScale: number
+  ): PendingOrificeBurst | null {
+    const mouth = contributions.mouth_center ?? contributions.mouth_left ?? contributions.mouth_right;
+    if (mouth && mouth.intensity >= 0.55) {
+      const isFrothy = mouth.bloodKind === 'frothy';
+      return {
+        orifices: ['mouth_center'],
+        bloodKind: mouth.bloodKind,
+        count: this.graphicsMode === 'smooth' ? 4 : isFrothy ? 9 : 6,
+        speedBase: (isFrothy ? 0.68 : 0.42) * Math.min(1.4, severityScale),
+        spreadRad: isFrothy ? 0.52 : 0.36,
+        fired: false,
+      };
+    }
+
+    const noseOrEar: FacialOrificeId[] = [];
+    if ((contributions.nostril_left?.intensity ?? 0) >= 0.65) noseOrEar.push('nostril_left');
+    if ((contributions.nostril_right?.intensity ?? 0) >= 0.65) noseOrEar.push('nostril_right');
+    if ((contributions.ear_left?.intensity ?? 0) >= 0.72) noseOrEar.push('ear_left');
+    if ((contributions.ear_right?.intensity ?? 0) >= 0.72) noseOrEar.push('ear_right');
+    if (noseOrEar.length > 0) {
+      return {
+        orifices: noseOrEar,
+        bloodKind: 'arterial',
+        count: this.graphicsMode === 'smooth' ? 2 : 4,
+        speedBase: 0.48 * Math.min(1.4, severityScale),
+        spreadRad: 0.38,
+        fired: false,
+      };
+    }
+    return null;
+  }
+
+  private fireOrificeBurst(burst: PendingOrificeBurst, eventId: string, boost = 1.0): void {
+    if (!this.bound || this.headDetached) return;
+    this.bodyRoot.computeWorldMatrix(true);
+    const bodyWorld = this.bodyRoot.getWorldMatrix();
+
+    const perOrificeCount = Math.max(1, Math.round((burst.count * boost) / burst.orifices.length));
+    for (const id of burst.orifices) {
+      const rig = this.orificeRigs.get(id);
+      if (!rig) continue;
+      Vector3.TransformCoordinatesToRef(rig.anchorLocal, bodyWorld, this.scratchWorldPos);
+      Vector3.TransformNormalToRef(rig.normalLocal, bodyWorld, this.scratchWorldNorm);
+      if (this.scratchWorldNorm.lengthSquared() < 1e-6) this.scratchWorldNorm.set(0, 0, 1);
+      else this.scratchWorldNorm.normalize();
+
+      // Slight downward bias so cough/oral mist arcs realistically forward-downward
+      this.scratchDir
+        .copyFrom(this.scratchWorldNorm)
+        .addInPlaceFromFloats(0, -0.18, 0)
+        .normalize();
+
+      this.spawnDropletBurst(
+        this.scratchWorldPos.add(this.scratchWorldNorm.scale(0.004)),
+        this.scratchDir,
+        perOrificeCount,
+        burst.spreadRad,
+        burst.speedBase * boost,
+        burst.bloodKind,
+        burst.bloodKind === 'frothy' ? 0.0034 : 0.0029,
+        eventId
+      );
+    }
+  }
+
+  private spawnDropletBurst(
+    origin: Vector3,
+    dir: Vector3,
+    count: number,
+    spreadRad: number,
+    speedBase: number,
+    bloodKind: OrificeBloodKind,
+    radiusBase: number,
+    sourceEventId: string | null
+  ): void {
+    const maxDroplets = this.graphicsMode === 'smooth' ? 14 : 28;
+    const mat = this.getMaterialsForKind(bloodKind).drop;
+
+    const dNorm = dir.clone().normalize();
+    const ref = Math.abs(dNorm.y) < 0.9 ? this.scratchRefUp : this.scratchRefRight;
+    Vector3.CrossToRef(dNorm, ref, this.scratchU);
+    this.scratchU.normalize();
+    Vector3.CrossToRef(dNorm, this.scratchU, this.scratchV);
+    this.scratchV.normalize();
+
+    for (let i = 0; i < count; i++) {
+      while (this.droplets.length >= maxDroplets) {
+        const oldest = this.droplets.shift();
+        if (oldest && !oldest.mesh.isDisposed()) {
+          oldest.mesh.dispose(false, false);
+        }
+      }
+
+      const ang = Math.random() * Math.PI * 2;
+      const cone = (0.12 + Math.random() * 0.88) * spreadRad;
+      const sinC = Math.sin(cone);
+      const velDir = new Vector3(
+        dNorm.x + this.scratchU.x * Math.cos(ang) * sinC + this.scratchV.x * Math.sin(ang) * sinC,
+        dNorm.y + this.scratchU.y * Math.cos(ang) * sinC + this.scratchV.y * Math.sin(ang) * sinC,
+        dNorm.z + this.scratchU.z * Math.cos(ang) * sinC + this.scratchV.z * Math.sin(ang) * sinC
+      ).normalize();
+
+      const speed = speedBase * (0.45 + Math.random() * 0.85);
+      const radius = radiusBase * (0.68 + Math.random() * 0.78);
+
+      const mesh = MeshBuilder.CreateSphere(
+        `orifice_drop_${Date.now()}_${i}`,
+        { diameter: radius * 2, segments: 4 },
+        this.scene
+      );
+      mesh.position.copyFrom(origin);
+      mesh.material = mat;
+      mesh.isPickable = false;
+      mesh.metadata = { isBloodVisual: true, isOrificeBloodVisual: true };
+      mesh.parent = this.worldRoot;
+
+      this.droplets.push({
+        mesh,
+        sourceEventId,
+        velocity: velDir.scale(speed),
+        age: 0,
+        lifetime: 0.38 + Math.random() * 0.36,
+        gravity: 4.6,
+        baseRadius: radius,
+      });
+    }
+  }
+
+  private classifyHeightRegion(worldY: number): 'head_face' | 'neck' | 'torso' {
+    const minY = this.characterBounds?.min.y ?? 0;
+    const h = Math.max(1.2, this.characterBounds?.size.y ?? 1.62);
+    const normY = (worldY - minY) / h;
+    if (normY >= 0.845) return 'head_face';
+    if (normY >= 0.785) return 'neck';
+    return 'torso';
+  }
+
+  private clearDropletsForEvent(eventId: string): void {
+    for (let i = this.droplets.length - 1; i >= 0; i--) {
+      if (this.droplets[i].sourceEventId !== eventId) continue;
+      if (!this.droplets[i].mesh.isDisposed()) {
+        this.droplets[i].mesh.dispose(false, false);
+      }
+      this.droplets.splice(i, 1);
+    }
+  }
+
+  private clearAirborneDroplets(): void {
+    for (let i = 0; i < this.droplets.length; i++) {
+      if (!this.droplets[i].mesh.isDisposed()) {
+        this.droplets[i].mesh.dispose(false, false);
+      }
+    }
+    this.droplets.length = 0;
+  }
+
+  // ==========================================================================
+  // Read-Only Clinical State Inspection
+  // ==========================================================================
+
+  /**
+   * Returns a read-only clinical snapshot of active facial bleeding syndromes
+   * and per-orifice reveal/intensity states (useful for HUD badges, reports, or debugging).
+   */
+  getStateSnapshot(): OrificeBleedingStateSnapshot {
+    const channels: OrificeChannelState[] = [];
+    for (const id of ALL_ORIFICE_IDS) {
+      const reveal01 = this.channelReveal.get(id) ?? 0;
+      const intensity01 = this.channelIntensity.get(id) ?? 0;
+      const bloodKind = this.channelKind.get(id) ?? 'arterial';
+      channels.push({
+        id,
+        active: reveal01 > 0.012 && !this.headDetached,
+        reveal01,
+        intensity01,
+        bloodKind,
+      });
+    }
+
+    const syndromeMap = new Map<
+      OrificeSyndromeId,
+      { severity: number; bloodKind: OrificeBloodKind; orifices: Set<FacialOrificeId> }
+    >();
+
+    if (!this.headDetached) {
+      for (const ev of this.events) {
+        const gate = this.getEventReplayGate(ev);
+        if (gate <= 0.01) continue;
+        for (const syn of ev.syndromes) {
+          let entry = syndromeMap.get(syn);
+          if (!entry) {
+            entry = {
+              severity: 0,
+              bloodKind: syn === 'hemoptysis' ? 'frothy' : syn === 'hematemesis' ? 'venous_gi' : 'arterial',
+              orifices: new Set<FacialOrificeId>(),
+            };
+            syndromeMap.set(syn, entry);
+          }
+          for (const [oid, c] of Object.entries(ev.contributions) as [
+            FacialOrificeId,
+            OrificeContribution,
+          ][]) {
+            entry.severity = Math.max(entry.severity, clamp01(c.intensity * gate));
+            entry.orifices.add(oid);
+          }
+        }
+      }
+
+      if (this.atlsClass4Active) {
+        const class4Orifices = new Set<FacialOrificeId>([
+          'mouth_left',
+          'mouth_right',
+          'nostril_left',
+          'nostril_right',
+        ]);
+        if (this.currentShockFactor >= 0.55) class4Orifices.add('mouth_center');
+        if (this.currentShockFactor >= 0.62) {
+          class4Orifices.add('eye_left');
+          class4Orifices.add('eye_right');
+        }
+        syndromeMap.set('atls_class4_coagulopathy', {
+          severity: this.currentShockFactor,
+          bloodKind: 'coagulopathic',
+          orifices: class4Orifices,
+        });
+      }
+    }
+
+    const syndromes: OrificeSyndromeSummary[] = [];
+    for (const [id, data] of syndromeMap.entries()) {
+      syndromes.push({
+        id,
+        labelEn: SYNDROME_LABELS[id].en,
+        labelTh: SYNDROME_LABELS[id].th,
+        bloodKind: data.bloodKind,
+        severity01: data.severity,
+        orifices: Array.from(data.orifices),
+      });
+    }
+
+    return {
+      bound: this.bound,
+      headDetached: this.headDetached,
+      atlsClass4Active: this.atlsClass4Active,
+      atlsShockFactor: this.currentShockFactor,
+      activeEventCount: this.events.length,
+      syndromes,
+      channels,
+    };
+  }
+
+  // ==========================================================================
+  // Clean Session Reset & Full Disposal
+  // ==========================================================================
+
+  /**
+   * Resets all trauma events, ATLS Class IV oozing, airborne droplets, and orifice visuals
+   * cleanly to baseline while preserving character-bound rigs, shared materials, and cached textures.
+   */
+  reset(): void {
+    this.events.length = 0;
+    this.clearAirborneDroplets();
+    this.headDetached = false;
+    this.timeLapseMinutes = 0;
+    this.currentShockFactor = 0;
+    this.atlsClass4Active = false;
+    this.pulseClockSec = 0;
+    this.modeReplayState.firearm.progress = 1;
+    this.modeReplayState.firearm.playing = false;
+    this.modeReplayState.stab.progress = 1;
+    this.modeReplayState.stab.playing = false;
+    this.modeReplayState.slash.progress = 1;
+    this.modeReplayState.slash.playing = false;
+
+    for (const rig of this.orificeRigs.values()) {
+      rig.dripTimerSec = 0;
+    }
+    this.recomputeAllOrificeVisuals(true);
+  }
+
+  private disposeOrificeRigs(): void {
+    for (const rig of this.orificeRigs.values()) {
+      if (!rig.poolDisc.isDisposed()) {
+        rig.poolDisc.material = null;
+        rig.poolDisc.dispose(false, false);
+      }
+      if (rig.frothDisc && !rig.frothDisc.isDisposed()) {
+        rig.frothDisc.material = null;
+        rig.frothDisc.dispose(false, false);
+      }
+      if (rig.primaryRibbon && !rig.primaryRibbon.mesh.isDisposed()) {
+        rig.primaryRibbon.mesh.material = null;
+        rig.primaryRibbon.mesh.dispose(false, false);
+      }
+      if (rig.satelliteRibbon && !rig.satelliteRibbon.mesh.isDisposed()) {
+        rig.satelliteRibbon.mesh.material = null;
+        rig.satelliteRibbon.mesh.dispose(false, false);
+      }
+      if (!rig.root.isDisposed()) {
+        rig.root.dispose(true, false);
+      }
+    }
+    this.orificeRigs.clear();
+    this.bound = false;
+  }
+
+  /** Full teardown for scene disposal: frees all rigs, droplets, materials, textures, and roots. */
+  dispose(): void {
+    this.reset();
+    this.disposeOrificeRigs();
+    this.facialTraceMeshes.clear();
+
+    this.matStreakFrothy.dispose(false, false);
+    this.matStreakArterial.dispose(false, false);
+    this.matStreakVenousGi.dispose(false, false);
+    this.matStreakCoagulopathic.dispose(false, false);
+
+    this.matPoolFrothy.dispose(false, false);
+    this.matPoolArterial.dispose(false, false);
+    this.matPoolVenousGi.dispose(false, false);
+    this.matPoolCoagulopathic.dispose(false, false);
+    this.matFrothOverlay.dispose(false, false);
+
+    this.matDropFrothy.dispose(false, false);
+    this.matDropArterial.dispose(false, false);
+    this.matDropVenousGi.dispose(false, false);
+    this.matDropCoagulopathic.dispose(false, false);
+
+    this.streakMaskTex.dispose();
+    this.poolMaskTex.dispose();
+    this.frothTex.dispose();
+
+    if (!this.bodyRoot.isDisposed()) this.bodyRoot.dispose(false, false);
+    if (!this.worldRoot.isDisposed()) this.worldRoot.dispose(false, false);
+  }
+}
