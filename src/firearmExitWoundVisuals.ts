@@ -38,6 +38,7 @@ import {
   type BaseTexture,
 } from '@babylonjs/core';
 import type { WeaponSpec } from './types';
+import { applyWetSurfaceOptics } from './bloodMaterialFactory';
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Public types
@@ -962,8 +963,12 @@ export class FirearmWoundVisuals {
     m.environmentIntensity = 0.55;
     m.clearCoat.isEnabled = wet;
     if (wet) {
-      m.clearCoat.intensity = 0.7;
-      m.clearCoat.roughness = 0.12;
+      applyWetSurfaceOptics(m, this.scene, {
+        roughness: 0.12,
+        clearCoatIntensity: 0.9,
+        clearCoatRoughness: 0.04,
+        envIntensity: 1.25,
+      });
     }
     m.backFaceCulling = false;
     m.disableDepthWrite = true;
@@ -1539,7 +1544,10 @@ export class FirearmWoundVisuals {
   dispose(): void {
     this.reset();
     this.disposed = true;
-    for (const m of this.woundMaterials) m.dispose(false, false);
+    for (const m of this.woundMaterials) {
+      m.reflectionTexture = null;
+      m.dispose(false, false);
+    }
     for (const m of this.foulingMaterials) m.dispose(false, false);
     for (const m of this.contusionMaterials) m.dispose(false, false);
     for (const t of this.woundTextures) t.dispose();

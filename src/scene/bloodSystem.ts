@@ -26,6 +26,7 @@ import type {
 } from '../types';
 import type { ArterialSpurtPoint, SeverableZoneId } from '../dismembermentEngine';
 import { isFiniteVector3, isOuterBodySkinMesh } from './stabEngine';
+import { getSharedBloodMaterials } from '../bloodMaterialFactory';
 
 const ARTERIAL_ORGANS = new Set<OrganId>(['heart', 'aorta']);
 const ARTERIAL_ZONES = new Set<AnatomicalZoneId>([
@@ -301,44 +302,6 @@ function createBloodDropletTexture(scene: Scene): DynamicTexture {
   return tex;
 }
 
-/**
- * Feathered tapered ribbon alpha mask (64x128 <= 256x256, cached once) for surface-hugging
- * skin blood streak ribbons. Richer dark core at root tapering softly toward tip (never flat red tape).
- */
-function createBloodStreakMaskTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('tex_blood_streak_mask', { width: 64, height: 128 }, scene, true);
-  tex.hasAlpha = true;
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.clearRect(0, 0, 64, 128);
-
-  // Across ribbon width (U: 0..1 -> x: 0..64): dark dense center with smooth soft-feathered liquid rim
-  const gradX = ctx.createLinearGradient(0, 0, 64, 0);
-  gradX.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
-  gradX.addColorStop(0.20, 'rgba(255, 255, 255, 0.58)');
-  gradX.addColorStop(0.38, 'rgba(240, 232, 232, 0.94)');
-  gradX.addColorStop(0.50, 'rgba(222, 214, 214, 0.98)');
-  gradX.addColorStop(0.62, 'rgba(240, 232, 232, 0.94)');
-  gradX.addColorStop(0.80, 'rgba(255, 255, 255, 0.58)');
-  gradX.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-  ctx.fillStyle = gradX;
-  ctx.fillRect(0, 0, 64, 128);
-
-  // Subtle root-to-tip thickness modulation: denser pooled root -> thinning liquid film -> soft teardrop tip
-  ctx.globalCompositeOperation = 'destination-in';
-  const gradY = ctx.createLinearGradient(0, 0, 0, 128);
-  gradY.addColorStop(0.0, 'rgba(255, 255, 255, 0.45)');
-  gradY.addColorStop(0.06, 'rgba(255, 255, 255, 0.98)');
-  gradY.addColorStop(0.70, 'rgba(255, 255, 255, 0.90)');
-  gradY.addColorStop(0.92, 'rgba(255, 255, 255, 0.82)');
-  gradY.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-  ctx.fillStyle = gradY;
-  ctx.fillRect(0, 0, 64, 128);
-  ctx.globalCompositeOperation = 'source-over';
-
-  tex.update();
-  return tex;
-}
-
 /** Rich soaked dark crimson cloth-wicking texture (256x256, cached once) */
 function createClothWickingTexture(scene: Scene): DynamicTexture {
   const tex = new DynamicTexture('tex_cloth_wicking', { width: 256, height: 256 }, scene, true);
@@ -416,118 +379,6 @@ function createHematomaTexture(scene: Scene): DynamicTexture {
 }
 
 /**
- * Organic multi-lobe Ground Blood Pool alpha/luminance mask (256x256, cached once).
- * High interior opacity (~0.95) with soft feathered outer meniscus rim and deep central pooling.
- */
-function createBloodPoolTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('tex_ground_blood_pool', { width: 256, height: 256 }, scene, true);
-  tex.hasAlpha = true;
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.clearRect(0, 0, 256, 256);
-
-  const cx = 128;
-  const cy = 128;
-  ctx.save();
-  ctx.beginPath();
-  const pts = 56;
-  for (let i = 0; i <= pts; i++) {
-    const a = (i / pts) * Math.PI * 2;
-    const r =
-      96 +
-      14 * Math.sin(a * 3 + 0.6) +
-      9 * Math.cos(a * 5 - 0.9) +
-      5 * Math.sin(a * 7 + 1.4);
-    const x = cx + Math.cos(a) * r;
-    const y = cy + Math.sin(a) * r;
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.closePath();
-
-  // Deep venous center fading slightly toward translucent crimson meniscus edge (~0.95 interior alpha)
-  const g = ctx.createRadialGradient(cx - 8, cy - 6, 10, cx, cy, 118);
-  g.addColorStop(0.0, 'rgba(176, 170, 170, 0.96)');
-  g.addColorStop(0.46, 'rgba(204, 196, 196, 0.95)');
-  g.addColorStop(0.78, 'rgba(232, 224, 224, 0.92)');
-  g.addColorStop(0.91, 'rgba(248, 238, 238, 0.58)');
-  g.addColorStop(1.0, 'rgba(255, 244, 244, 0.0)');
-  ctx.fillStyle = g;
-  ctx.fill();
-
-  // Dense satellite spatter droplets around main pool
-  const splatters: readonly [number, number, number][] = [
-    [228, 110, 5.2],
-    [236, 124, 3.4],
-    [30, 158, 4.8],
-    [54, 218, 4.4],
-    [198, 206, 5.8],
-    [78, 30, 3.8],
-    [180, 36, 4.2],
-    [214, 176, 3.6],
-    [40, 88, 3.8],
-    [146, 232, 3.8],
-  ];
-  ctx.fillStyle = 'rgba(222, 214, 214, 0.90)';
-  for (const [sx, sy, sr] of splatters) {
-    ctx.beginPath();
-    ctx.ellipse(sx, sy, sr, sr * 0.72, sx * 0.02, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  ctx.restore();
-
-  tex.update();
-  return tex;
-}
-
-/**
- * Directional Cast-Off Blood Spatter streak mask (128x256, cached once).
- * Elongated tear-shaped impact smears aligned along local +Y for directional blade cast-off on floorY.
- */
-function createCastOffSpatterTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('tex_cast_off_spatter', { width: 128, height: 256 }, scene, true);
-  tex.hasAlpha = true;
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.clearRect(0, 0, 128, 256);
-
-  // Main directional cast-off teardrop smears fanning along travel axis
-  const smears: readonly [number, number, number, number, number][] = [
-    [64, 42, 16, 34, 0.92],
-    [56, 98, 11, 28, 0.90],
-    [74, 134, 9, 26, 0.88],
-    [60, 178, 7.5, 22, 0.84],
-    [68, 214, 5.5, 16, 0.78],
-    [42, 66, 6.5, 19, 0.82],
-    [88, 86, 6.0, 18, 0.80],
-    [36, 138, 4.5, 14, 0.74],
-    [94, 168, 4.2, 13, 0.72],
-    [50, 236, 3.5, 10, 0.68],
-    [78, 240, 3.2, 9, 0.65],
-  ];
-  for (const [x, y, rx, ry, a] of smears) {
-    const g = ctx.createRadialGradient(x, y - ry * 0.2, rx * 0.18, x, y, ry);
-    g.addColorStop(0.0, `rgba(216, 208, 208, ${a})`);
-    g.addColorStop(0.65, `rgba(236, 228, 228, ${a * 0.85})`);
-    g.addColorStop(1.0, 'rgba(255, 245, 245, 0.0)');
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Fine trailing cast-off spines connecting droplets
-  ctx.strokeStyle = 'rgba(220, 212, 212, 0.58)';
-  ctx.lineWidth = 2.0;
-  ctx.beginPath();
-  ctx.moveTo(64, 36);
-  ctx.lineTo(56, 102);
-  ctx.lineTo(60, 182);
-  ctx.stroke();
-
-  tex.update();
-  return tex;
-}
-
-/**
  * Forensic 3D Blood Simulation System:
  * - Rich dark wet glossy dielectric crimson blood in all lighting (metallic = 0.0, emissive = Black, mirror-wet clearCoat)
  * - Pre-computed tapered surface-hugging skin contour blood trails (ZERO per-frame raycasts during animation)
@@ -549,13 +400,11 @@ export class BloodSimulationSystem {
   private readonly getSurfaceType: (meshName: string) => SurfaceType;
   private readonly onSurgeBloodLossMl?: (deltaMl: number) => void;
 
-  // Shared materials & textures (created once, <= 256x256, NEVER disposed on shot clear)
+  // Owned particle/cloth/bruise textures (created once, <= 256x256, NEVER disposed on shot clear)
   private readonly dropletTex: DynamicTexture;
-  private readonly streakMaskTex: DynamicTexture;
   private readonly clothTex: DynamicTexture;
   private readonly hematomaTex: DynamicTexture;
-  private readonly poolTex: DynamicTexture;
-  private readonly castOffTex: DynamicTexture;
+  // Shared factory PBR blood materials (NEVER disposed here) + owned cloth/hematoma materials
   private readonly matArterialDrop: PBRMaterial;
   private readonly matVenousDrop: PBRMaterial;
   private readonly matSkinStreak: PBRMaterial;
@@ -611,67 +460,18 @@ export class BloodSimulationSystem {
     this.worldBloodRoot = new TransformNode('blood_world_root', scene);
 
     this.dropletTex = createBloodDropletTexture(scene);
-    this.streakMaskTex = createBloodStreakMaskTexture(scene);
     this.clothTex = createClothWickingTexture(scene);
     this.hematomaTex = createHematomaTexture(scene);
-    this.poolTex = createBloodPoolTexture(scene);
-    this.castOffTex = createCastOffSpatterTexture(scene);
 
-    // 1. Rich dark arterial blood droplet material (#480406, zero emissive, liquid clearcoat)
-    this.matArterialDrop = new PBRMaterial('mat_blood_arterial', scene);
-    this.matArterialDrop.albedoColor = new Color3(0.28, 0.016, 0.024);
-    this.matArterialDrop.emissiveColor = Color3.Black();
-    this.matArterialDrop.metallic = 0.0;
-    this.matArterialDrop.roughness = 0.08;
-    this.matArterialDrop.clearCoat.isEnabled = true;
-    this.matArterialDrop.clearCoat.intensity = 1.0;
-    this.matArterialDrop.clearCoat.roughness = 0.04;
-    this.matArterialDrop.clearCoat.indexOfRefraction = 1.48;
+    const bloodMats = getSharedBloodMaterials(scene);
 
-    // 2. Deep dark venous blood droplet material (#2e0204, zero emissive, liquid clearcoat)
-    this.matVenousDrop = new PBRMaterial('mat_blood_venous', scene);
-    this.matVenousDrop.albedoColor = new Color3(0.18, 0.008, 0.015);
-    this.matVenousDrop.emissiveColor = Color3.Black();
-    this.matVenousDrop.metallic = 0.0;
-    this.matVenousDrop.roughness = 0.08;
-    this.matVenousDrop.clearCoat.isEnabled = true;
-    this.matVenousDrop.clearCoat.intensity = 1.0;
-    this.matVenousDrop.clearCoat.roughness = 0.04;
-    this.matVenousDrop.clearCoat.indexOfRefraction = 1.48;
-
-    // 3a. Rich deep wet crimson venous skin blood streak ribbon material (#320204, zero emissive)
-    this.matSkinStreak = new PBRMaterial('mat_blood_skin_streak', scene);
-    this.matSkinStreak.albedoTexture = this.streakMaskTex;
-    this.matSkinStreak.useAlphaFromAlbedoTexture = true;
-    this.matSkinStreak.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matSkinStreak.albedoColor = new Color3(0.20, 0.009, 0.016);
-    this.matSkinStreak.emissiveColor = Color3.Black();
-    this.matSkinStreak.metallic = 0.0;
-    this.matSkinStreak.roughness = 0.08;
-    this.matSkinStreak.clearCoat.isEnabled = true;
-    this.matSkinStreak.clearCoat.intensity = 1.0;
-    this.matSkinStreak.clearCoat.roughness = 0.04;
-    this.matSkinStreak.clearCoat.indexOfRefraction = 1.48;
-    this.matSkinStreak.backFaceCulling = false;
-    this.matSkinStreak.twoSidedLighting = true;
-    this.matSkinStreak.zOffset = -4.2;
-
-    // 3b. Dark arterial skin blood streak ribbon material (#480406, zero emissive)
-    this.matSkinStreakArterial = new PBRMaterial('mat_blood_skin_streak_arterial', scene);
-    this.matSkinStreakArterial.albedoTexture = this.streakMaskTex;
-    this.matSkinStreakArterial.useAlphaFromAlbedoTexture = true;
-    this.matSkinStreakArterial.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matSkinStreakArterial.albedoColor = new Color3(0.28, 0.016, 0.024);
-    this.matSkinStreakArterial.emissiveColor = Color3.Black();
-    this.matSkinStreakArterial.metallic = 0.0;
-    this.matSkinStreakArterial.roughness = 0.08;
-    this.matSkinStreakArterial.clearCoat.isEnabled = true;
-    this.matSkinStreakArterial.clearCoat.intensity = 1.0;
-    this.matSkinStreakArterial.clearCoat.roughness = 0.04;
-    this.matSkinStreakArterial.clearCoat.indexOfRefraction = 1.48;
-    this.matSkinStreakArterial.backFaceCulling = false;
-    this.matSkinStreakArterial.twoSidedLighting = true;
-    this.matSkinStreakArterial.zOffset = -4.2;
+    // 1–3, 6–7. Shared scene-cached PBR blood presets (zero emissive, isolated studio clearcoat)
+    this.matArterialDrop = bloodMats.arterialOpaqueMat;
+    this.matVenousDrop = bloodMats.venousOpaqueMat;
+    this.matSkinStreak = bloodMats.venousOpaqueMat;
+    this.matSkinStreakArterial = bloodMats.arterialOpaqueMat;
+    this.matBloodPool = bloodMats.pooledAlphaMat;
+    this.matCastOffSpatter = bloodMats.splatterAlphaMat;
 
     // 4. Dark crimson soaked fabric cloth-wicking stain material (zero emissive)
     this.matClothStain = new StandardMaterial('mat_blood_cloth_wicking', scene);
@@ -694,38 +494,6 @@ export class BloodSimulationSystem {
     this.matHematoma.specularColor = new Color3(0.04, 0.02, 0.04);
     this.matHematoma.backFaceCulling = false;
     this.matHematoma.zOffset = -1.6;
-
-    // 6. Rich mirror-wet dark crimson Ground Blood Pool material (#2e0204–#3b0305, zero emissive)
-    this.matBloodPool = new PBRMaterial('mat_ground_blood_pool', scene);
-    this.matBloodPool.albedoTexture = this.poolTex;
-    this.matBloodPool.useAlphaFromAlbedoTexture = true;
-    this.matBloodPool.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matBloodPool.albedoColor = new Color3(0.21, 0.010, 0.016);
-    this.matBloodPool.emissiveColor = Color3.Black();
-    this.matBloodPool.alpha = 0.96;
-    this.matBloodPool.metallic = 0.0;
-    this.matBloodPool.roughness = 0.08;
-    this.matBloodPool.clearCoat.isEnabled = true;
-    this.matBloodPool.clearCoat.intensity = 1.0;
-    this.matBloodPool.clearCoat.roughness = 0.04;
-    this.matBloodPool.clearCoat.indexOfRefraction = 1.48;
-    this.matBloodPool.zOffset = -1.5;
-
-    // 7. Directional Cast-Off Blood Spatter floor material (#3a0305, zero emissive, liquid clearcoat)
-    this.matCastOffSpatter = new PBRMaterial('mat_cast_off_spatter', scene);
-    this.matCastOffSpatter.albedoTexture = this.castOffTex;
-    this.matCastOffSpatter.useAlphaFromAlbedoTexture = true;
-    this.matCastOffSpatter.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matCastOffSpatter.albedoColor = new Color3(0.25, 0.012, 0.018);
-    this.matCastOffSpatter.emissiveColor = Color3.Black();
-    this.matCastOffSpatter.alpha = 0.94;
-    this.matCastOffSpatter.metallic = 0.0;
-    this.matCastOffSpatter.roughness = 0.08;
-    this.matCastOffSpatter.clearCoat.isEnabled = true;
-    this.matCastOffSpatter.clearCoat.intensity = 1.0;
-    this.matCastOffSpatter.clearCoat.roughness = 0.04;
-    this.matCastOffSpatter.clearCoat.indexOfRefraction = 1.48;
-    this.matCastOffSpatter.zOffset = -1.7;
 
     this.groundPoolMesh = MeshBuilder.CreateDisc(
       'ground_blood_pool_disc',
@@ -2576,7 +2344,7 @@ export class BloodSimulationSystem {
             { radius: dotDia * 0.5, tessellation: 8 },
             this.scene
           );
-          dot.material = opts.isArterial ? this.matSkinStreakArterial : this.matSkinStreak;
+          dot.material = this.matCastOffSpatter;
           dot.isPickable = false;
           dot.metadata = { isBloodVisual: true };
           dot.parent = root;
@@ -2623,7 +2391,7 @@ export class BloodSimulationSystem {
             bru = dec;
             hematomaIsDecal = true;
           } else {
-            dec.dispose(false, true);
+            dec.dispose(false, false);
           }
         } catch {
           bru = null;
@@ -3003,6 +2771,7 @@ export class BloodSimulationSystem {
   /** Clean session reset: disposes all dynamic wound streaks, droplets, cast-off spatters, and particle systems; restores skin pallor */
   clearAll(): void {
     for (const d of this.droplets) {
+      d.mesh.material = null;
       d.mesh.dispose(false, false);
     }
     this.droplets.length = 0;
@@ -3031,6 +2800,7 @@ export class BloodSimulationSystem {
 
     for (const site of this.woundSites) {
       for (const m of site.meshes) {
+        m.material = null;
         m.dispose(false, false);
       }
       site.root.dispose(true, false);
@@ -3046,27 +2816,19 @@ export class BloodSimulationSystem {
     this.groundPoolMesh.setEnabled(false);
   }
 
-  /** Full teardown for scene disposal: frees all meshes, shared materials, cached textures, and root nodes */
+  /** Full teardown for scene disposal: frees owned meshes, cloth/hematoma materials, textures, and roots without disposing shared factory materials */
   dispose(): void {
     this.clearAll();
     this.cachedSkinMaterials.length = 0;
     if (!this.groundPoolMesh.isDisposed()) {
+      this.groundPoolMesh.material = null;
       this.groundPoolMesh.dispose(false, false);
     }
-    this.matArterialDrop.dispose(false, false);
-    this.matVenousDrop.dispose(false, false);
-    this.matSkinStreak.dispose(false, false);
-    this.matSkinStreakArterial.dispose(false, false);
     this.matClothStain.dispose(false, false);
     this.matHematoma.dispose(false, false);
-    this.matBloodPool.dispose(false, false);
-    this.matCastOffSpatter.dispose(false, false);
     this.dropletTex.dispose();
-    this.streakMaskTex.dispose();
     this.clothTex.dispose();
     this.hematomaTex.dispose();
-    this.poolTex.dispose();
-    this.castOffTex.dispose();
     if (!this.bodyBloodRoot.isDisposed()) this.bodyBloodRoot.dispose(false, false);
     if (!this.worldBloodRoot.isDisposed()) this.worldBloodRoot.dispose(false, false);
   }

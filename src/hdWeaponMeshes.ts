@@ -15,6 +15,7 @@ import {
   VertexBuffer,
   VertexData,
 } from '@babylonjs/core';
+import { getSharedBloodMaterials } from './bloodMaterialFactory';
 
 /**
  * Supported high-detail procedural weapon archetypes.
@@ -153,8 +154,6 @@ const DEFAULT_WORLD_UNITS_PER_CM = 0.01;
 const STUDIO_CUBE_SIZE = 16;
 const STUDIO_EQUIRECT_W = 64;
 const STUDIO_EQUIRECT_H = 32;
-const BLOOD_TEX_WIDTH = 256;
-const BLOOD_TEX_HEIGHT = 64;
 const BLOOD_SHELL_NORMAL_OFFSET = 0.00032;
 
 const BLADE_SURFACE_SUFFIXES: readonly string[] = [
@@ -177,8 +176,6 @@ interface WeaponInstanceState {
   readonly prefix: string;
   readonly ownedMaterials: Material[];
   readonly bloodMesh: Mesh | null;
-  bloodMat: PBRMaterial | null;
-  bloodTex: RawTexture | null;
 }
 
 /** Tracks per-weapon owned materials and blood-coat overlay state for clean updates & disposal. */
@@ -190,7 +187,6 @@ const studioReflectionCache = new WeakMap<Scene, BaseTexture>();
 /** Module-level cached RGBA pixel buffers so procedural textures are synthesized once. */
 let cachedStudioCubeFaces: Uint8Array[] | null = null;
 let cachedStudioEquirectPixels: Uint8Array | null = null;
-let cachedBloodMaskPixels: Uint8Array | null = null;
 
 interface WeaponMaterialSet {
   readonly spineSteel: PBRMaterial;
@@ -380,75 +376,6 @@ function getStudioReflectionFallback(scene: Scene): BaseTexture {
   });
 
   return refTex;
-}
-
-/**
- * Synthesizes a 256x64 RGBA wet dark-crimson blood mask with an organic irregular wavy
- * meniscus and forward streak drips centered around `u = 0.5`.
- * - `u < boundary(v)`: opaque glossy dark-crimson arterial/venous blood with subtle clot mottling
- * - `u ≈ boundary(v)`: slightly brighter wet ruby meniscus with smooth feathered edge
- * - `u > boundary(v)`: transparent (`alpha = 0`)
- */
-function getBloodMaskPixels(): Uint8Array {
-  if (cachedBloodMaskPixels) {
-    return cachedBloodMaskPixels;
-  }
-
-  const w = BLOOD_TEX_WIDTH;
-  const h = BLOOD_TEX_HEIGHT;
-  const data = new Uint8Array(w * h * 4);
-
-  for (let y = 0; y < h; y++) {
-    const v = y / h;
-    const a = v * Math.PI * 2;
-
-    // Periodic multi-harmonic irregular wet boundary curve around u = 0.50 (stays within [0.42, 0.606])
-    const wave =
-      0.032 * Math.sin(a * 2 + 0.4) +
-      0.022 * Math.sin(a * 5 - 1.1) +
-      0.015 * Math.cos(a * 9 + 2.3) +
-      0.009 * Math.sin(a * 15 - 0.6);
-    const dripStreak = 0.028 * Math.pow(Math.max(0, Math.sin(a * 3 + 1.2)), 6);
-    const boundaryU = 0.5 + wave + dripStreak;
-
-    for (let x = 0; x < w; x++) {
-      const u = x / (w - 1);
-      const idx = (y * w + x) * 4;
-      const distInside = boundaryU - u;
-
-      if (distInside <= -0.012) {
-        data[idx] = 90;
-        data[idx + 1] = 6;
-        data[idx + 2] = 10;
-        data[idx + 3] = 0;
-        continue;
-      }
-
-      // Smooth organic wet edge feathering
-      const edgeMask = smoothstep(-0.012, 0.026, distInside);
-      // Organic 2D venous/arterial pooling mottling
-      const mottle =
-        0.5 +
-        0.28 * Math.sin(u * 26 + a * 3) +
-        0.22 * Math.cos(u * 48 - a * 5 + 0.8);
-      const tipPooling = clamp(1 - u * 1.4, 0, 1);
-      const meniscusRim = 1 - smoothstep(0.0, 0.075, distInside);
-
-      // Rich wet crimson core (#8A0B13–#B80F1A) with vivid oxygenated ruby meniscus rim
-      const r = clamp(152 + 42 * mottle + 34 * meniscusRim - 12 * tipPooling, 134, 224);
-      const g = clamp(12 + 7 * mottle + 10 * meniscusRim, 9, 30);
-      const b = clamp(18 + 9 * mottle + 12 * meniscusRim, 13, 38);
-      const alpha = edgeMask * (0.88 + 0.10 * tipPooling - 0.14 * meniscusRim * (1 - mottle));
-
-      data[idx] = Math.round(r);
-      data[idx + 1] = Math.round(g);
-      data[idx + 2] = Math.round(b);
-      data[idx + 3] = Math.round(clamp(alpha, 0, 1) * 255);
-    }
-  }
-
-  cachedBloodMaskPixels = data;
-  return data;
 }
 
 function isBladeCoatTargetName(meshName: string): boolean {
@@ -2571,61 +2498,6 @@ function buildBladeBloodOverlayMesh(
   return bloodMesh;
 }
 
-function ensureBloodCoatMaterial(state: WeaponInstanceState): {
-  mat: PBRMaterial;
-  tex: RawTexture;
-} {
-  if (state.bloodMat && state.bloodTex) {
-    return { mat: state.bloodMat, tex: state.bloodTex };
-  }
-
-  const tex = new RawTexture(
-    getBloodMaskPixels(),
-    BLOOD_TEX_WIDTH,
-    BLOOD_TEX_HEIGHT,
-    Constants.TEXTUREFORMAT_RGBA,
-    state.scene,
-    false,
-    false,
-    Texture.BILINEAR_SAMPLINGMODE,
-    Constants.TEXTURETYPE_UNSIGNED_BYTE
-  );
-  tex.name = `${state.prefix}_blood_mask_tex`;
-  tex.hasAlpha = true;
-  tex.wrapU = Texture.CLAMP_ADDRESSMODE;
-  tex.wrapV = Texture.WRAP_ADDRESSMODE;
-  tex.uScale = 0.4;
-  tex.vScale = 1.0;
-
-  const mat = new PBRMaterial(`${state.prefix}_mat_blood_coat`, state.scene);
-  mat.albedoColor = new Color3(1, 1, 1);
-  mat.albedoTexture = tex;
-  mat.useAlphaFromAlbedoTexture = true;
-  mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-  mat.metallic = 0.0;
-  mat.roughness = 0.16;
-  mat.emissiveColor = new Color3(0.16, 0.01, 0.015);
-  mat.clearCoat.isEnabled = true;
-  mat.clearCoat.intensity = 0.9;
-  mat.clearCoat.roughness = 0.08;
-  if (!state.scene.environmentTexture) {
-    mat.reflectionTexture = getStudioReflectionFallback(state.scene);
-  }
-  mat.environmentIntensity = 1.25;
-  mat.directIntensity = 1.3;
-  mat.backFaceCulling = false;
-  mat.zOffset = -2;
-  mat.needDepthPrePass = false;
-
-  state.bloodMat = mat;
-  state.bloodTex = tex;
-  if (state.bloodMesh && !state.bloodMesh.isDisposed()) {
-    state.bloodMesh.material = mat;
-  }
-
-  return { mat, tex };
-}
-
 // ============================================================================
 // PUBLIC API
 // ============================================================================
@@ -2727,8 +2599,6 @@ export function buildHDWeaponMesh(
     prefix,
     ownedMaterials: [...mats.all],
     bloodMesh,
-    bloodMat: null,
-    bloodTex: null,
   });
 
   // Defensive pass guaranteeing every child mesh is non-pickable and uniformly scaled to worldUnitsPerCm
@@ -2748,7 +2618,8 @@ export function buildHDWeaponMesh(
 
 /**
  * Applies a glossy wet dark-crimson blood layer covering the weapon blade from the tip (`+Z`)
- * back along `depthRatio` (`0..1`) with an organic irregular wet edge mask.
+ * back along `depthRatio` (`0..1`) using the shared PBR `weaponStainAlphaMat`, driving stain
+ * strength strictly via `mesh.visibility` without mutating shared materials.
  *
  * Pass `depthRatio = 0` (or `intensity = 0`) to wipe the blade clean.
  *
@@ -2771,29 +2642,24 @@ export function setWeaponBloodStain(
 
   if (depth <= 0.002 || alpha <= 0.002) {
     state.bloodMesh.isVisible = false;
+    state.bloodMesh.visibility = 0;
     return;
   }
 
-  const { mat, tex } = ensureBloodCoatMaterial(state);
+  const { weaponStainAlphaMat } = getSharedBloodMaterials(state.scene);
+  if (state.bloodMesh.material !== weaponStainAlphaMat) {
+    state.bloodMesh.material = weaponStainAlphaMat;
+  }
 
-  // Maps vertex u in [0, 1] via u' = u * 0.40 + (0.61 - depth * 0.61):
-  // - u = 0 (tip) enters solid crimson immediately
-  // - u = depth aligns directly with the organic wavy wet edge mask around texU = 0.50
-  // - depth = 1.0 shifts entire blade [0..0.40] below the mask minimum (0.422) for 100% coverage
-  tex.uOffset = 0.61 - depth * 0.61;
-  mat.alpha = 0.30 + 0.70 * alpha;
-  mat.clearCoat.intensity = 0.55 + 0.35 * alpha;
-  mat.clearCoat.roughness = 0.08;
-  mat.emissiveColor.set(0.16 * alpha, 0.01 * alpha, 0.015 * alpha);
-
+  state.bloodMesh.visibility = clamp(alpha * (0.35 + 0.65 * depth), 0, 1);
   state.bloodMesh.isPickable = false;
   state.bloodMesh.isVisible = true;
 }
 
 /**
  * Safely disposes a weapon hierarchy created by {@link buildHDWeaponMesh}, including
- * all child meshes, blood-coat overlays, owned PBR materials, per-weapon textures, and the root
- * `TransformNode`, while preserving the scene-cached studio reflection texture.
+ * all child meshes, blood-coat overlays, owned PBR materials, and the root
+ * `TransformNode`, while preserving the scene-cached studio reflection texture and shared blood materials.
  */
 export function disposeHDWeaponMesh(root: TransformNode): void {
   if (!root || root.isDisposed()) return;
@@ -2805,7 +2671,10 @@ export function disposeHDWeaponMesh(root: TransformNode): void {
   for (let i = 0; i < childMeshes.length; i++) {
     const mesh = childMeshes[i];
     if (mesh.isDisposed()) continue;
-    if (!state && mesh.material) {
+    const isSharedBloodOverlay = Boolean(
+      (mesh.metadata as { isHDWeaponBloodOverlay?: boolean } | null)?.isHDWeaponBloodOverlay
+    );
+    if (!state && mesh.material && !isSharedBloodOverlay) {
       fallbackMaterials.add(mesh.material);
     }
     mesh.material = null;
@@ -2816,11 +2685,6 @@ export function disposeHDWeaponMesh(root: TransformNode): void {
     ? [...state.ownedMaterials]
     : Array.from(fallbackMaterials);
 
-  if (state?.bloodMat) {
-    state.bloodMat.albedoTexture = null;
-    matsToDispose.push(state.bloodMat);
-  }
-
   for (let i = 0; i < matsToDispose.length; i++) {
     const mat = matsToDispose[i];
     // Detach shared scene-cached studio reflection cubemap BEFORE disposing material
@@ -2828,10 +2692,6 @@ export function disposeHDWeaponMesh(root: TransformNode): void {
       mat.reflectionTexture = null;
     }
     mat.dispose(false, true);
-  }
-
-  if (state?.bloodTex) {
-    state.bloodTex.dispose();
   }
 
   weaponStateByRoot.delete(root);

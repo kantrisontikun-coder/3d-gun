@@ -22,6 +22,7 @@ import type { BloodSimulationSystem } from './scene/bloodSystem';
 import type { SlashSimulationResult } from './scene/slashEngine';
 import type { StabSimulationResult } from './scene/stabEngine';
 import type { ShotReport, SimulatorMode } from './types';
+import { applyWetSurfaceOptics, getSharedBloodMaterials } from './bloodMaterialFactory';
 
 // ============================================================================
 // Constants & Strict 60fps Mobile Budget Caps
@@ -529,17 +530,17 @@ function createMaterialCache(scene: Scene): MaterialCache {
   texIntestine.uScale = 3.2;
   texIntestine.vScale = 1.0;
 
+  const bloodMats = getSharedBloodMaterials(scene);
+
   const matIntestine = new PBRMaterial('visceral_mat_intestine', scene);
   matIntestine.albedoTexture = texIntestine;
-  matIntestine.albedoColor = new Color3(0.96, 0.90, 0.88);
-  matIntestine.emissiveColor = Color3.Black();
-  matIntestine.metallic = 0.02;
-  matIntestine.roughness = 0.18;
+  applyWetSurfaceOptics(matIntestine, scene, {
+    hexColor: '#F5E6E0',
+    roughness: 0.16,
+    clearCoatIntensity: 0.92,
+    clearCoatRoughness: 0.06,
+  });
   matIntestine.backFaceCulling = false;
-  matIntestine.clearCoat.isEnabled = true;
-  matIntestine.clearCoat.intensity = 1.0;
-  matIntestine.clearCoat.roughness = 0.08;
-  matIntestine.clearCoat.indexOfRefraction = 1.48;
 
   // 2a. Sculpted Liver material: deep wet brownish-maroon (#470d11, mirror clearcoat)
   const texOrgan = new DynamicTexture(
@@ -569,23 +570,20 @@ function createMaterialCache(scene: Scene): MaterialCache {
 
   const matLiver = new PBRMaterial('visceral_mat_liver', scene);
   matLiver.albedoTexture = texOrgan;
-  matLiver.albedoColor = new Color3(0.92, 0.82, 0.80);
-  matLiver.emissiveColor = Color3.Black();
-  matLiver.metallic = 0.02;
-  matLiver.roughness = 0.14;
-  matLiver.clearCoat.isEnabled = true;
-  matLiver.clearCoat.intensity = 1.0;
-  matLiver.clearCoat.roughness = 0.06;
-  matLiver.clearCoat.indexOfRefraction = 1.5;
+  applyWetSurfaceOptics(matLiver, scene, {
+    hexColor: '#EBD1CC',
+    roughness: 0.12,
+    clearCoatIntensity: 0.95,
+    clearCoatRoughness: 0.05,
+  });
 
   const matLiverCutFace = new PBRMaterial('visceral_mat_liver_cut', scene);
-  matLiverCutFace.albedoColor = new Color3(0.28, 0.016, 0.024);
-  matLiverCutFace.emissiveColor = Color3.Black();
-  matLiverCutFace.metallic = 0.0;
-  matLiverCutFace.roughness = 0.10;
-  matLiverCutFace.clearCoat.isEnabled = true;
-  matLiverCutFace.clearCoat.intensity = 1.0;
-  matLiverCutFace.clearCoat.roughness = 0.05;
+  applyWetSurfaceOptics(matLiverCutFace, scene, {
+    hexColor: '#4A080C',
+    roughness: 0.10,
+    clearCoatIntensity: 0.95,
+    clearCoatRoughness: 0.05,
+  });
 
   // 2b. Sculpted Stomach material: fleshy pinkish-red (#b85d63, serosa capillaries, clearcoat)
   const texStomach = new DynamicTexture(
@@ -621,38 +619,32 @@ function createMaterialCache(scene: Scene): MaterialCache {
 
   const matStomach = new PBRMaterial('visceral_mat_stomach', scene);
   matStomach.albedoTexture = texStomach;
-  matStomach.albedoColor = new Color3(0.96, 0.88, 0.88);
-  matStomach.emissiveColor = Color3.Black();
-  matStomach.metallic = 0.02;
-  matStomach.roughness = 0.16;
-  matStomach.clearCoat.isEnabled = true;
-  matStomach.clearCoat.intensity = 1.0;
-  matStomach.clearCoat.roughness = 0.07;
-  matStomach.clearCoat.indexOfRefraction = 1.48;
+  applyWetSurfaceOptics(matStomach, scene, {
+    hexColor: '#F5E0E0',
+    roughness: 0.15,
+    clearCoatIntensity: 0.92,
+    clearCoatRoughness: 0.06,
+  });
 
   // 2c. Sculpted Spleen material: deep wet purplish-crimson (#3a0a18, clearcoat)
   const matSpleen = new PBRMaterial('visceral_mat_spleen', scene);
   matSpleen.albedoTexture = texOrgan;
-  matSpleen.albedoColor = new Color3(0.66, 0.34, 0.56);
-  matSpleen.emissiveColor = Color3.Black();
-  matSpleen.metallic = 0.02;
-  matSpleen.roughness = 0.14;
-  matSpleen.clearCoat.isEnabled = true;
-  matSpleen.clearCoat.intensity = 1.0;
-  matSpleen.clearCoat.roughness = 0.06;
-  matSpleen.clearCoat.indexOfRefraction = 1.5;
+  applyWetSurfaceOptics(matSpleen, scene, {
+    hexColor: '#A8578F',
+    roughness: 0.12,
+    clearCoatIntensity: 0.95,
+    clearCoatRoughness: 0.05,
+  });
 
   // Generic dark visceral tissue chunk material (for gunshot exit fragments)
   const matVisceralOrgan = new PBRMaterial('visceral_mat_organ', scene);
   matVisceralOrgan.albedoTexture = texOrgan;
-  matVisceralOrgan.albedoColor = new Color3(0.86, 0.72, 0.72);
-  matVisceralOrgan.emissiveColor = Color3.Black();
-  matVisceralOrgan.metallic = 0.02;
-  matVisceralOrgan.roughness = 0.16;
-  matVisceralOrgan.clearCoat.isEnabled = true;
-  matVisceralOrgan.clearCoat.intensity = 0.98;
-  matVisceralOrgan.clearCoat.roughness = 0.06;
-  matVisceralOrgan.clearCoat.indexOfRefraction = 1.5;
+  applyWetSurfaceOptics(matVisceralOrgan, scene, {
+    hexColor: '#DBB8B8',
+    roughness: 0.14,
+    clearCoatIntensity: 0.92,
+    clearCoatRoughness: 0.06,
+  });
 
   // 3. Pale-yellow bloody omentum / mesentery tissue ribbon (zero emissive, wet clearcoat)
   const texOmentum = new DynamicTexture(
@@ -682,7 +674,7 @@ function createMaterialCache(scene: Scene): MaterialCache {
     const r = 5 + detHash(i * 15.7) * 15;
     const g = ctxM.createRadialGradient(cx, cy, 1, cx, cy, r);
     g.addColorStop(0, 'rgba(96, 8, 14, 0.78)');
-    g.addColorStop(1, 'rgba(96, 8, 14, 0)');
+    g.addColorStop(1, 'rgba(118, 8, 12, 0)');
     ctxM.fillStyle = g;
     ctxM.beginPath();
     ctxM.arc(cx, cy, r, 0, Math.PI * 2);
@@ -692,16 +684,15 @@ function createMaterialCache(scene: Scene): MaterialCache {
 
   const matOmentum = new PBRMaterial('visceral_mat_omentum', scene);
   matOmentum.albedoTexture = texOmentum;
-  matOmentum.albedoColor = new Color3(0.96, 0.91, 0.80);
-  matOmentum.emissiveColor = Color3.Black();
+  applyWetSurfaceOptics(matOmentum, scene, {
+    hexColor: '#F5E8CC',
+    roughness: 0.18,
+    clearCoatIntensity: 0.88,
+    clearCoatRoughness: 0.07,
+  });
   matOmentum.alpha = 0.90;
-  matOmentum.metallic = 0.0;
-  matOmentum.roughness = 0.22;
   matOmentum.backFaceCulling = false;
   matOmentum.twoSidedLighting = true;
-  matOmentum.clearCoat.isEnabled = true;
-  matOmentum.clearCoat.intensity = 0.92;
-  matOmentum.clearCoat.roughness = 0.09;
 
   // 4. Pale off-white bone & tracheal cartilage rings
   const texBone = new DynamicTexture(
@@ -720,8 +711,8 @@ function createMaterialCache(scene: Scene): MaterialCache {
   }
   const bGrad = ctxB.createLinearGradient(0, 0, 0, 128);
   bGrad.addColorStop(0, 'rgba(110, 14, 18, 0.38)');
-  bGrad.addColorStop(0.24, 'rgba(110, 14, 18, 0)');
-  bGrad.addColorStop(0.76, 'rgba(110, 14, 18, 0)');
+  bGrad.addColorStop(0.24, 'rgba(118, 8, 12, 0)');
+  bGrad.addColorStop(0.76, 'rgba(118, 8, 12, 0)');
   bGrad.addColorStop(1, 'rgba(98, 10, 14, 0.42)');
   ctxB.fillStyle = bGrad;
   ctxB.fillRect(0, 0, 128, 128);
@@ -739,104 +730,36 @@ function createMaterialCache(scene: Scene): MaterialCache {
 
   // 5. Dark crimson tendon / vessel strands
   const matTendonVessel = new PBRMaterial('visceral_mat_tendon_vessel', scene);
-  matTendonVessel.albedoColor = new Color3(0.26, 0.02, 0.03);
-  matTendonVessel.emissiveColor = Color3.Black();
-  matTendonVessel.metallic = 0.02;
-  matTendonVessel.roughness = 0.16;
+  applyWetSurfaceOptics(matTendonVessel, scene, {
+    hexColor: '#5C0B10',
+    roughness: 0.14,
+    clearCoatIntensity: 0.90,
+    clearCoatRoughness: 0.06,
+  });
   matTendonVessel.backFaceCulling = false;
-  matTendonVessel.clearCoat.isEnabled = true;
-  matTendonVessel.clearCoat.intensity = 0.95;
-  matTendonVessel.clearCoat.roughness = 0.07;
 
   // 6. Glossy crimson lung lobe (Case 5 chest slash)
   const matLungLobe = new PBRMaterial('visceral_mat_lung_lobe', scene);
-  matLungLobe.albedoColor = new Color3(0.56, 0.10, 0.14);
-  matLungLobe.emissiveColor = Color3.Black();
-  matLungLobe.metallic = 0.02;
-  matLungLobe.roughness = 0.18;
-  matLungLobe.clearCoat.isEnabled = true;
-  matLungLobe.clearCoat.intensity = 0.96;
-  matLungLobe.clearCoat.roughness = 0.07;
+  applyWetSurfaceOptics(matLungLobe, scene, {
+    hexColor: '#9E2A32',
+    roughness: 0.16,
+    clearCoatIntensity: 0.92,
+    clearCoatRoughness: 0.06,
+  });
 
   // 7. Pale pinkish-grey bloody brain parenchyma (Case 8 cranial exit/slash)
   const matBrainTissue = new PBRMaterial('visceral_mat_brain_tissue', scene);
-  matBrainTissue.albedoColor = new Color3(0.76, 0.56, 0.55);
-  matBrainTissue.emissiveColor = Color3.Black();
-  matBrainTissue.metallic = 0.02;
-  matBrainTissue.roughness = 0.22;
-  matBrainTissue.clearCoat.isEnabled = true;
-  matBrainTissue.clearCoat.intensity = 0.88;
-  matBrainTissue.clearCoat.roughness = 0.10;
+  applyWetSurfaceOptics(matBrainTissue, scene, {
+    hexColor: '#C49490',
+    roughness: 0.20,
+    clearCoatIntensity: 0.85,
+    clearCoatRoughness: 0.08,
+  });
 
-  // 8. Dark oxygenated crimson pulsatile arterial spurt arc (zero emissive, mirror wet)
-  const matArterialArc = new PBRMaterial('visceral_mat_arterial_arc', scene);
-  matArterialArc.albedoColor = new Color3(0.32, 0.016, 0.022);
-  matArterialArc.emissiveColor = Color3.Black();
-  matArterialArc.alpha = 0.92;
-  matArterialArc.metallic = 0.0;
-  matArterialArc.roughness = 0.08;
-  matArterialArc.backFaceCulling = false;
-  matArterialArc.clearCoat.isEnabled = true;
-  matArterialArc.clearCoat.intensity = 1.0;
-  matArterialArc.clearCoat.roughness = 0.04;
-
-  // 9. Glossy dark-crimson floor organ skid-trail mask & material (zero emissive, liquid clearcoat)
-  const texSkid = new DynamicTexture(
-    'visceral_tex_skid_trail',
-    { width: 64, height: 128 },
-    scene,
-    true
-  );
-  texSkid.hasAlpha = true;
-  textures.push(texSkid);
-  const ctxSk = texSkid.getContext() as unknown as CanvasRenderingContext2D;
-  ctxSk.clearRect(0, 0, 64, 128);
-  const skGradX = ctxSk.createLinearGradient(0, 0, 64, 0);
-  skGradX.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
-  skGradX.addColorStop(0.18, 'rgba(230, 222, 222, 0.72)');
-  skGradX.addColorStop(0.50, 'rgba(196, 188, 188, 0.96)');
-  skGradX.addColorStop(0.82, 'rgba(230, 222, 222, 0.72)');
-  skGradX.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-  ctxSk.fillStyle = skGradX;
-  ctxSk.fillRect(0, 0, 64, 128);
-  ctxSk.globalCompositeOperation = 'destination-in';
-  const skGradY = ctxSk.createLinearGradient(0, 0, 0, 128);
-  skGradY.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
-  skGradY.addColorStop(0.08, 'rgba(255, 255, 255, 0.96)');
-  skGradY.addColorStop(0.88, 'rgba(255, 255, 255, 0.92)');
-  skGradY.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-  ctxSk.fillStyle = skGradY;
-  ctxSk.fillRect(0, 0, 64, 128);
-  ctxSk.globalCompositeOperation = 'source-over';
-  texSkid.update();
-
-  const matSkidTrail = new PBRMaterial('visceral_mat_skid_trail', scene);
-  matSkidTrail.albedoTexture = texSkid;
-  matSkidTrail.useAlphaFromAlbedoTexture = true;
-  matSkidTrail.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-  matSkidTrail.albedoColor = new Color3(0.21, 0.010, 0.016);
-  matSkidTrail.emissiveColor = Color3.Black();
-  matSkidTrail.alpha = 0.95;
-  matSkidTrail.metallic = 0.0;
-  matSkidTrail.roughness = 0.08;
-  matSkidTrail.clearCoat.isEnabled = true;
-  matSkidTrail.clearCoat.intensity = 1.0;
-  matSkidTrail.clearCoat.roughness = 0.04;
-  matSkidTrail.clearCoat.indexOfRefraction = 1.48;
-  matSkidTrail.backFaceCulling = false;
-  matSkidTrail.zOffset = -1.8;
-
-  // 10. Fallback floor stain material (only used if bloodSystem is null; zero emissive, clearcoat)
-  const matFallbackStain = new PBRMaterial('visceral_mat_fallback_stain', scene);
-  matFallbackStain.albedoColor = new Color3(0.20, 0.009, 0.015);
-  matFallbackStain.emissiveColor = Color3.Black();
-  matFallbackStain.alpha = 0.95;
-  matFallbackStain.metallic = 0.0;
-  matFallbackStain.roughness = 0.08;
-  matFallbackStain.clearCoat.isEnabled = true;
-  matFallbackStain.clearCoat.intensity = 1.0;
-  matFallbackStain.clearCoat.roughness = 0.04;
-  matFallbackStain.clearCoat.indexOfRefraction = 1.48;
+  // 8–10. Shared factory PBR blood materials (NEVER disposed by VisceralPhysicsEngine)
+  const matArterialArc = bloodMats.arterialOpaqueMat;
+  const matSkidTrail = bloodMats.splatterAlphaMat;
+  const matFallbackStain = bloodMats.pooledAlphaMat;
 
   return {
     matIntestine,
@@ -3922,26 +3845,29 @@ export class VisceralPhysicsEngine {
     this.organPhysics?.setAbdominalOrgansHidden(false);
   }
 
-  /** Permanently disposes all spawned geometry, shared cached materials, textures, and roots. */
+  /** Permanently disposes all spawned geometry, owned organ materials, textures, and roots without disposing shared blood factory materials. */
   public dispose(): void {
     if (this.disposed) return;
     this.reset();
     this.disposed = true;
 
-    this.mats.matIntestine.dispose(false, false);
-    this.mats.matLiver.dispose(false, false);
-    this.mats.matLiverCutFace.dispose(false, false);
-    this.mats.matStomach.dispose(false, false);
-    this.mats.matSpleen.dispose(false, false);
-    this.mats.matVisceralOrgan.dispose(false, false);
-    this.mats.matOmentum.dispose(false, false);
-    this.mats.matBoneCartilage.dispose(false, false);
-    this.mats.matTendonVessel.dispose(false, false);
-    this.mats.matLungLobe.dispose(false, false);
-    this.mats.matBrainTissue.dispose(false, false);
-    this.mats.matArterialArc.dispose(false, false);
-    this.mats.matSkidTrail.dispose(false, false);
-    this.mats.matFallbackStain.dispose(false, false);
+    const ownedMats: readonly PBRMaterial[] = [
+      this.mats.matIntestine,
+      this.mats.matLiver,
+      this.mats.matLiverCutFace,
+      this.mats.matStomach,
+      this.mats.matSpleen,
+      this.mats.matVisceralOrgan,
+      this.mats.matOmentum,
+      this.mats.matBoneCartilage,
+      this.mats.matTendonVessel,
+      this.mats.matLungLobe,
+      this.mats.matBrainTissue,
+    ];
+    for (let i = 0; i < ownedMats.length; i++) {
+      ownedMats[i].reflectionTexture = null;
+      ownedMats[i].dispose(false, false);
+    }
     for (let i = 0; i < this.mats.textures.length; i++) {
       this.mats.textures[i].dispose();
     }
