@@ -1240,6 +1240,7 @@ export class BallisticsSceneManager {
     // Interrupt guard: snap any paused/scrubbed latest viscera & orifice state to resting u = 1.0 before switching modes
     this.visceralPhysics?.commitLatestToFinal();
     this.orificeBleeding?.commitLatestToFinal();
+    this.ballistics?.commitLatestShotToFinal();
     const prevMode = this.simulatorMode;
     this.simulatorMode = mode;
 

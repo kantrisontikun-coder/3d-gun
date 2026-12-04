@@ -20,6 +20,7 @@ import {
   ORGAN_MEDICAL_DATA,
 } from '../data/medicalData';
 import { computeBallisticsAtDistance } from '../data/weapons';
+import { FirearmWoundVisuals } from '../firearmExitWoundVisuals';
 import type {
   BoneFragmentResult,
   GraphicsQualityMode,
@@ -232,76 +233,6 @@ function createEntryWoundTexture(
   return tex;
 }
 
-/** Builds an unmistakable procedural forensic Exit Wound texture (irregular stellate everted laceration) */
-function createExitWoundTexture(name: string, scene: Scene): DynamicTexture {
-  const size = 256;
-  const tex = new DynamicTexture(name, { width: size, height: size }, scene, true);
-  tex.hasAlpha = true;
-  const ctx = tex.getContext() as CanvasRenderingContext2D;
-  const cx = size / 2;
-  const cy = size / 2;
-  ctx.clearRect(0, 0, size, size);
-
-  // Outer tissue bruising & blood splatter halo
-  const halo = ctx.createRadialGradient(cx, cy, 20, cx, cy, 120);
-  halo.addColorStop(0, 'rgba(160, 12, 24, 0.92)');
-  halo.addColorStop(0.5, 'rgba(195, 24, 38, 0.56)');
-  halo.addColorStop(0.82, 'rgba(150, 18, 28, 0.22)');
-  halo.addColorStop(1, 'rgba(140, 10, 20, 0)');
-  ctx.fillStyle = halo;
-  ctx.beginPath();
-  ctx.arc(cx, cy, 120, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Jagged everted stellate tear polygon (7 asymmetric star spikes)
-  const spikes = 7;
-  ctx.beginPath();
-  for (let i = 0; i <= spikes * 2; i++) {
-    const a = (i / (spikes * 2)) * Math.PI * 2;
-    const isOuter = i % 2 === 0;
-    const jitter = ((i * 29) % 19) - 9;
-    const r = isOuter ? 88 + jitter * 1.6 : 36 + jitter * 0.7;
-    const px = cx + Math.cos(a) * r;
-    const py = cy + Math.sin(a) * r;
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
-  ctx.closePath();
-  ctx.fillStyle = 'rgba(110, 8, 18, 0.96)';
-  ctx.fill();
-  ctx.lineWidth = 4.5;
-  ctx.strokeStyle = 'rgba(248, 72, 88, 0.9)';
-  ctx.stroke();
-
-  // Deep irregular dark cavity core
-  ctx.beginPath();
-  for (let i = 0; i <= spikes * 2; i++) {
-    const a = (i / (spikes * 2)) * Math.PI * 2 + 0.14;
-    const isOuter = i % 2 === 0;
-    const r = isOuter ? 48 : 22;
-    const px = cx + Math.cos(a) * r;
-    const py = cy + Math.sin(a) * r;
-    if (i === 0) ctx.moveTo(px, py);
-    else ctx.lineTo(px, py);
-  }
-  ctx.closePath();
-  ctx.fillStyle = '#140305';
-  ctx.fill();
-
-  // Outward blood splatter droplets
-  for (let i = 0; i < 22; i++) {
-    const ang = (i * 1.97) % (Math.PI * 2);
-    const dist = 76 + ((i * 23) % 42);
-    ctx.fillStyle = 'rgba(175, 16, 30, 0.78)';
-    ctx.beginPath();
-    ctx.arc(cx + Math.cos(ang) * dist, cy + Math.sin(ang) * dist, 2.2 + (i % 4), 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  tex.update();
-  return tex;
-}
-
 export interface BallisticsEngineHooks {
   onPenetrationAutoXRay?: (progress01: number) => void;
   onScrubberStateChanged?: (state: ReplayScrubberState) => void;
@@ -319,6 +250,8 @@ export class BallisticsEngine {
   private readonly pinsOverlayEl: HTMLDivElement;
 
   private readonly shotVisuals: ShotVisualRecord[] = [];
+  /** Forensic entry/exit/retained wound renderer (replaces the legacy symmetric star exit decal) */
+  private readonly woundVisuals: FirearmWoundVisuals;
   private readonly shotHistory: ShotReport[] = [];
   private shotCounter = 0;
   private slowMoSpeed: SlowMoSpeed = 'slow'; // Default 2.0s Slow-Mo so users see every phase clearly
@@ -340,7 +273,6 @@ export class BallisticsEngine {
   private readonly matEntryIntermediate: StandardMaterial;
   private readonly matEntryClose: StandardMaterial;
   private readonly matEntryContact: StandardMaterial;
-  private readonly matExitStellate: StandardMaterial;
   private readonly matRetained: StandardMaterial;
   private readonly matRetainedBeacon: StandardMaterial;
   private readonly matTempCavity: StandardMaterial;
@@ -440,7 +372,7 @@ export class BallisticsEngine {
     );
     this.matEntryClose = makeDecalMat('mat_decal_entry_close', createEntryWoundTexture('tex_entry_close', 'close', scene));
     this.matEntryContact = makeDecalMat('mat_decal_entry_contact', createEntryWoundTexture('tex_entry_contact', 'contact', scene));
-    this.matExitStellate = makeDecalMat('mat_decal_exit_stellate', createExitWoundTexture('tex_exit_stellate', scene));
+    this.woundVisuals = new FirearmWoundVisuals(scene);
 
     this.matRetained = new StandardMaterial('mat_ballistics_retained', scene);
     this.matRetained.diffuseColor = new Color3(0.98, 0.72, 0.22);
@@ -566,6 +498,7 @@ export class BallisticsEngine {
 
   setXRayMode(enabled: boolean): void {
     this.xrayEnabled = enabled;
+    this.woundVisuals.setXRayVisible(enabled);
     for (let i = 0; i < this.shotVisuals.length; i++) {
       const sv = this.shotVisuals[i];
       const showTempCavity = enabled && sv.progress >= 0.35 && sv.progress < 0.98;
@@ -1434,6 +1367,8 @@ export class BallisticsEngine {
     baseRay: Ray,
     muzzleOrigin?: Vector3
   ): void {
+    // Snap the previous shot's wounds to t = 1.0 so they never vanish when a new shot is fired
+    this.woundVisuals.commitLatestToFinal();
     // Finalize any earlier in-progress shot so rapid multi-shots NEVER leave transient VFX frozen mid-flight
     for (let i = 0; i < this.shotVisuals.length; i++) {
       const prevSv = this.shotVisuals[i];
@@ -1643,6 +1578,34 @@ export class BallisticsEngine {
         entryRippleMesh.isVisible = false;
       }
 
+      // 4c. Forensic wounds: asymmetric exit decal + rim fragments, close-range ENTRY fouling,
+      // and near-exit subcutaneous bulge + X-Ray-only retained bullet (timeline driven by setShotProgress)
+      const woundResult = isDetailed
+        ? this.woundVisuals.spawnWound({
+            shotId: report.shotNumber,
+            pelletIndex: proj.pelletIndex,
+            isPrimaryPellet: idx === 0,
+            weapon,
+            distanceMeters: report.ballistics.distanceMeters,
+            hitBone: proj.hitBone,
+            residualVelocityMs: proj.residualVelocityMs,
+            isThroughAndThrough: proj.isThroughAndThrough,
+            isRetained: proj.isRetained,
+            entryPoint: entry,
+            entryNormal: eNorm,
+            entryDirection: tissueDir,
+            exitPoint: proj.isThroughAndThrough && proj.exitPoint ? end : null,
+            exitNormal:
+              proj.isThroughAndThrough && proj.exitNormal
+                ? new Vector3(proj.exitNormal.x, proj.exitNormal.y, proj.exitNormal.z).normalize()
+                : null,
+            exitDirection: seg2Dir,
+            retainedEnd: proj.isRetained ? end : null,
+            trackLengthCm: proj.trackLengthCm,
+            bodyParent: bodyShotRoot,
+          })
+        : null;
+
       // 5. Exit Wound Decal + Post-Exit Tail + Blood Spray OR Deformed Retained Bullet
       let exitMarker: TransformNode | null = null;
       let exitTentMesh: Mesh | null = null;
@@ -1664,15 +1627,7 @@ export class BallisticsEngine {
 
         // Anatomically bounded exit wound diameter (clearly larger than entry, capped <= 5.2 cm)
         const exitDiam = Math.min(0.052, entryBaseDiam * Math.min(2.6, proj.exitToEntryRatio) * 1.12);
-        const exitDisc = MeshBuilder.CreateDisc(
-          `exit_decal_${report.shotNumber}_${proj.pelletIndex}`,
-          { radius: exitDiam * 0.5, tessellation: 24 },
-          this.scene
-        );
-        exitDisc.rotation.x = Math.PI / 2;
-        exitDisc.material = this.matExitStellate;
-        exitDisc.parent = exitMarker;
-        exitDisc.isPickable = false;
+        // Exit wound visuals are rendered by FirearmWoundVisuals (asymmetric forensic decals) — no legacy disc here
         exitMarker.setEnabled(false);
 
         // 5a. Phase 4 Slow-Mo Skin Tenting bulge right before exit rupture (High graphics mode only)
@@ -1734,7 +1689,7 @@ export class BallisticsEngine {
             sprayDroplets.push({ mesh: drop, dir: dDir, speed: 0.18 + (d % 5) * 0.055 });
           }
         }
-      } else if (proj.isRetained && isDetailed) {
+      } else if (proj.isRetained && isDetailed && !woundResult?.hasSubcutaneousBullet) {
         // Deformed / Mushroomed Retained Bullet embedded at exact stopping point (body-attached!)
         retainedMarker = new TransformNode(`retained_mk_${report.shotNumber}_${proj.pelletIndex}`, this.scene);
         retainedMarker.parent = bodyShotRoot;
@@ -2023,6 +1978,7 @@ export class BallisticsEngine {
   private disposeSingleShotVisual(sv: ShotVisualRecord): void {
     const idx = this.shotVisuals.indexOf(sv);
     if (idx >= 0) this.shotVisuals.splice(idx, 1);
+    this.woundVisuals.releaseShot(sv.shotNumber);
 
     if (!sv.root.isDisposed()) {
       for (const childMesh of sv.root.getChildMeshes(false)) {
@@ -2056,6 +2012,9 @@ export class BallisticsEngine {
     u: number,
     isLatestShot: boolean
   ): void {
+    // Deterministic wound reveal (entry fouling / exit decal / fragments / subcutaneous bulge / X-Ray bullet)
+    this.woundVisuals.setShotProgress(sv.shotNumber, u);
+
     // Re-sync progressive organ highlights for the latest shot while preserving earlier shots AND Stab/Slash wounds
     if (isLatestShot) {
       this.organsRig.clearAllDamageHighlights();
@@ -2351,11 +2310,23 @@ export class BallisticsEngine {
     });
   }
 
+  /** Snaps the latest shot (and its wounds) to u = 1.0 and stops playback — used when switching simulator modes mid-replay */
+  commitLatestShotToFinal(): void {
+    this.woundVisuals.commitLatestToFinal();
+    const last = this.getLatestVisual();
+    if (!last || last.progress >= 1) return;
+    last.progress = 1;
+    last.playing = false;
+    this.applyShotAtProgress(last, 1, true);
+    this.emitScrubberState();
+  }
+
   clearAllShots(): void {
     for (const sv of [...this.shotVisuals]) {
       this.disposeSingleShotVisual(sv);
     }
     this.shotVisuals.length = 0;
+    this.woundVisuals.reset();
     this.shotHistory.length = 0;
     this.shotCounter = 0;
     this.autoXRayTriggeredForLatest = false;
