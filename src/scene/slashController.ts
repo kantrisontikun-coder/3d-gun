@@ -68,8 +68,17 @@ export interface SlashSeverExecutedEvent {
   readonly zOffsetSlot: number;
 }
 
+export interface SlashContactEvent {
+  readonly woundId: string;
+  readonly result: SlashSimulationResult;
+  readonly willSever: boolean;
+  readonly slashStartT: number;
+}
+
 export interface SlashControllerCallbacks {
   readonly onStateChanged?: (state: SlashUiState) => void;
+  readonly onSlashContact?: (event: SlashContactEvent) => void;
+  readonly onBeforeSever?: () => void;
   readonly onSlashCommitted?: (event: SlashCommittedEvent) => void;
   readonly onSeverExecuted?: (event: SlashSeverExecutedEvent) => void;
   readonly onSlashCompleted?: (report: SlashTraumaReport) => void;
@@ -77,6 +86,8 @@ export interface SlashControllerCallbacks {
   readonly onAutoXRayRequest?: () => void;
   readonly onMessage?: (msg: string) => void;
   readonly onReplayStateChanged?: (state: ReplayScrubberState) => void;
+  readonly onLiveProgress?: (progress01: number) => void;
+  readonly withRestPose?: <T>(fn: () => T) => T;
 }
 
 interface PendingSeverPlan {
@@ -1345,11 +1356,15 @@ export class SlashController {
     }
   }
 
+  private runAtRestPose<T>(fn: () => T): T {
+    return this.callbacks.withRestPose ? this.callbacks.withRestPose(fn) : fn();
+  }
+
   private sampleDrawHitAt(clientX: number, clientY: number): void {
     const rect = this.canvas.getBoundingClientRect();
     const ray = this.scene.createPickingRay(clientX - rect.left, clientY - rect.top, null, this.camera, false);
     if (!isFiniteVec3(ray.direction) || ray.direction.lengthSquared() < 1e-8) return;
-    const pick = this.scene.pickWithRay(ray, isOuterBodyMesh, false);
+    const pick = this.runAtRestPose(() => this.scene.pickWithRay(ray, isOuterBodyMesh, false));
     if (!pick || !pick.hit || !isFiniteVec3(pick.pickedPoint)) {
       if (this.activeRun.length > 0) { this.strokeRuns.push(this.activeRun); this.activeRun = []; }
       return;
@@ -1389,7 +1404,7 @@ export class SlashController {
     const rect = this.canvas.getBoundingClientRect();
     const ray = this.scene.createPickingRay(clientX - rect.left, clientY - rect.top, null, this.camera, false);
     if (!isFiniteVec3(ray.direction) || ray.direction.lengthSquared() < 1e-8) return;
-    const pick = this.scene.pickWithRay(ray, isOuterBodyMesh, false);
+    const pick = this.runAtRestPose(() => this.scene.pickWithRay(ray, isOuterBodyMesh, false));
     if (!pick || !pick.hit || !isFiniteVec3(pick.pickedPoint)) return;
     const rawN = pick.getNormal(true);
     const norm = isFiniteVec3(rawN) && rawN.lengthSquared() > 1e-6 ? rawN.normalize() : ray.direction.scale(-1).normalize();
@@ -1410,23 +1425,25 @@ export class SlashController {
 
     const runs: RawArcSample[][] = [];
     let currentRun: RawArcSample[] = [];
-    for (let i = 0; i < 25; i++) {
-      const origin = anchorPoint.add(sweepAxis.scale((i / 24 - 0.5) * spanWorld)).subtract(v.scale(0.24));
-      const pick = this.scene.pickWithRay(new Ray(origin, v, 0.59), isOuterBodyMesh, false);
-      if (!pick || !pick.hit || !isFiniteVec3(pick.pickedPoint)) {
-        if (currentRun.length > 0) { runs.push(currentRun); currentRun = []; }
-        continue;
+    this.runAtRestPose(() => {
+      for (let i = 0; i < 25; i++) {
+        const origin = anchorPoint.add(sweepAxis.scale((i / 24 - 0.5) * spanWorld)).subtract(v.scale(0.24));
+        const pick = this.scene.pickWithRay(new Ray(origin, v, 0.59), isOuterBodyMesh, false);
+        if (!pick || !pick.hit || !isFiniteVec3(pick.pickedPoint)) {
+          if (currentRun.length > 0) { runs.push(currentRun); currentRun = []; }
+          continue;
+        }
+        const pt = pick.pickedPoint.clone();
+        const rawN = pick.getNormal(true);
+        const norm = isFiniteVec3(rawN) && rawN.lengthSquared() > 1e-6 ? rawN.normalize() : v.scale(-1);
+        if (currentRun.length > 0) {
+          const d = Vector3.Distance(currentRun[currentRun.length - 1].point, pt);
+          if (d < MIN_HIT_SPACING_WORLD) continue;
+          if (d > MAX_CONTIGUOUS_GAP_WORLD) { runs.push(currentRun); currentRun = [{ point: pt, normal: norm }]; continue; }
+        }
+        currentRun.push({ point: pt, normal: norm });
       }
-      const pt = pick.pickedPoint.clone();
-      const rawN = pick.getNormal(true);
-      const norm = isFiniteVec3(rawN) && rawN.lengthSquared() > 1e-6 ? rawN.normalize() : v.scale(-1);
-      if (currentRun.length > 0) {
-        const d = Vector3.Distance(currentRun[currentRun.length - 1].point, pt);
-        if (d < MIN_HIT_SPACING_WORLD) continue;
-        if (d > MAX_CONTIGUOUS_GAP_WORLD) { runs.push(currentRun); currentRun = [{ point: pt, normal: norm }]; continue; }
-      }
-      currentRun.push({ point: pt, normal: norm });
-    }
+    });
     if (currentRun.length > 0) runs.push(currentRun);
 
     let bestRun: RawArcSample[] = [], bestScore = -Infinity;
@@ -1640,11 +1657,13 @@ export class SlashController {
     const woundId = `slash_${slot.sequenceNumber}`;
 
     const bladePitchRad = (this.bladePitchDeg * Math.PI) / 180;
-    const rawResult = simulateSlash({
-      scene: this.scene, organsRig: this.organsRig, arcPoints: arc.points, arcNormals: arc.normals,
-      cameraViewDir: viewDir, swingForceN: this.swingForceN, bladePitchRad,
-      preset, slashNumber: this.slashCounter, characterBounds: this.getCharacterBounds(),
-    });
+    const rawResult = this.runAtRestPose(() =>
+      simulateSlash({
+        scene: this.scene, organsRig: this.organsRig, arcPoints: arc.points, arcNormals: arc.normals,
+        cameraViewDir: viewDir, swingForceN: this.swingForceN, bladePitchRad,
+        preset, slashNumber: this.slashCounter, characterBounds: this.getCharacterBounds(),
+      })
+    );
     if (!rawResult) {
       this.emitState();
       return null;
@@ -1655,15 +1674,17 @@ export class SlashController {
     if (this.dismembermentEnabled && this.dismembermentController) {
       const cutPlane = computeSlashCutPlane(rawResult.arcPoints, rawResult.tangents, rawResult.cutDir);
       if (cutPlane) {
-        const elig = this.dismembermentController.evaluateEligibility({
-          weaponId: preset.id,
-          swingForceN: this.swingForceN,
-          planePoint: cutPlane.planePoint,
-          planeNormal: cutPlane.planeNormal,
-          slashDirection: cutPlane.slashDirection,
-          bladePitchRad,
-          cutArcPoints: rawResult.arcPoints,
-        });
+        const elig = this.runAtRestPose(() =>
+          this.dismembermentController!.evaluateEligibility({
+            weaponId: preset.id,
+            swingForceN: this.swingForceN,
+            planePoint: cutPlane.planePoint,
+            planeNormal: cutPlane.planeNormal,
+            slashDirection: cutPlane.slashDirection,
+            bladePitchRad,
+            cutArcPoints: rawResult.arcPoints,
+          })
+        );
         if (elig.eligible && elig.zone !== 'none') {
           severPlan = {
             zone: elig.zone,
@@ -1692,16 +1713,7 @@ export class SlashController {
     this.callbacks.onAnimationStateChanged?.(true);
     this.emitState();
 
-    const committed = new CommittedSlashWound(this.scene, this.subjectRig, woundId, result, this.bloodSystem);
-    this.committedWounds.push(committed);
-    this.latestCommitted = committed;
-
-    const weapon = buildSlashWeapon(preset, this.scene, SLASH_CM_TO_WORLD, { ghost: false, namePrefix: `slash_active_${slot.sequenceNumber}` });
-    const trail = this.buildSwingTrailRibbon(slot.sequenceNumber, result);
-    committed.setTransientSwingVisuals(weapon, trail.mesh);
-
-    // Dismemberment Guard: if the slash will sever via dismembermentEngine, do NOT spawn a floating
-    // wrap-around skin ribbon or slice plane across the severed gap — only bloodstain & blood spray!
+    // Build slash wound ribbons, slice plane & parented weapon strictly at exact restPose
     let woundRibbon: Mesh | null = null;
     let woundIdxPerSeg = 6;
     let woundTotalSegs = Math.max(1, result.arcPoints.length - 1);
@@ -1711,38 +1723,50 @@ export class SlashController {
     let sliceIdxPerSeg = 6;
     let boneMarkers: { mesh: Mesh; stepIndex: number }[] = [];
 
-    if (!severPlan) {
-      const builtWound = this.buildWoundRibbon(
-        slot.sequenceNumber,
-        result,
-        slot.zOffset,
-        slot.normalLiftSlot
-      );
-      woundRibbon = builtWound.mesh;
-      woundIdxPerSeg = builtWound.indicesPerSeg;
-      woundTotalSegs = builtWound.segmentCount;
-      wrappedContourPoints = builtWound.contourPoints;
-      wrappedContourNormals = builtWound.contourNormals;
-      if (woundRibbon && woundRibbon.subMeshes.length > 0) {
-        woundRibbon.subMeshes[0].indexCount = 0;
-        committed.setWoundRibbon(woundRibbon);
-      }
+    const { committed, weapon, trail } = this.runAtRestPose(() => {
+      const builtCommitted = new CommittedSlashWound(this.scene, this.subjectRig, woundId, result, this.bloodSystem);
+      const builtWeapon = buildSlashWeapon(preset, this.scene, SLASH_CM_TO_WORLD, { ghost: false, namePrefix: `slash_active_${slot.sequenceNumber}` });
+      const builtTrail = this.buildSwingTrailRibbon(slot.sequenceNumber, result);
+      builtCommitted.setTransientSwingVisuals(builtWeapon, builtTrail.mesh);
 
-      const builtSlice = this.buildSliceRibbon(
-        slot.sequenceNumber,
-        result,
-        slot.zOffset
-      );
-      sliceRibbon = builtSlice.mesh;
-      sliceIdxPerSeg = builtSlice.indicesPerSeg;
-      if (sliceRibbon && sliceRibbon.subMeshes.length > 0) {
-        sliceRibbon.subMeshes[0].indexCount = 0;
-        sliceRibbon.isVisible = this.xrayEnabled;
-        committed.setSliceRibbon(sliceRibbon);
-      }
+      // Dismemberment Guard: if the slash will sever via dismembermentEngine, do NOT spawn a floating
+      // wrap-around skin ribbon or slice plane across the severed gap — only bloodstain & blood spray!
+      if (!severPlan) {
+        const builtWound = this.buildWoundRibbon(
+          slot.sequenceNumber,
+          result,
+          slot.zOffset,
+          slot.normalLiftSlot
+        );
+        woundRibbon = builtWound.mesh;
+        woundIdxPerSeg = builtWound.indicesPerSeg;
+        woundTotalSegs = builtWound.segmentCount;
+        wrappedContourPoints = builtWound.contourPoints;
+        wrappedContourNormals = builtWound.contourNormals;
+        if (woundRibbon && woundRibbon.subMeshes.length > 0) {
+          woundRibbon.subMeshes[0].indexCount = 0;
+          builtCommitted.setWoundRibbon(woundRibbon);
+        }
 
-      boneMarkers = this.buildBoneImpactMarkers(slot.sequenceNumber, committed, result);
-    }
+        const builtSlice = this.buildSliceRibbon(
+          slot.sequenceNumber,
+          result,
+          slot.zOffset
+        );
+        sliceRibbon = builtSlice.mesh;
+        sliceIdxPerSeg = builtSlice.indicesPerSeg;
+        if (sliceRibbon && sliceRibbon.subMeshes.length > 0) {
+          sliceRibbon.subMeshes[0].indexCount = 0;
+          sliceRibbon.isVisible = this.xrayEnabled;
+          builtCommitted.setSliceRibbon(sliceRibbon);
+        }
+
+        boneMarkers = this.buildBoneImpactMarkers(slot.sequenceNumber, builtCommitted, result);
+      }
+      return { committed: builtCommitted, weapon: builtWeapon, trail: builtTrail };
+    });
+    this.committedWounds.push(committed);
+    this.latestCommitted = committed;
 
     const blood = this.createBloodSystems(woundId, slot.sequenceNumber, committed, result);
 
@@ -2431,6 +2455,9 @@ export class SlashController {
       if (severTriggered || !severPlan || !this.dismembermentController) return;
       severTriggered = true;
 
+      // Snap subjectRig cleanly to rest pose before 3D mesh splitting so severed parts never fight recoil
+      this.callbacks.onBeforeSever?.();
+
       const severRes = this.dismembermentController.sever({
         weaponId: severPlan.weaponId,
         swingForceN: severPlan.swingForceN,
@@ -2556,6 +2583,7 @@ export class SlashController {
         }
       }
       emitCommittedOnce();
+      this.callbacks.onLiveProgress?.(1);
       if (!castOffDisposed) {
         castOffDisposed = true;
         committed.disposeParticleSystem(blood.castOff);
@@ -2582,6 +2610,7 @@ export class SlashController {
     };
 
     alignSlashWeaponHiltAnchored(weapon.root, startLeadTip, result.cutDir, result.tangents[0], bladeLenW);
+    this.callbacks.onLiveProgress?.(0);
 
     // Weapon-specific swing whoosh right as the slash motion begins
     meleeAudioEngine.playSwing(result.preset.id, result.report.swingForceN);
@@ -2619,6 +2648,13 @@ export class SlashController {
         if (u >= 1) {
           phase = 'cut';
           phaseTime = 0;
+          this.callbacks.onSlashContact?.({
+            woundId: committed.woundId,
+            result,
+            willSever: Boolean(severPlan),
+            slashStartT: 0.25,
+          });
+          this.callbacks.onLiveProgress?.(0.25);
           // For normal non-sever cuts, play slash impact immediately at blade entry; sever cuts trigger playSeverImpact at cleave
           if (!severPlan && !slashImpactAudioPlayed) {
             slashImpactAudioPlayed = true;
@@ -2630,6 +2666,8 @@ export class SlashController {
               entryBoneTier
             );
           }
+        } else {
+          this.callbacks.onLiveProgress?.(u * 0.25);
         }
         return;
       }
@@ -2651,6 +2689,8 @@ export class SlashController {
             hitStopRem = 0.045;
           }
         }
+
+        this.callbacks.onLiveProgress?.(0.25 + cutProgress * 0.5);
 
         const curStep = Math.min(n - 1, Math.floor(cutProgress * (n - 1)));
         for (let s = lastCheckedStep + 1; s <= curStep; s++) {
@@ -2715,6 +2755,7 @@ export class SlashController {
         alignSlashWeaponHiltAnchored(weapon.root, tip, result.cutDir, result.tangents[n - 1], bladeLenW);
         pushTrail(tip, result.tangents[n - 1]);
         trail.mat.alpha = 0.36 * (1 - u * 0.5);
+        this.callbacks.onLiveProgress?.(0.75 + u * 0.25);
         if (u >= 1) {
           phase = 'post';
           if (!completionEmitted) {
