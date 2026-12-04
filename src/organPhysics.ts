@@ -620,6 +620,7 @@ export class OrganPhysicsController {
 
   private readonly suspendedMeshes = new Set<AbstractMesh>();
   private upperThoraxSevered = false;
+  private xrayVisible = false;
 
   // Pre-allocated scratch math objects (zero GC allocations during update/impulses)
   private readonly tmpWorldCentroid = new Vector3();
@@ -1447,11 +1448,14 @@ export class OrganPhysicsController {
       }
     }
 
-    // Combine physiological scale with dynamic elastic spring strain
+    // Combine physiological scale with dynamic elastic spring strain.
+    // When X-Ray is OFF, strictly clamp expansion & displacement inside torso bounds so viscera
+    // (stomach/liver/intestines) can NEVER poke through a slim anime waist.
+    const maxScaleUpper = this.xrayVisible ? 1.12 : 1.02;
     this.tmpDynScale.set(
-      clamp(physScaleX * (1 + entry.strainDisp.x), 0.38, 1.18),
-      clamp(physScaleY * (1 + entry.strainDisp.y), 0.45, 1.18),
-      clamp(physScaleZ * (1 + entry.strainDisp.z), 0.38, 1.18)
+      clamp(physScaleX * (1 + entry.strainDisp.x), 0.38, maxScaleUpper),
+      clamp(physScaleY * (1 + entry.strainDisp.y), 0.45, maxScaleUpper),
+      clamp(physScaleZ * (1 + entry.strainDisp.z), 0.38, maxScaleUpper)
     );
 
     this.tmpTotalScale.set(
@@ -1461,10 +1465,11 @@ export class OrganPhysicsController {
     );
 
     // Combine physiological + spring rotations around the organ's own centroid
+    const rotDamp = this.xrayVisible ? 1.0 : 0.2;
     this.tmpDynRot.set(
-      physRotX + entry.rotDisp.x,
-      physRotY + entry.rotDisp.y,
-      physRotZ + entry.rotDisp.z
+      (physRotX + entry.rotDisp.x) * rotDamp,
+      (physRotY + entry.rotDisp.y) * rotDamp,
+      (physRotZ + entry.rotDisp.z) * rotDamp
     );
 
     Quaternion.RotationYawPitchRollToRef(
@@ -1475,11 +1480,12 @@ export class OrganPhysicsController {
     );
     entry.restQuaternion.multiplyToRef(this.tmpDynQuat, this.tmpTotalQuat);
 
-    // Combine physiological + spring linear displacement, respecting hard clamp for spring portion
+    // Combine physiological + spring linear displacement, respecting strict torso clamp when X-Ray is OFF
+    const posDamp = this.xrayVisible ? 1.0 : 0.15;
     this.tmpDynPos.set(
-      physPosX + entry.disp.x,
-      physPosY + entry.disp.y,
-      physPosZ + entry.disp.z
+      (physPosX + entry.disp.x) * posDamp,
+      (physPosY + entry.disp.y) * posDamp,
+      (physPosZ + entry.disp.z) * posDamp
     );
 
     // Pivot-compensated position so scaling/rotation happen around `localCentroid`, NOT mesh origin (0,0,0)
@@ -1504,6 +1510,15 @@ export class OrganPhysicsController {
       entry.restParentCentroid.y + this.tmpDynPos.y - this.tmpRotatedCentroid.y,
       entry.restParentCentroid.z + this.tmpDynPos.z - this.tmpRotatedCentroid.z
     );
+  }
+
+  /**
+   * Synchronizes organ rendering & soft-body bounds clamping with X-Ray mode.
+   * When X-Ray is OFF, internal organs stay strictly clamped inside torso bounds.
+   */
+  public setXRayVisible(visible: boolean): void {
+    if (this.disposed) return;
+    this.xrayVisible = visible;
   }
 
   /**

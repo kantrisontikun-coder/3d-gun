@@ -10,8 +10,10 @@ import type { StabTraumaReport } from '../scene/stabEngine';
 
 const TOTAL_BLOOD_VOLUME_ML = 5000;
 
-/** Tamponade multiplier while a blade remains embedded in tissue (25% bleed rate) */
-export const STAB_TAMPONADE_BLEED_FACTOR = 0.25;
+/** Hemorrhage multiplier while a blade remains embedded (1.0x baseline with tamponade) */
+export const STAB_TAMPONADE_BLEED_FACTOR = 1.0;
+/** Hemorrhage multiplier once a blade is withdrawn (2.0x due to loss of tamponade) */
+export const STAB_WITHDRAWN_BLEED_FACTOR = 2.0;
 
 /** Estimated baseline bleeding rate (mL/min) for direct penetrating injury per organ */
 const ORGAN_BLEED_RATE_ML_MIN: Record<OrganId, number> = {
@@ -200,8 +202,10 @@ export class CumulativeVitalsSimulator {
       baseRate = (38 + depthFactor * 48) * bladeWidthFactor * perfMult;
     }
 
-    // Immediate puncture blood loss (reduced while embedded due to Tamponade)
-    const effectiveInitialMult = isEmbedded ? STAB_TAMPONADE_BLEED_FACTOR : 1.0;
+    // Immediate puncture blood loss: 1.0x while embedded (tamponade), 2.0x when withdrawn immediately
+    const effectiveInitialMult = isEmbedded
+      ? STAB_TAMPONADE_BLEED_FACTOR
+      : STAB_WITHDRAWN_BLEED_FACTOR;
     this.immediateBurstLossMl += baseRate * 0.18 * effectiveInitialMult;
 
     this.stabEntries.set(woundId, {
@@ -214,19 +218,22 @@ export class CumulativeVitalsSimulator {
 
   /**
    * Updates embedded/withdrawn Tamponade state for a stab wound.
-   * Transitioning from embedded -> withdrawn releases Tamponade (25% -> 100%)
-   * and triggers a 2.5s acute bleeding surge contribution.
+   * Transitioning from embedded -> withdrawn is strictly idempotent: upgrades hemorrhage 1.0x -> 2.0x
+   * and triggers an acute bleeding surge contribution ONCE.
    */
   setStabEmbedded(woundId: string, isEmbedded: boolean): boolean {
     const entry = this.stabEntries.get(woundId);
     if (!entry) return false;
+    // Once withdrawn, never downgrade back or multiply twice
+    if (!entry.isEmbedded && !isEmbedded) return false;
+
     const wasEmbedded = entry.isEmbedded;
     entry.isEmbedded = isEmbedded;
 
     if (wasEmbedded && !isEmbedded && !entry.withdrawalSurgeApplied) {
       entry.withdrawalSurgeApplied = true;
-      // Acute un-plugged bleeding surge upon blade removal
-      this.immediateBurstLossMl += entry.baseBleedRateMlPerMin * 0.2;
+      // Acute un-plugged bleeding surge upon blade removal (loss of tamponade -> 2.0x)
+      this.immediateBurstLossMl += entry.baseBleedRateMlPerMin * 0.25;
       return true;
     }
     return false;
@@ -307,7 +314,8 @@ export class CumulativeVitalsSimulator {
   private getEffectiveBleedRateMlPerMin(): number {
     let total = this.nonStabBleedRateMlPerMin;
     for (const entry of this.stabEntries.values()) {
-      total += entry.baseBleedRateMlPerMin * (entry.isEmbedded ? STAB_TAMPONADE_BLEED_FACTOR : 1.0);
+      const mult = entry.isEmbedded ? STAB_TAMPONADE_BLEED_FACTOR : STAB_WITHDRAWN_BLEED_FACTOR;
+      total += entry.baseBleedRateMlPerMin * mult;
     }
     return total;
   }
@@ -316,6 +324,14 @@ export class CumulativeVitalsSimulator {
     let count = 0;
     for (const entry of this.stabEntries.values()) {
       if (entry.isEmbedded) count += 1;
+    }
+    return count;
+  }
+
+  getWithdrawnBladeCount(): number {
+    let count = 0;
+    for (const entry of this.stabEntries.values()) {
+      if (!entry.isEmbedded) count += 1;
     }
     return count;
   }
@@ -498,8 +514,12 @@ export class CumulativeVitalsSimulator {
     }
 
     const embeddedCount = this.getEmbeddedBladeCount();
+    const withdrawnCount = this.getWithdrawnBladeCount();
     if (embeddedCount > 0) {
-      clinicalSummaryTh += ` • มีใบมีดปักคา ${embeddedCount} เล่ม (กลไกกดอุดเลือดชั่วคราว Tamponade ลดอัตราเสียเลือดเหลือ 25% — หากดึงออกเลือดจะพุ่งทะลักทันที)`;
+      clinicalSummaryTh += ` • มีใบมีดปักคา ${embeddedCount} เล่ม (กลไกกดอุดเลือดชั่วคราว Tamponade เลือดออก 1× — หากดึงออกเลือดจะพุ่งทะลัก ×2)`;
+    }
+    if (withdrawnCount > 0) {
+      clinicalSummaryTh += ` • ดึงอาวุธออก: สูญเสียแรงกดห้ามเลือด ×2`;
     }
 
     return {

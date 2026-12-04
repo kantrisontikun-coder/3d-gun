@@ -30,6 +30,7 @@ export interface CommittedWoundEntry {
   readonly lengthCm?: number;
   readonly isPerforating?: boolean;
   isEmbedded?: boolean;
+  withdrawn?: boolean;
   readonly entryZone?: string;
   readonly damagedOrganKeys?: readonly string[];
   readonly damagedVessels?: readonly string[];
@@ -115,11 +116,14 @@ export class TraumaRegistry {
     }
   }
 
-  /** Updates embedded-blade tamponade status for an existing committed stab wound */
+  /** Updates embedded-blade tamponade status for an existing committed stab wound (idempotent on withdraw) */
   setWoundEmbedded(woundId: string, isEmbedded: boolean): boolean {
     const entry = this.entries.find((e) => e.id === woundId);
     if (!entry) return false;
     entry.isEmbedded = isEmbedded;
+    if (!isEmbedded) {
+      entry.withdrawn = true;
+    }
     return true;
   }
 
@@ -177,6 +181,7 @@ export class TraumaRegistry {
         lengthCm: entry.lengthCm,
         isPerforating: entry.isPerforating,
         isEmbedded: entry.isEmbedded,
+        withdrawn: entry.withdrawn,
         estimatedBloodLossMl: entry.estimatedBloodLossMl,
         bleedRateMlPerMin: entry.bleedRateMlPerMin,
         damagedOrgans: Array.from(organKeys),

@@ -106,6 +106,8 @@ class CommittedStabWound {
   public readonly entryDecal: Mesh | null;
   public readonly exitDecal: Mesh | null;
   public isEmbedded: boolean;
+  /** Strictly idempotent withdrawal latch: once withdrawn, NEVER re-embedded or multiplied twice */
+  public withdrawn: boolean;
   private activeObserver: Observer<Scene> | null = null;
   private finalizeFn: (() => void) | null = null;
   private disposed = false;
@@ -130,6 +132,7 @@ class CommittedStabWound {
     this.entryDecal = opts.entryDecal;
     this.exitDecal = opts.exitDecal;
     this.isEmbedded = opts.isEmbedded;
+    this.withdrawn = !opts.isEmbedded;
 
     this.rootNode = new TransformNode(`stab_committed_${opts.woundId}`, opts.scene);
     if (opts.parentRig) {
@@ -227,7 +230,6 @@ export class StabController {
   // Persistent committed stab wounds (never cleared on mode switch or new stab)
   private readonly committedWounds: CommittedStabWound[] = [];
   private latestCommitted: CommittedStabWound | null = null;
-  private latestWithdrawnDisplayWound: CommittedStabWound | null = null;
 
   // Pure visual/kinematic slow-motion replay state (never re-runs trauma, blood, or audio)
   private replaySnapshot: StabReplaySnapshot | null = null;
@@ -421,22 +423,9 @@ export class StabController {
     }
 
     const wound = this.latestCommitted;
-    if (withdraw && wound.isEmbedded) {
+    // Path B manual withdraw: strictly idempotent — NEVER multiply twice and NEVER re-embed an already-withdrawn blade
+    if (withdraw && wound.isEmbedded && !wound.withdrawn) {
       this.animateWithdrawOnly(wound);
-    } else if (!withdraw && !wound.isEmbedded) {
-      // Restore blade smoothly back into embedded state using strict physical guard stop (re-applies Tamponade 25%)
-      wound.isEmbedded = true;
-      wound.blade.setVisible(true);
-      const bladeLenW = wound.result.preset.bladeLengthCm * CM_TO_WORLD;
-      const embedDepthW = wound.result.visualEmbedDepthCm * CM_TO_WORLD;
-      const hiltPos = computeHiltPosForEmbedDepth(
-        wound.result.entryPoint,
-        wound.result.basis.forward,
-        bladeLenW,
-        embedDepthW
-      );
-      alignNodeToBladeBasis(wound.blade.root, hiltPos, wound.result.basis);
-      this.callbacks.onStabEmbeddedChanged?.(wound.woundId, true);
     }
   }
 
@@ -472,7 +461,11 @@ export class StabController {
       progress: this.replayProgress,
       playing: this.replayPlaying,
       speed: this.replaySpeed,
-      phaseLabelTh: getMeleePhaseLabel(this.replaySnapshot.phases, this.replayProgress),
+      phaseLabelTh: getMeleePhaseLabel(
+        this.replaySnapshot.phases,
+        this.replayProgress,
+        this.replaySnapshot.penetrationEndT
+      ),
     };
   }
 
@@ -535,11 +528,11 @@ export class StabController {
   private restoreStabReplayVisuals(snap: StabReplaySnapshot, wound: CommittedStabWound): void {
     if (snap.latestEntryWound && !snap.latestEntryWound.isDisposed()) {
       snap.latestEntryWound.isVisible = true;
-      snap.latestEntryWound.scaling.set(1, 1, 1);
+      snap.latestEntryWound.visibility = 1.0;
     }
     if (snap.latestExitWound && !snap.latestExitWound.isDisposed()) {
       snap.latestExitWound.isVisible = true;
-      snap.latestExitWound.scaling.set(1, 1, 1);
+      snap.latestExitWound.visibility = 1.0;
     }
     const ch = wound.woundChannel;
     if (ch && !ch.isDisposed()) {
@@ -561,16 +554,15 @@ export class StabController {
 
     if (restoreFinalPose && prevSnap && prevWound && !prevWound.isDisposed()) {
       this.restoreStabReplayVisuals(prevSnap, prevWound);
-      if (prevWound.isEmbedded) {
+      if (prevWound.isEmbedded && !prevWound.withdrawn) {
         prevWound.blade.setVisible(true);
         this.applyBladeTransformZeroAlloc(
           prevWound.blade.root,
           prevSnap,
           prevSnap.clampedEmbedDepthWorld
         );
-      } else if (this.latestWithdrawnDisplayWound === prevWound) {
-        this.parkWithdrawnBladeForDisplay(prevWound);
       } else {
+        // Keep withdrawn blades permanently hidden (never re-embed) while wound/bruise/blood stay visible
         prevWound.blade.setVisible(false);
       }
     }
@@ -610,7 +602,8 @@ export class StabController {
     bladeLenWorld: number,
     targetVisualEmbedWorld: number,
     stainTarget: number,
-    maxDepthRatio: number
+    maxDepthRatio: number,
+    withdrawInTimeline: boolean
   ): StabReplaySnapshot {
     const basis = wound.result.basis;
     this.replayScratchNegWidth.set(-basis.widthAxis.x, -basis.widthAxis.y, -basis.widthAxis.z);
@@ -623,6 +616,7 @@ export class StabController {
     const orientation = Quaternion.FromRotationMatrix(this.replayScratchRotMat);
     const clampedEmbed = Math.min(targetVisualEmbedWorld, bladeLenWorld);
     const isHiltStopped = clampedEmbed >= bladeLenWorld * 0.95;
+    const penetrationEndT = withdrawInTimeline ? 0.70 : 0.75;
 
     let exitProgress = 1.1;
     if (
@@ -632,7 +626,7 @@ export class StabController {
       wound.result.actualDepthCm > 0
     ) {
       const exitFrac = Math.max(0.05, Math.min(1, wound.result.bodyThicknessCm / wound.result.actualDepthCm));
-      exitProgress = 0.25 + 0.5 * exitFrac;
+      exitProgress = 0.25 + (penetrationEndT - 0.25) * exitFrac;
     }
 
     return {
@@ -646,13 +640,15 @@ export class StabController {
       clampedEmbedDepthWorld: clampedEmbed,
       approachPullbackWorld: THRUST_PULLBACK_WORLD,
       exitProgress,
+      withdrawInTimeline,
+      penetrationEndT,
       stainTarget,
       maxDepthRatio,
       latestEntryWound: wound.entryDecal,
       latestExitWound: wound.exitDecal,
       latestBloodMeshes: this.bloodSystem?.getWoundBloodMeshes(wound.woundId) ?? [],
       severed: false,
-      phases: createStabReplayPhases(isHiltStopped, wound.result.actualDepthCm),
+      phases: createStabReplayPhases(isHiltStopped, wound.result.actualDepthCm, withdrawInTimeline),
     };
   }
 
@@ -690,20 +686,22 @@ export class StabController {
   }
 
   /**
-   * Pure kinematic stab replay driven solely by normalized progress t in [0, 1]:
-   * - t < 0.25: Approach before touching skin — hide ONLY latest entry/exit wound & latest blood meshes
-   * - 0.25 <= t <= 0.75: Penetration — smoothly scale entry wound (0.15 -> 1.0), reveal exit wound at exitProgress,
-   *   and reveal blood progressively after t >= 0.30
-   * - t > 0.75: Full visibility at full scale on all latest wound/blood meshes
+   * Pure kinematic stab replay driven solely by normalized progress t in [0, 1] (zero allocations):
+   * - t < 0.25: Approach before touching skin — hide ONLY latest entry/exit wound, bruise & blood
+   * - 0.25 <= t <= penEndT (0.70 withdraw / 0.75 embedded): Drive blade to exact penetration depth,
+   *   reveal decals strictly via isVisible + visibility (0 -> 1, NEVER scaling CreateDecal!), and ramp blade bloodstain
+   * - t > penEndT: KEEP entry/exit decals, purple bruise & ALL surface blood 100% visible (visibility = 1);
+   *   if withdrawInTimeline, smoothly pull blade back out along reverse entry vector and hide cleanly at t >= 0.99
    */
   private applyStabReplayAtProgress(progress01: number): void {
     const snap = this.replaySnapshot;
     const wound = this.replayWound;
     if (!snap || !wound || wound.isDisposed()) return;
 
-    wound.blade.setVisible(true);
+    const penEndT = snap.penetrationEndT;
     let embedDepthWorld: number;
     let channelScaleZ: number;
+    let showBlade = true;
 
     const entryWound = snap.latestEntryWound;
     const exitWound = snap.latestExitWound;
@@ -715,36 +713,45 @@ export class StabController {
       channelScaleZ = 0.01;
       if (entryWound && !entryWound.isDisposed()) {
         entryWound.isVisible = false;
+        entryWound.visibility = 0;
       }
       if (exitWound && !exitWound.isDisposed()) {
         exitWound.isVisible = false;
+        exitWound.visibility = 0;
       }
       for (let i = 0; i < snap.latestBloodMeshes.length; i++) {
         const bm = snap.latestBloodMeshes[i];
-        if (!bm.isDisposed()) bm.isVisible = false;
+        if (!bm.isDisposed()) {
+          bm.isVisible = false;
+          bm.visibility = 0;
+        }
       }
       if (ch && !ch.isDisposed()) {
         ch.isVisible = false;
       }
       wound.blade.applyBloodStain(0, 0.1);
-    } else if (progress01 <= 0.75) {
-      const u = (progress01 - 0.25) / 0.5;
+    } else if (progress01 <= penEndT) {
+      const penSpan = Math.max(0.05, penEndT - 0.25);
+      const u = (progress01 - 0.25) / penSpan;
       embedDepthWorld = snap.clampedEmbedDepthWorld * u;
       channelScaleZ = Math.max(0.02, Math.min(1, u));
 
+      // CRITICAL: Reveal CreateDecal strictly via isVisible + visibility (NEVER animate scaling!)
       if (entryWound && !entryWound.isDisposed()) {
         entryWound.isVisible = true;
-        const entryScale = 0.15 + 0.85 * Math.min(1, u / 0.35);
-        entryWound.scaling.set(entryScale, entryScale, entryScale);
+        entryWound.visibility = Math.max(0.05, Math.min(1, u / 0.35));
       }
       if (exitWound && !exitWound.isDisposed()) {
         if (progress01 >= snap.exitProgress) {
           exitWound.isVisible = true;
-          const exitSpan = Math.max(0.05, Math.min(0.18, 0.75 - snap.exitProgress));
-          const exitScale = 0.2 + 0.8 * Math.min(1, (progress01 - snap.exitProgress) / exitSpan);
-          exitWound.scaling.set(exitScale, exitScale, exitScale);
+          const exitSpan = Math.max(0.05, Math.min(0.18, penEndT - snap.exitProgress));
+          exitWound.visibility = Math.max(
+            0.05,
+            Math.min(1, (progress01 - snap.exitProgress) / exitSpan)
+          );
         } else {
           exitWound.isVisible = false;
+          exitWound.visibility = 0;
         }
       }
       if (ch && !ch.isDisposed()) {
@@ -755,15 +762,28 @@ export class StabController {
         Math.max(0.12, Math.min(1, u * snap.maxDepthRatio))
       );
     } else {
-      embedDepthWorld = snap.clampedEmbedDepthWorld;
       channelScaleZ = 1;
+      if (snap.withdrawInTimeline) {
+        // Path A / post-withdraw Path B: smoothly withdraw blade along reverse entry vector and hide at t >= 0.99
+        const wSpan = Math.max(0.01, 1.0 - penEndT);
+        const wU = Math.max(0, Math.min(1, (progress01 - penEndT) / wSpan));
+        const eased = wU * wU * (3 - 2 * wU);
+        embedDepthWorld =
+          snap.clampedEmbedDepthWorld * (1 - eased) - snap.approachPullbackWorld * 1.15 * eased;
+        showBlade = progress01 < 0.99;
+      } else {
+        embedDepthWorld = snap.clampedEmbedDepthWorld;
+        showBlade = true;
+      }
+
+      // 0.70/0.75 < t <= 1.0: KEEP entry/exit decals 100% visible (isVisible = true, visibility = 1)
       if (entryWound && !entryWound.isDisposed()) {
         entryWound.isVisible = true;
-        entryWound.scaling.set(1, 1, 1);
+        entryWound.visibility = 1.0;
       }
       if (exitWound && !exitWound.isDisposed()) {
         exitWound.isVisible = true;
-        exitWound.scaling.set(1, 1, 1);
+        exitWound.visibility = 1.0;
       }
       if (ch && !ch.isDisposed()) {
         ch.isVisible = this.xrayEnabled;
@@ -771,7 +791,13 @@ export class StabController {
       wound.blade.applyBloodStain(snap.stainTarget, snap.maxDepthRatio);
     }
 
-    this.bloodSystem?.syncStabReplayProgress(snap.woundId, progress01, snap.exitProgress);
+    wound.blade.setVisible(showBlade);
+    this.bloodSystem?.syncStabReplayProgress(
+      snap.woundId,
+      progress01,
+      snap.exitProgress,
+      penEndT
+    );
     this.applyBladeTransformZeroAlloc(wound.blade.root, snap, embedDepthWorld);
     if (ch && !ch.isDisposed()) {
       ch.scaling.z = channelScaleZ;
@@ -791,7 +817,6 @@ export class StabController {
     }
     this.committedWounds.length = 0;
     this.latestCommitted = null;
-    this.latestWithdrawnDisplayWound = null;
     this.stabCounter = 0;
     this.callbacks.onAimChanged?.(false);
   }
@@ -1175,6 +1200,16 @@ export class StabController {
       channel.scaling.z = 0.01;
     }
 
+    // Determine 3-tier depth cues (bone / organ hit) from actual penetration results
+    const hasBoneHit =
+      result.boneStop ||
+      result.report.penetratedStructures.some(
+        (s) => s.organId === 'ribcage' || s.organId === 'spine' || s.tissueClass === 'bone'
+      );
+    const hasOrganHit = result.report.penetratedStructures.some(
+      (s) => s.organId !== null && s.organId !== 'ribcage' && s.organId !== 'spine'
+    );
+
     // Pre-create entry & validated exit decals oriented directly from the blade's ACTUAL world-space +Y
     const entryDecal = createWoundDecalMesh({
       scene: this.scene,
@@ -1184,6 +1219,9 @@ export class StabController {
       basis: result.basis,
       bladeWorldMatrix: bladeImpactWorldMatrix,
       slitWidthCm: result.report.entrySlitWidthCm,
+      depthCm: result.actualDepthCm,
+      hasBoneHit,
+      hasOrganHit,
       edgeType: preset.edgeType,
       hiltBruise: result.hiltBruise,
       isExit: false,
@@ -1192,6 +1230,7 @@ export class StabController {
     });
     if (entryDecal) {
       entryDecal.isVisible = false;
+      entryDecal.visibility = 0;
     }
 
     let exitDecal: Mesh | null = null;
@@ -1204,6 +1243,9 @@ export class StabController {
         basis: result.basis,
         bladeWorldMatrix: bladeImpactWorldMatrix,
         slitWidthCm: result.report.exitSlitWidthCm ?? result.report.entrySlitWidthCm * 0.75,
+        depthCm: result.actualDepthCm,
+        hasBoneHit,
+        hasOrganHit,
         edgeType: preset.edgeType,
         hiltBruise: false,
         isExit: true,
@@ -1212,10 +1254,13 @@ export class StabController {
       });
       if (exitDecal) {
         exitDecal.isVisible = false;
+        exitDecal.visibility = 0;
       }
     }
 
-    // Blade initially embeds upon puncture (Tamponade active until withdrawal phase or user toggle)
+    // Path A (withdrawAfterImpact === true): immediately mark withdrawn -> 2.0x hemorrhage from start!
+    // Path B (withdrawAfterImpact === false): stay embedded -> 1.0x hemorrhage until manual withdraw!
+    const immediateWithdraw = this.withdrawAfterImpact;
     const committed = new CommittedStabWound({
       scene: this.scene,
       parentRig: this.subjectRig,
@@ -1225,7 +1270,7 @@ export class StabController {
       woundChannel: channel,
       entryDecal,
       exitDecal,
-      isEmbedded: true,
+      isEmbedded: !immediateWithdraw,
     });
     this.committedWounds.push(committed);
     this.latestCommitted = committed;
@@ -1287,7 +1332,8 @@ export class StabController {
       depthCm: result.actualDepthCm,
       lengthCm: result.report.entrySlitWidthCm,
       isPerforating: result.isPerforating,
-      isEmbedded: true,
+      isEmbedded: !immediateWithdraw,
+      withdrawn: immediateWithdraw,
       damagedOrganKeys: Array.from(organKeySet),
       damagedVessels: Array.from(vesselSet),
       damagedBones: Array.from(boneSet),
@@ -1311,32 +1357,15 @@ export class StabController {
     });
 
     this.callbacks.onAutoXRayRequest?.();
-    this.startThrustAnimation(committed, slot.normalLiftSlot);
+    this.startThrustAnimation(committed, slot.normalLiftSlot, immediateWithdraw);
     return result.report;
   }
 
-  private parkWithdrawnBladeForDisplay(wound: CommittedStabWound): void {
-    // Hide previous withdrawn display blade so viewport stays clean while latest withdrawn blood-stained blade remains visible
-    if (
-      this.latestWithdrawnDisplayWound &&
-      this.latestWithdrawnDisplayWound !== wound &&
-      !this.latestWithdrawnDisplayWound.isEmbedded
-    ) {
-      this.latestWithdrawnDisplayWound.blade.setVisible(false);
-    }
-    this.latestWithdrawnDisplayWound = wound;
-    wound.blade.setVisible(true);
-    const bladeLenWorld = wound.result.preset.bladeLengthCm * CM_TO_WORLD;
-    const retractedHilt = computeHiltPosForEmbedDepth(
-      wound.result.entryPoint,
-      wound.result.basis.forward,
-      bladeLenWorld,
-      -THRUST_PULLBACK_WORLD * 1.15
-    );
-    alignNodeToBladeBasis(wound.blade.root, retractedHilt, wound.result.basis);
-  }
-
-  private startThrustAnimation(wound: CommittedStabWound, zOffsetSlot: number): void {
+  private startThrustAnimation(
+    wound: CommittedStabWound,
+    zOffsetSlot: number,
+    immediateWithdraw: boolean
+  ): void {
     const result = wound.result;
     const blade = wound.blade;
     const channel = wound.woundChannel;
@@ -1357,8 +1386,8 @@ export class StabController {
     const approachDuration = 0.16;
     const thrustDuration = Math.max(0.32, Math.min(0.75, 0.24 + result.actualDepthCm * 0.015));
     const recoilDuration = result.boneStop ? BONE_RECOIL_DURATION_SEC : 0;
-    const holdBeforeWithdraw = this.withdrawAfterImpact ? 0.22 : 0;
-    const withdrawDuration = this.withdrawAfterImpact ? 0.42 : 0;
+    const holdBeforeWithdraw = immediateWithdraw ? 0.18 : 0;
+    const withdrawDuration = immediateWithdraw ? 0.38 : 0;
 
     let elapsed = 0;
     let entryShown = false;
@@ -1393,7 +1422,7 @@ export class StabController {
       this.callbacks.onStabPuncture?.({
         woundId: wound.woundId,
         result,
-        isEmbedded: true,
+        isEmbedded: !immediateWithdraw,
         zOffsetSlot,
       });
       recordedSnapshot = this.recordReplaySnapshot(
@@ -1401,14 +1430,18 @@ export class StabController {
         bladeLenWorld,
         targetVisualEmbedWorld,
         stainTarget,
-        maxDepthRatio
+        maxDepthRatio,
+        immediateWithdraw
       );
     };
 
     const emitExitPunctureOnce = () => {
       if (exitPunctureEmitted || !this.isValidatedExitWound(result)) return;
       exitPunctureEmitted = true;
-      if (exitDecal && !exitDecal.isDisposed()) exitDecal.isVisible = true;
+      if (exitDecal && !exitDecal.isDisposed()) {
+        exitDecal.isVisible = true;
+        exitDecal.visibility = 1.0;
+      }
       this.callbacks.onStabExitPuncture?.({
         woundId: wound.woundId,
         result,
@@ -1420,7 +1453,7 @@ export class StabController {
       }
     };
 
-    const triggerWithdrawalOnce = (withAudio: boolean) => {
+    const triggerWithdrawalAudioOnce = (withAudio: boolean) => {
       if (withAudio && !withdrawAudioPlayed) {
         withdrawAudioPlayed = true;
         meleeAudioEngine.playBladeWithdraw(result.actualDepthCm);
@@ -1431,13 +1464,16 @@ export class StabController {
       if (withdrawalTriggered) return;
       withdrawalTriggered = true;
       wound.isEmbedded = false;
-      this.callbacks.onStabEmbeddedChanged?.(wound.woundId, false);
+      wound.withdrawn = true;
     };
 
     const finalize = () => {
       if (!entryShown) {
         entryShown = true;
-        if (entryDecal && !entryDecal.isDisposed()) entryDecal.isVisible = true;
+        if (entryDecal && !entryDecal.isDisposed()) {
+          entryDecal.isVisible = true;
+          entryDecal.visibility = 1.0;
+        }
       }
       emitPunctureOnce(false);
       if (!exitShown && result.isPerforating) {
@@ -1446,16 +1482,19 @@ export class StabController {
       }
       if (channel && !channel.isDisposed()) {
         channel.scaling.z = 1;
+        channel.isVisible = this.xrayEnabled;
       }
       blade.applyBloodStain(stainTarget, maxDepthRatio);
       if (!organsHighlighted) {
         organsHighlighted = true;
         this.syncOrganHighlights(result);
       }
-      if (this.withdrawAfterImpact) {
-        triggerWithdrawalOnce(false);
-        this.parkWithdrawnBladeForDisplay(wound);
+      if (immediateWithdraw) {
+        triggerWithdrawalAudioOnce(false);
+        // Hide withdrawn blade cleanly at t >= 0.99, leaving gaping wound, bruise & ×2 blood permanently visible
+        blade.setVisible(false);
       } else {
+        blade.setVisible(true);
         placeAtEmbedDepth(targetVisualEmbedWorld);
       }
       wound.clearActiveAnimation();
@@ -1496,7 +1535,10 @@ export class StabController {
 
         if (!entryShown && visualDepth >= 0.002) {
           entryShown = true;
-          if (entryDecal && !entryDecal.isDisposed()) entryDecal.isVisible = true;
+          if (entryDecal && !entryDecal.isDisposed()) {
+            entryDecal.isVisible = true;
+            entryDecal.visibility = 1.0;
+          }
           emitPunctureOnce(true);
         }
         if (visualDepth >= 0.002) {
@@ -1504,6 +1546,7 @@ export class StabController {
           blade.applyBloodStain(stainTarget * Math.min(1, eased * 1.2), liveDepthRatio);
         }
         if (channel && !channel.isDisposed()) {
+          channel.isVisible = this.xrayEnabled;
           channel.scaling.z = Math.max(0.02, Math.min(1, internalDepth / channelLenWorld));
         }
         if (!exitShown && result.isPerforating && internalDepth >= bodyThickWorld) {
@@ -1515,7 +1558,10 @@ export class StabController {
 
       if (!entryShown) {
         entryShown = true;
-        if (entryDecal && !entryDecal.isDisposed()) entryDecal.isVisible = true;
+        if (entryDecal && !entryDecal.isDisposed()) {
+          entryDecal.isVisible = true;
+          entryDecal.visibility = 1.0;
+        }
         emitPunctureOnce(true);
       }
       if (!exitShown && result.isPerforating) {
@@ -1523,6 +1569,7 @@ export class StabController {
         emitExitPunctureOnce();
       }
       if (channel && !channel.isDisposed()) {
+        channel.isVisible = this.xrayEnabled;
         channel.scaling.z = 1;
       }
       blade.applyBloodStain(stainTarget, maxDepthRatio);
@@ -1545,14 +1592,14 @@ export class StabController {
         return;
       }
 
-      // Phase 4: Optional smooth post-impact withdrawal (releases Tamponade -> 2.5s bleeding surge!)
+      // Phase 4: Path A immediate withdrawal smoothly along reverse entry vector
       const postT = recoilT - recoilDuration;
-      if (this.withdrawAfterImpact) {
+      if (immediateWithdraw) {
         if (postT < holdBeforeWithdraw) {
           placeAtEmbedDepth(targetVisualEmbedWorld);
           return;
         }
-        triggerWithdrawalOnce(true);
+        triggerWithdrawalAudioOnce(true);
         const wT = postT - holdBeforeWithdraw;
         if (wT < withdrawDuration) {
           const u = wT / withdrawDuration;
@@ -1570,15 +1617,34 @@ export class StabController {
   }
 
   private animateWithdrawOnly(wound: CommittedStabWound): void {
+    // Strictly idempotent guard: never multiply hemorrhage twice
+    if (wound.withdrawn) return;
+    wound.withdrawn = true;
+    wound.isEmbedded = false;
+
     this.isAnimating = true;
     this.callbacks.onAnimationStateChanged?.(true);
 
-    // Trigger Tamponade release + 2.5s bleeding surge + suction squelch audio as soon as withdrawal begins
-    wound.isEmbedded = false;
+    // Upgrade hemorrhage 1.0x -> 2.0x, spawn extraction blood burst & refresh ATLS badge + forensic report
     this.callbacks.onStabEmbeddedChanged?.(wound.woundId, false);
     meleeAudioEngine.playBladeWithdraw(wound.result.actualDepthCm);
     if (wound.result.report.isArterialHit) {
       meleeAudioEngine.playArterialSpurt(0.88);
+    }
+
+    // Update replay snapshot so scrubbing afterward NEVER re-embeds this blade at t = 1.0
+    if (this.replaySnapshot && this.replayWound === wound) {
+      this.replaySnapshot.withdrawInTimeline = true;
+      this.replaySnapshot.penetrationEndT = 0.70;
+      const isHiltStopped =
+        this.replaySnapshot.clampedEmbedDepthWorld >= this.replaySnapshot.bladeLengthWorld * 0.95;
+      this.replaySnapshot.phases = createStabReplayPhases(
+        isHiltStopped,
+        wound.result.actualDepthCm,
+        true
+      );
+      this.replayProgress = 1;
+      this.emitReplayState();
     }
 
     const bladeLenWorld = wound.result.preset.bladeLengthCm * CM_TO_WORLD;
@@ -1587,7 +1653,8 @@ export class StabController {
     let elapsed = 0;
 
     const finalize = () => {
-      this.parkWithdrawnBladeForDisplay(wound);
+      // Hide withdrawn blade cleanly (never leaves a floating knife or re-embeds)
+      wound.blade.setVisible(false);
       wound.clearActiveAnimation();
       this.isAnimating = false;
       this.callbacks.onAnimationStateChanged?.(false);

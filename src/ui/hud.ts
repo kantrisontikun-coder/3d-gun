@@ -507,7 +507,7 @@ export class BallisticsHudController {
               <button type="button" id="btn-stab-aim-camera" class="btn btn-xs active" title="แทงตามแนวสายตากล้อง">ตามมุมกล้อง</button>
               <button type="button" id="btn-stab-aim-normal" class="btn btn-xs" title="แทงตั้งฉากกับพื้นผิวร่างกาย">ตั้งฉากผิว</button>
             </div>
-            <button type="button" id="btn-stab-withdraw" class="btn btn-xs stab-withdraw-btn" title="สลับระหว่างปักมีดคาไว้ (กดอุดเลือด Tamponade 25%) กับดึงมีดออก (เลือดพุ่งทะลัก 2.5 วินาที)">ปักคาไว้</button>
+            <button type="button" id="btn-stab-withdraw" class="btn btn-xs stab-withdraw-btn" title="สลับระหว่างปักคาไว้ (เลือดออก 1×) กับดึงอาวุธออก (เลือดออก ×2 สูญเสียแรงกดห้ามเลือด)">ปักคาไว้ (เลือดออก 1×)</button>
           </div>
         </section>
 
@@ -940,11 +940,13 @@ export class BallisticsHudController {
       const next = !ctrl.isWithdrawMode();
       ctrl.setWithdrawMode(next);
       this.stabWithdrawBtn.classList.toggle('active', next);
-      this.stabWithdrawBtn.textContent = next ? 'ดึงมีดออก' : 'ปักคาไว้';
+      this.stabWithdrawBtn.textContent = next
+        ? 'ดึงอาวุธออก (เลือดออก ×2)'
+        : 'ปักคาไว้ (เลือดออก 1×)';
       this.showToast(
         next
-          ? 'ดึงใบมีดออกหลังแทง — เลือดจะพุ่งทะลักฉับพลัน (2.5 วินาที) เมื่อหมดแรงกดอุด'
-          : 'ปักใบมีดคาแผลไว้ — เกิดภาวะกดอุดเลือดชั่วคราว (Tamponade ลดเลือดออกเหลือ 25%)'
+          ? 'ดึงอาวุธออก: สูญเสียแรงกดห้ามเลือด ×2 — เลือดออกรุนแรงและพุ่งทะลักทันที'
+          : 'ปักคาไว้ (เลือดออก 1×) — เกิดภาวะกดอุดเลือดชั่วคราว (Tamponade)'
       );
     });
 
@@ -1943,6 +1945,7 @@ export class BallisticsHudController {
       report.vitals.shockClass,
       report.vitals.heartRateBpm,
       report.forensic.pattern.embeddedBladeCount,
+      report.forensic.pattern.withdrawnBladeCount,
       report.forensic.severityTier,
       report.forensic.primaryCauseTh,
     ].join('|');
@@ -2153,10 +2156,19 @@ export class BallisticsHudController {
         ? `สะสมรวม ${counts.total} แผล (${breakdownParts.join(' · ')})`
         : `สะสมรวม ${v.totalShotsAccumulated} แผล`;
 
-    const tamponadeHtml =
-      counts.embeddedBlades > 0
-        ? `<div class="tamponade-badge">🗡 ใบมีดปักคาแผล ${counts.embeddedBlades} เล่ม — เกิดภาวะกดอุดเลือดชั่วคราว (Tamponade ลดเลือดออกเหลือ 25% จนกว่าจะดึงออก)</div>`
-        : '';
+    const withdrawnCount = this.latestCumulativeReport?.forensic.pattern.withdrawnBladeCount ?? 0;
+    const tamponadeBadges: string[] = [];
+    if (counts.embeddedBlades > 0) {
+      tamponadeBadges.push(
+        `<div class="tamponade-badge">🗡 ใบมีดปักคาแผล ${counts.embeddedBlades} เล่ม — ปักคาไว้ (เลือดออก 1× • Tamponade จนกว่าจะดึงออก)</div>`
+      );
+    }
+    if (withdrawnCount > 0) {
+      tamponadeBadges.push(
+        `<div class="tamponade-badge">🩸 ดึงอาวุธออก: สูญเสียแรงกดห้ามเลือด ×2</div>`
+      );
+    }
+    const tamponadeHtml = tamponadeBadges.join('');
 
     return `
       <div class="trauma-mon-top">
