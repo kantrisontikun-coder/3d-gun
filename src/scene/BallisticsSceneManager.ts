@@ -529,6 +529,7 @@ export class BallisticsSceneManager {
         this.emitTimeLapseState();
       }
     );
+    this.bloodSystem.bindCharacterSkinMeshes(this.character.meshes);
     this.orificeBleeding = new OrificeBleedingEngine(this.scene, this.subjectRig);
     this.orificeBleeding.bindCharacter(
       this.character.meshes,
@@ -713,6 +714,7 @@ export class BallisticsSceneManager {
       worldScale: 1.0,
       onSeveredPartHitFloor: (worldPos, zone) => {
         this.bloodSystem?.spawnSeveredFloorImpactBlood(worldPos, zone);
+        this.orificeBleeding?.notifySeveredPartLanded(zone, worldPos);
       },
     });
     this.dismembermentController.bindCharacter(
@@ -749,8 +751,14 @@ export class BallisticsSceneManager {
             stumpOutwardNormal: severResult.stumpOutwardNormal,
             arterialSpurtPoints: severResult.arterialSpurtPoints,
             zOffsetSlot: ev.zOffsetSlot,
+            slashDir: slashResult.cutDir,
+            swingForceN: slashResult.report.swingForceN,
           });
-          this.orificeBleeding?.recordDismemberment(severResult.zone);
+          this.orificeBleeding?.recordDismemberment(
+            severResult.zone,
+            severResult.severedPartRoot,
+            ev.woundId
+          );
 
           // Pause upward breathing drift & spring updates on hidden/severed upper organs immediately
           if (severResult.hiddenOrganMeshes.length > 0 || severResult.zone === 'torso_waist') {
@@ -802,6 +810,10 @@ export class BallisticsSceneManager {
             woundId: ev.woundId,
             severResult,
             slashResult,
+            cutY: severResult.cutPlanePoint.y,
+            swingForceN: slashResult.report.swingForceN,
+            slashDir: slashResult.cutDir,
+            severedUpperNode: severResult.severedPartRoot,
           });
 
           this.debugState.totalShots = this.vitals.getTotalWounds();
@@ -982,6 +994,7 @@ export class BallisticsSceneManager {
       this.organsRig
     );
     this.visceralPhysics?.setCharacterBounds(this.character.worldBounds);
+    this.bloodSystem?.bindCharacterSkinMeshes(this.character.meshes);
     this.orificeBleeding?.bindCharacter(
       this.character.meshes,
       this.character.worldBounds,
@@ -1193,7 +1206,11 @@ export class BallisticsSceneManager {
           liveVitals,
           this.organPhysics !== null
         );
-        this.character?.setSkinPallor(recommendedSkinPallor);
+        if (this.bloodSystem?.hasBoundSkinMaterials()) {
+          this.bloodSystem.updateSkinPallor(liveVitals);
+        } else {
+          this.character?.setSkinPallor(recommendedSkinPallor);
+        }
       }
       this.scene.render();
       this.landmarksRig?.updateScreenLabels(this.camera, this.canvas);
@@ -1220,8 +1237,9 @@ export class BallisticsSceneManager {
   // --- Simulator Mode (Firearm vs Stab vs Standalone Slash Mode) ---
   setSimulatorMode(mode: SimulatorMode): void {
     if (this.simulatorMode === mode) return;
-    // Interrupt guard: snap any paused/scrubbed latest viscera to resting u = 1.0 before switching modes
+    // Interrupt guard: snap any paused/scrubbed latest viscera & orifice state to resting u = 1.0 before switching modes
     this.visceralPhysics?.commitLatestToFinal();
+    this.orificeBleeding?.commitLatestToFinal();
     this.ballistics?.commitLatestShotToFinal();
     const prevMode = this.simulatorMode;
     this.simulatorMode = mode;
@@ -1458,7 +1476,11 @@ export class BallisticsSceneManager {
         liveVitals,
         this.organPhysics !== null
       );
-      this.character?.setSkinPallor(recommendedSkinPallor);
+      if (this.bloodSystem?.hasBoundSkinMaterials()) {
+        this.bloodSystem.updateSkinPallor(liveVitals);
+      } else {
+        this.character?.setSkinPallor(recommendedSkinPallor);
+      }
     }
     this.emitTimeLapseState();
     this.emitCumulativeTraumaReport(true);
@@ -1663,10 +1685,10 @@ export class BallisticsSceneManager {
     this.ballistics?.clearAllShots();
     this.stabController?.resetSession();
     this.slashController?.resetSession();
+    this.orificeBleeding?.reset();
     this.dismembermentController?.reset();
     this.visceralPhysics?.reset();
     this.bloodSystem?.clearAll();
-    this.orificeBleeding?.reset();
     this.livingAnatomy?.reset();
     this.organPhysics?.reset();
     this.character?.setSkinPallor(0);
@@ -1912,14 +1934,14 @@ export class BallisticsSceneManager {
     this.stabController = null;
     this.slashController?.dispose();
     this.slashController = null;
+    this.orificeBleeding?.dispose();
+    this.orificeBleeding = null;
     this.dismembermentController?.dispose();
     this.dismembermentController = null;
     this.visceralPhysics?.dispose();
     this.visceralPhysics = null;
     this.bloodSystem?.dispose();
     this.bloodSystem = null;
-    this.orificeBleeding?.dispose();
-    this.orificeBleeding = null;
     this.character?.dispose();
     this.character = null;
     this.stabImpulseMap.clear();

@@ -519,6 +519,7 @@ function isExcludedFacialSubMesh(mesh: AbstractMesh): boolean {
  */
 export class OrificeBleedingEngine {
   private readonly scene: Scene;
+  private readonly subjectRig: TransformNode;
   private readonly bodyRoot: TransformNode;
   private readonly worldRoot: TransformNode;
 
@@ -538,15 +539,18 @@ export class OrificeBleedingEngine {
   private readonly matPoolVenousGi: PBRMaterial;
   private readonly matPoolCoagulopathic: PBRMaterial;
   private readonly matFrothOverlay: PBRMaterial;
+  private readonly matHeadFloorPool: PBRMaterial;
 
   private readonly matDropFrothy: PBRMaterial;
   private readonly matDropArterial: PBRMaterial;
   private readonly matDropVenousGi: PBRMaterial;
   private readonly matDropCoagulopathic: PBRMaterial;
 
-  // Character-bound 9-orifice visual rigs (rebuilt cleanly only on bindCharacter / character swap)
+  // Character-bound 9-orifice visual rigs + pre-traced lateral cheek trickles (rebuilt only on bindCharacter)
   private readonly orificeRigs = new Map<FacialOrificeId, OrificeAnchorRig>();
   private readonly facialTraceMeshes = new Set<AbstractMesh>();
+  private cheekTrickleLeft: OrificeRibbonVisual | null = null;
+  private cheekTrickleRight: OrificeRibbonVisual | null = null;
   private characterBounds: { min: Vector3; max: Vector3; size: Vector3 } | null = null;
   private bound = false;
 
@@ -565,11 +569,24 @@ export class OrificeBleedingEngine {
   private timeLapseMinutes = 0;
   private graphicsMode: GraphicsQualityMode = 'high';
   private headDetached = false;
+  private attachedSeveredNode: TransformNode | null = null;
+  private attachedSeverZone: SeverableZoneId | null = null;
+  private stopStandingVerticalDrips = false;
+  private severedPartLanded = false;
+  private severedLandedSettled = false;
+  private fallenCheekSide: 'left' | 'right' = 'right';
+  private fallenCheekProgress = 0;
+  private headSideFloorPool: Mesh | null = null;
+  private headSidePoolScale = 0;
+  private bisectionEventId: string | null = null;
+  private prevMouthWorldY = 0;
+  private settleStableSec = 0;
+
   private currentShockFactor = 0;
   private atlsClass4Active = false;
   private pulseClockSec = 0;
 
-  // Scratch vectors (zero per-frame heap allocations in update loop)
+  // Scratch vectors & matrices (ZERO per-frame heap allocations in update loop)
   private readonly scratchWorldPos = Vector3.Zero();
   private readonly scratchWorldNorm = Vector3.Zero();
   private readonly scratchDir = Vector3.Zero();
@@ -577,6 +594,9 @@ export class OrificeBleedingEngine {
   private readonly scratchV = Vector3.Zero();
   private readonly scratchRefUp = new Vector3(0, 1, 0);
   private readonly scratchRefRight = new Vector3(1, 0, 0);
+  private readonly scratchInvMat = new Matrix();
+  private readonly scratchLocalDown = Vector3.Zero();
+  private readonly scratchSideWorld = Vector3.Zero();
 
   // Cached latest per-orifice evaluation for O(1) snapshot inspection
   private readonly channelReveal = new Map<FacialOrificeId, number>();
@@ -585,92 +605,109 @@ export class OrificeBleedingEngine {
 
   constructor(scene: Scene, subjectRig: TransformNode) {
     this.scene = scene;
+    this.subjectRig = subjectRig;
 
-    // Body-attached facial blood follows subjectRig kinetic impact recoil & shudder seamlessly
+    // Body-attached facial blood follows subjectRig (and re-parents to severedUpperNode/severedHeadNode on sever)
     this.bodyRoot = new TransformNode('orifice_bleeding_body_root', scene);
     this.bodyRoot.parent = subjectRig;
 
-    // World-space falling chin drips & frothy cough droplets stay anchored in world space
+    // World-space falling chin drips, frothy cough droplets, and fallen head-side blood pool
     this.worldRoot = new TransformNode('orifice_bleeding_world_root', scene);
 
     this.streakMaskTex = createFacialStreakMaskTexture(scene);
     this.poolMaskTex = createOrificePoolTexture(scene);
     this.frothTex = createFrothyHemoptysisTexture(scene);
 
-    // 1. Bright aerated frothy pulmonary hemoptysis (#CC1826)
+    // 1. Rich aerated pulmonary hemoptysis crimson (zero emissive, mirror-wet clearcoat)
     this.matStreakFrothy = makeWetBloodRibbonMaterial(
       'mat_orifice_streak_frothy',
       scene,
       this.streakMaskTex,
-      new Color3(0.80, 0.10, 0.15),
-      new Color3(0.22, 0.024, 0.032),
-      0.13
+      new Color3(0.36, 0.024, 0.036),
+      Color3.Black(),
+      0.08
     );
+    this.matStreakFrothy.clearCoat.intensity = 1.0;
+    this.matStreakFrothy.clearCoat.roughness = 0.04;
     this.matPoolFrothy = makeWetBloodRibbonMaterial(
       'mat_orifice_pool_frothy',
       scene,
       this.poolMaskTex,
-      new Color3(0.80, 0.10, 0.15),
-      new Color3(0.22, 0.024, 0.032),
-      0.13
+      new Color3(0.36, 0.024, 0.036),
+      Color3.Black(),
+      0.08
     );
+    this.matPoolFrothy.clearCoat.intensity = 1.0;
+    this.matPoolFrothy.clearCoat.roughness = 0.04;
     this.matPoolFrothy.zOffset = -4.9;
 
-    // 2. Bright-deep arterial cranial/maxillofacial crimson (#B20E19)
+    // 2. Deep dark arterial cranial/maxillofacial crimson (#480406, zero emissive)
     this.matStreakArterial = makeWetBloodRibbonMaterial(
       'mat_orifice_streak_arterial',
       scene,
       this.streakMaskTex,
-      new Color3(0.70, 0.055, 0.095),
-      new Color3(0.18, 0.012, 0.018),
-      0.14
+      new Color3(0.28, 0.016, 0.024),
+      Color3.Black(),
+      0.08
     );
+    this.matStreakArterial.clearCoat.intensity = 1.0;
+    this.matStreakArterial.clearCoat.roughness = 0.04;
     this.matPoolArterial = makeWetBloodRibbonMaterial(
       'mat_orifice_pool_arterial',
       scene,
       this.poolMaskTex,
-      new Color3(0.70, 0.055, 0.095),
-      new Color3(0.18, 0.012, 0.018),
-      0.14
+      new Color3(0.28, 0.016, 0.024),
+      Color3.Black(),
+      0.08
     );
+    this.matPoolArterial.clearCoat.intensity = 1.0;
+    this.matPoolArterial.clearCoat.roughness = 0.04;
     this.matPoolArterial.zOffset = -4.9;
 
-    // 3. Dark viscous upper-GI hematemesis burgundy-crimson (#5E060D)
+    // 3. Dark viscous upper-GI hematemesis burgundy-crimson (#2e0204, zero emissive)
     this.matStreakVenousGi = makeWetBloodRibbonMaterial(
       'mat_orifice_streak_venous_gi',
       scene,
       this.streakMaskTex,
-      new Color3(0.37, 0.024, 0.050),
-      new Color3(0.11, 0.006, 0.012),
-      0.17
+      new Color3(0.18, 0.008, 0.015),
+      Color3.Black(),
+      0.08
     );
+    this.matStreakVenousGi.clearCoat.intensity = 1.0;
+    this.matStreakVenousGi.clearCoat.roughness = 0.04;
     this.matPoolVenousGi = makeWetBloodRibbonMaterial(
       'mat_orifice_pool_venous_gi',
       scene,
       this.poolMaskTex,
-      new Color3(0.37, 0.024, 0.050),
-      new Color3(0.11, 0.006, 0.012),
-      0.17
+      new Color3(0.18, 0.008, 0.015),
+      Color3.Black(),
+      0.08
     );
+    this.matPoolVenousGi.clearCoat.intensity = 1.0;
+    this.matPoolVenousGi.clearCoat.roughness = 0.04;
     this.matPoolVenousGi.zOffset = -4.9;
 
-    // 4. ATLS Class IV coagulopathic dark sluggish crimson ooze (#4E080F)
+    // 4. ATLS Class IV coagulopathic dark sluggish crimson ooze (#340306, zero emissive)
     this.matStreakCoagulopathic = makeWetBloodRibbonMaterial(
       'mat_orifice_streak_coag',
       scene,
       this.streakMaskTex,
-      new Color3(0.42, 0.032, 0.056),
-      new Color3(0.13, 0.008, 0.014),
-      0.19
+      new Color3(0.21, 0.011, 0.018),
+      Color3.Black(),
+      0.09
     );
+    this.matStreakCoagulopathic.clearCoat.intensity = 1.0;
+    this.matStreakCoagulopathic.clearCoat.roughness = 0.05;
     this.matPoolCoagulopathic = makeWetBloodRibbonMaterial(
       'mat_orifice_pool_coag',
       scene,
       this.poolMaskTex,
-      new Color3(0.42, 0.032, 0.056),
-      new Color3(0.13, 0.008, 0.014),
-      0.19
+      new Color3(0.21, 0.011, 0.018),
+      Color3.Black(),
+      0.09
     );
+    this.matPoolCoagulopathic.clearCoat.intensity = 1.0;
+    this.matPoolCoagulopathic.clearCoat.roughness = 0.05;
     this.matPoolCoagulopathic.zOffset = -4.9;
 
     // 5. Frothy hemoptysis oral micro-bubble foam overlay
@@ -678,43 +715,60 @@ export class OrificeBleedingEngine {
     this.matFrothOverlay.albedoTexture = this.frothTex;
     this.matFrothOverlay.useAlphaFromAlbedoTexture = true;
     this.matFrothOverlay.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matFrothOverlay.albedoColor = new Color3(0.98, 0.72, 0.76);
-    this.matFrothOverlay.emissiveColor = new Color3(0.24, 0.06, 0.08);
+    this.matFrothOverlay.albedoColor = new Color3(0.86, 0.56, 0.60);
+    this.matFrothOverlay.emissiveColor = Color3.Black();
     this.matFrothOverlay.metallic = 0.0;
-    this.matFrothOverlay.roughness = 0.22;
+    this.matFrothOverlay.roughness = 0.18;
     this.matFrothOverlay.clearCoat.isEnabled = true;
-    this.matFrothOverlay.clearCoat.intensity = 0.75;
+    this.matFrothOverlay.clearCoat.intensity = 0.90;
+    this.matFrothOverlay.clearCoat.roughness = 0.08;
     this.matFrothOverlay.backFaceCulling = false;
     this.matFrothOverlay.zOffset = -5.4;
 
-    // 6. Droplet sphere materials
+    // 5b. Fallen head-side dark-crimson floor blood pool (zero emissive, mirror-wet clearcoat)
+    this.matHeadFloorPool = new PBRMaterial('mat_orifice_head_floor_pool', scene);
+    this.matHeadFloorPool.albedoTexture = this.poolMaskTex;
+    this.matHeadFloorPool.useAlphaFromAlbedoTexture = true;
+    this.matHeadFloorPool.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+    this.matHeadFloorPool.albedoColor = new Color3(0.20, 0.009, 0.015);
+    this.matHeadFloorPool.emissiveColor = Color3.Black();
+    this.matHeadFloorPool.alpha = 0.95;
+    this.matHeadFloorPool.metallic = 0.0;
+    this.matHeadFloorPool.roughness = 0.08;
+    this.matHeadFloorPool.clearCoat.isEnabled = true;
+    this.matHeadFloorPool.clearCoat.intensity = 1.0;
+    this.matHeadFloorPool.clearCoat.roughness = 0.04;
+    this.matHeadFloorPool.clearCoat.indexOfRefraction = 1.48;
+    this.matHeadFloorPool.zOffset = -1.7;
+
+    // 6. Droplet sphere materials (zero emissive, mirror-wet clearcoat)
     this.matDropFrothy = makeWetBloodDropletMaterial(
       'mat_orifice_drop_frothy',
       scene,
-      new Color3(0.84, 0.14, 0.19),
-      new Color3(0.24, 0.032, 0.042),
-      0.14
+      new Color3(0.38, 0.026, 0.038),
+      Color3.Black(),
+      0.08
     );
     this.matDropArterial = makeWetBloodDropletMaterial(
       'mat_orifice_drop_arterial',
       scene,
-      new Color3(0.72, 0.06, 0.10),
-      new Color3(0.18, 0.012, 0.018),
-      0.14
+      new Color3(0.28, 0.016, 0.024),
+      Color3.Black(),
+      0.08
     );
     this.matDropVenousGi = makeWetBloodDropletMaterial(
       'mat_orifice_drop_venous_gi',
       scene,
-      new Color3(0.40, 0.025, 0.052),
-      new Color3(0.12, 0.007, 0.012),
-      0.17
+      new Color3(0.18, 0.008, 0.015),
+      Color3.Black(),
+      0.08
     );
     this.matDropCoagulopathic = makeWetBloodDropletMaterial(
       'mat_orifice_drop_coag',
       scene,
-      new Color3(0.45, 0.034, 0.058),
-      new Color3(0.13, 0.008, 0.014),
-      0.18
+      new Color3(0.21, 0.011, 0.018),
+      Color3.Black(),
+      0.09
     );
 
     for (const id of ALL_ORIFICE_IDS) {
@@ -1173,8 +1227,113 @@ export class OrificeBleedingEngine {
       this.orificeRigs.set(spec.id, rig);
     }
 
+    // Pre-trace subtle left & right side-of-cheek gravity trickles (hidden until fallen torso/head lands)
+    const leftCheekPath = this.traceLateralCheekPath(mouthLeftSnap.pos, mouthLeftSnap.norm, -1, 18, 17.3);
+    this.cheekTrickleLeft = this.buildFacialRibbon({
+      name: 'orifice_fallen_cheek_left',
+      path: leftCheekPath,
+      invBodyWorld,
+      parent: this.bodyRoot,
+      baseWidthWorld: 0.0054,
+      seed: 17.3,
+      startProgress: 0.0,
+      endProgress: 1.0,
+    });
+    const rightCheekPath = this.traceLateralCheekPath(mouthRightSnap.pos, mouthRightSnap.norm, 1, 18, 21.7);
+    this.cheekTrickleRight = this.buildFacialRibbon({
+      name: 'orifice_fallen_cheek_right',
+      path: rightCheekPath,
+      invBodyWorld,
+      parent: this.bodyRoot,
+      baseWidthWorld: 0.0054,
+      seed: 21.7,
+      startProgress: 0.0,
+      endProgress: 1.0,
+    });
+
     this.bound = true;
     this.recomputeAllOrificeVisuals(true);
+  }
+
+  /**
+   * Traces a fine surface-hugging lateral trickle from a mouth corner across the cheek toward the
+   * temple/ear line so a fallen resting head exhibits a realistic side-of-cheek gravity trickle.
+   */
+  private traceLateralCheekPath(
+    startWorldPos: Vector3,
+    startWorldNormal: Vector3,
+    sideSign: -1 | 1,
+    maxSteps: number,
+    seed: number
+  ): TracedFacePath {
+    const startNorm = startWorldNormal.clone().normalize();
+    const lift = FACE_SURFACE_LIFT + 0.00045;
+    const pointsWorld: Vector3[] = [startWorldPos.add(startNorm.scale(lift))];
+    const normalsWorld: Vector3[] = [startNorm.clone()];
+
+    // Lateral gravity direction when head rests on its side (outward along +/-X, slightly posterior -Z)
+    const lateralPull = new Vector3(sideSign * 0.92, -0.10, -0.36).normalize();
+    let p = startWorldPos.clone();
+    let normal = startNorm.clone();
+
+    for (let step = 1; step <= maxSteps; step++) {
+      const dotN = Vector3.Dot(lateralPull, normal);
+      const tangent = lateralPull.subtract(normal.scale(dotN));
+      if (tangent.lengthSquared() < 0.03) break;
+      tangent.normalize();
+
+      const perp = Vector3.Cross(normal, tangent);
+      const moveDir = tangent.clone();
+      if (perp.lengthSquared() > 1e-6) {
+        perp.normalize();
+        const wobble = Math.sin(step * 0.65 + seed) * 0.06;
+        moveDir.addInPlace(perp.scale(wobble)).normalize();
+      }
+
+      const predict = p.add(moveDir.scale(FACE_TRACE_STEP));
+      const probeOrigin = predict.add(normal.scale(FACE_PROBE_OFFSET));
+      const ray = new Ray(probeOrigin, normal.scale(-1), FACE_PROBE_OFFSET + FACE_MAX_SNAP_DIST);
+      const hits = this.scene.multiPickWithRay(ray, (m) => this.facialTraceMeshes.has(m)) ?? [];
+      let best: PickingInfo | null = null;
+      let bestDist = Infinity;
+      for (const h of hits) {
+        if (!h || !h.hit || !h.pickedMesh || !isFiniteVec(h.pickedPoint)) continue;
+        const d = Vector3.Distance(h.pickedPoint, predict);
+        if (d > FACE_MAX_SNAP_DIST) continue;
+        if (d < bestDist) {
+          bestDist = d;
+          best = h;
+        }
+      }
+      if (!best || !isFiniteVec(best.pickedPoint)) break;
+
+      let nextNorm = best.getNormal(true);
+      if (!isFiniteVec(nextNorm) || nextNorm.lengthSquared() < 1e-6) {
+        nextNorm = normal.clone();
+      } else {
+        nextNorm = nextNorm.normalize();
+        if (Vector3.Dot(nextNorm, normal) < 0) nextNorm.scaleInPlace(-1);
+      }
+      const smoothed = normal.scale(0.3).add(nextNorm.scale(0.7));
+      if (smoothed.lengthSquared() > 1e-6) smoothed.normalize();
+      else smoothed.copyFrom(normal);
+
+      const lifted = best.pickedPoint.add(smoothed.scale(lift));
+      if (Vector3.Distance(lifted, pointsWorld[pointsWorld.length - 1]) < 0.001) break;
+      pointsWorld.push(lifted);
+      normalsWorld.push(smoothed);
+      p = best.pickedPoint.clone();
+      normal = smoothed;
+    }
+
+    if (pointsWorld.length < 2) {
+      for (let i = 1; i <= 5; i++) {
+        pointsWorld.push(pointsWorld[0].add(lateralPull.scale(i * 0.0055)));
+        normalsWorld.push(startNorm.clone());
+      }
+    }
+
+    return { pointsWorld, normalsWorld, overhangWorld: null, overhangNormalWorld: null };
   }
 
   private pickFaceMeshSurface(
@@ -1978,15 +2137,15 @@ export class OrificeBleedingEngine {
    * Records a Slash or Chop wound synchronized to the curved sweep timeline `[0.25, 0.75]`.
    */
   recordSlashTrauma(woundId: string, result: SlashSimulationResult, severed = false): void {
-    this.finalizePreviousEventsInMode('slash');
-    this.activeReplayMode = 'slash';
-    this.modeReplayState.slash.progress = 1;
-    this.modeReplayState.slash.playing = false;
-
     if (severed && this.headDetached) {
       this.recomputeAllOrificeVisuals(false);
       return;
     }
+
+    this.finalizePreviousEventsInMode('slash');
+    this.activeReplayMode = 'slash';
+    this.modeReplayState.slash.progress = 1;
+    this.modeReplayState.slash.playing = false;
 
     const contributions: Partial<Record<FacialOrificeId, OrificeContribution>> = {};
     const syndromeSet = new Set<OrificeSyndromeId>();
@@ -2098,14 +2257,194 @@ export class OrificeBleedingEngine {
 
   /**
    * Handles complete biomechanical dismemberment.
-   * On `neck_head` (decapitation) or `torso_waist` (bisection), the standing head detaches
-   * and falls — immediately suppress standing facial blood so zero meshes ever float in air.
+   * - On `torso_waist` bisection: re-parents all facial orifice rigs (`bodyRoot`) directly to
+   *   `severedUpperNode`, stops old standing vertical chin-to-floor drips, and automatically
+   *   triggers severe Hemoptysis/Hematemesis (mouth) + Epistaxis (nose) synchronized with Slow-Mo.
+   * - On `neck_head` decapitation: attaches active facial orifice rigs to `severedHeadNode`
+   *   (or hides standing face blood cleanly if no severed node is provided).
    */
-  recordDismemberment(zone: SeverableZoneId): void {
-    if (zone === 'neck_head' || zone === 'torso_waist') {
-      this.headDetached = true;
-      this.clearAirborneDroplets();
-      this.recomputeAllOrificeVisuals(true);
+  recordDismemberment(
+    zone: SeverableZoneId,
+    severedNode?: TransformNode | null,
+    woundId?: string
+  ): void {
+    if (zone !== 'neck_head' && zone !== 'torso_waist') return;
+
+    this.headDetached = true;
+    this.stopStandingVerticalDrips = true;
+    this.clearAirborneDroplets();
+
+    // Detach any prior floor pool / cheek trickle state before attaching to new severed node
+    this.disposeHeadSideFloorPool();
+    this.severedPartLanded = false;
+    this.severedLandedSettled = false;
+    this.fallenCheekProgress = 0;
+    this.headSidePoolScale = 0;
+    this.settleStableSec = 0;
+
+    if (severedNode && !severedNode.isDisposed()) {
+      this.reparentBodyRootPreservingWorld(severedNode);
+      this.attachedSeveredNode = severedNode;
+      this.attachedSeverZone = zone;
+    } else {
+      this.attachedSeveredNode = null;
+      this.attachedSeverZone = null;
+    }
+
+    if (zone === 'torso_waist' && this.attachedSeveredNode) {
+      // Trigger severe Hemoptysis + Hematemesis (mouth) + Epistaxis (nose) automatically on bisection
+      this.finalizePreviousEventsInMode('slash');
+      this.activeReplayMode = 'slash';
+      this.modeReplayState.slash.progress = 1;
+      this.modeReplayState.slash.playing = false;
+
+      const contributions: Partial<Record<FacialOrificeId, OrificeContribution>> = {};
+      addOrificeContrib(contributions, 'mouth_center', 0.96, 'frothy');
+      addOrificeContrib(contributions, 'mouth_left', 0.92, 'venous_gi');
+      addOrificeContrib(contributions, 'mouth_right', 0.92, 'venous_gi');
+      addOrificeContrib(contributions, 'nostril_left', 0.86, 'arterial');
+      addOrificeContrib(contributions, 'nostril_right', 0.86, 'arterial');
+
+      const evId = woundId ?? `torso_bisection_orifice_${++this.eventSeq}`;
+      this.bisectionEventId = evId;
+
+      this.pushTraumaEvent({
+        id: evId,
+        mode: 'slash',
+        appearAtU: 0.52,
+        fullRevealU: 0.78,
+        isLatestInMode: true,
+        isEmbedded: false,
+        withdrawalSurgeRemainingSec: 0,
+        liveGrowthProgress: 0.68,
+        contributions,
+        syndromes: ['hemoptysis', 'hematemesis', 'epistaxis'],
+        pendingBurst: null,
+      });
+    } else if (zone === 'neck_head' && this.attachedSeveredNode && this.events.length === 0) {
+      // Modest dark oral/nasal ooze on severed head if no prior facial bleeding existed
+      const contributions: Partial<Record<FacialOrificeId, OrificeContribution>> = {};
+      addOrificeContrib(contributions, 'mouth_left', 0.72, 'arterial');
+      addOrificeContrib(contributions, 'mouth_right', 0.72, 'arterial');
+      addOrificeContrib(contributions, 'nostril_left', 0.58, 'arterial');
+      addOrificeContrib(contributions, 'nostril_right', 0.58, 'arterial');
+
+      const evId = woundId ?? `neck_sever_orifice_${++this.eventSeq}`;
+      this.bisectionEventId = evId;
+      this.pushTraumaEvent({
+        id: evId,
+        mode: 'slash',
+        appearAtU: 0.52,
+        fullRevealU: 0.78,
+        isLatestInMode: true,
+        isEmbedded: false,
+        withdrawalSurgeRemainingSec: 0,
+        liveGrowthProgress: 0.58,
+        contributions,
+        syndromes: ['epistaxis', 'hemoptysis'],
+        pendingBurst: null,
+      });
+    }
+
+    this.recomputeAllOrificeVisuals(true);
+  }
+
+  /** Called by scene manager when a severed upper torso or head strikes `floorY`. */
+  notifySeveredPartLanded(zone: SeverableZoneId, _landingPosWorld?: Vector3): void {
+    if (this.attachedSeverZone === zone && this.attachedSeveredNode) {
+      this.severedPartLanded = true;
+    }
+  }
+
+  /**
+   * Commits the latest mode's replay state to final `u = 1.0` so switching modes or starting a new
+   * attack while Slow-Mo is paused NEVER leaves committed orifice bleeding hidden.
+   */
+  commitLatestToFinal(): void {
+    this.finalizePreviousEventsInMode('firearm');
+    this.finalizePreviousEventsInMode('stab');
+    this.finalizePreviousEventsInMode('slash');
+    this.modeReplayState.firearm.progress = 1;
+    this.modeReplayState.firearm.playing = false;
+    this.modeReplayState.stab.progress = 1;
+    this.modeReplayState.stab.playing = false;
+    this.modeReplayState.slash.progress = 1;
+    this.modeReplayState.slash.playing = false;
+    this.recomputeAllOrificeVisuals(true);
+    this.syncFallenCheekAndPoolVisuals();
+  }
+
+  private canRenderFacialBlood(): boolean {
+    if (!this.headDetached) return true;
+    return this.attachedSeveredNode !== null && !this.attachedSeveredNode.isDisposed();
+  }
+
+  private reparentBodyRootPreservingWorld(targetParent: TransformNode): void {
+    if (this.bodyRoot.isDisposed() || targetParent.isDisposed()) return;
+    this.bodyRoot.computeWorldMatrix(true);
+    targetParent.computeWorldMatrix(true);
+    const invTarget = Matrix.Invert(targetParent.getWorldMatrix());
+    const relMat = this.bodyRoot.getWorldMatrix().multiply(invTarget);
+    const scl = new Vector3();
+    const rot = new Quaternion();
+    const pos = new Vector3();
+    relMat.decompose(scl, rot, pos);
+    this.bodyRoot.parent = targetParent;
+    this.bodyRoot.position.copyFrom(pos);
+    this.bodyRoot.rotationQuaternion = rot;
+    this.bodyRoot.scaling.copyFrom(scl);
+  }
+
+  private restoreBodyRootToSubjectRig(): void {
+    if (this.bodyRoot.isDisposed()) return;
+    this.bodyRoot.parent = this.subjectRig;
+    this.bodyRoot.position.set(0, 0, 0);
+    this.bodyRoot.rotationQuaternion = null;
+    this.bodyRoot.rotation.set(0, 0, 0);
+    this.bodyRoot.scaling.set(1, 1, 1);
+  }
+
+  private disposeHeadSideFloorPool(): void {
+    if (this.headSideFloorPool && !this.headSideFloorPool.isDisposed()) {
+      this.headSideFloorPool.material = null;
+      this.headSideFloorPool.dispose(false, false);
+    }
+    this.headSideFloorPool = null;
+  }
+
+  private getBisectionReplayGate(): number {
+    if (!this.bisectionEventId) return 1.0;
+    for (let i = 0; i < this.events.length; i++) {
+      if (this.events[i].id === this.bisectionEventId) {
+        return this.getEventReplayGate(this.events[i]);
+      }
+    }
+    return 1.0;
+  }
+
+  private syncFallenCheekAndPoolVisuals(): void {
+    const canShow =
+      this.bound &&
+      this.attachedSeveredNode !== null &&
+      !this.attachedSeveredNode.isDisposed() &&
+      this.severedLandedSettled;
+    const gate = canShow ? this.getBisectionReplayGate() : 0;
+    const active = canShow && gate > 0.015;
+
+    const showLeft = active && this.fallenCheekSide === 'left';
+    const showRight = active && this.fallenCheekSide === 'right';
+    const reveal = clamp01(this.fallenCheekProgress * gate);
+
+    this.applyRibbonReveal(this.cheekTrickleLeft, showLeft, reveal, this.matStreakVenousGi);
+    this.applyRibbonReveal(this.cheekTrickleRight, showRight, reveal, this.matStreakVenousGi);
+
+    if (this.headSideFloorPool && !this.headSideFloorPool.isDisposed()) {
+      const poolVisible = active && this.headSidePoolScale > 0.02;
+      this.headSideFloorPool.isVisible = poolVisible;
+      if (poolVisible) {
+        const s = Math.max(0.18, this.headSidePoolScale * gate);
+        this.headSideFloorPool.scaling.set(s, s * 0.88, 1);
+      }
     }
   }
 
@@ -2145,13 +2484,14 @@ export class OrificeBleedingEngine {
         if (prevU >= ev.appearAtU) {
           this.clearDropletsForEvent(ev.id);
         }
-      } else if (ev.pendingBurst && !ev.pendingBurst.fired && !this.headDetached) {
+      } else if (ev.pendingBurst && !ev.pendingBurst.fired && !this.stopStandingVerticalDrips) {
         ev.pendingBurst.fired = true;
         this.fireOrificeBurst(ev.pendingBurst, ev.id);
       }
     }
 
     this.recomputeAllOrificeVisuals(false);
+    this.syncFallenCheekAndPoolVisuals();
   }
 
   setTimeLapseMinutes(minutes: number): void {
@@ -2165,7 +2505,7 @@ export class OrificeBleedingEngine {
   }
 
   // ==========================================================================
-  // Per-Frame Update (Slow-Mo Time Dilation, ATLS Class IV, Pulsatile Drips)
+  // Per-Frame Update (Slow-Mo Time Dilation, ATLS Class IV, Fallen Head Landing)
   // ==========================================================================
 
   update(dtRaw: number, currentVitals: VitalsSnapshot, instant = false): void {
@@ -2196,16 +2536,22 @@ export class OrificeBleedingEngine {
           continue;
         }
         d.velocity.y -= d.gravity * simDt;
-        d.mesh.position.addInPlace(d.velocity.scale(simDt));
+        d.mesh.position.addInPlaceFromFloats(
+          d.velocity.x * simDt,
+          d.velocity.y * simDt,
+          d.velocity.z * simDt
+        );
         const lifeFrac = Math.max(0.2, 1 - d.age / d.lifetime);
         d.mesh.scaling.set(lifeFrac * 0.8, lifeFrac * 1.45, lifeFrac * 0.8);
       }
     }
 
+    const canRender = this.canRenderFacialBlood();
+
     // 2. Evaluate ATLS Shock Class IV state (reversible with Time-Lapse & gated on pre-impact Slow-Mo)
     const gatePreImpact = this.isPreImpactCleanFrame();
     const class4Target =
-      !this.headDetached && !gatePreImpact && currentVitals.atlsClass === 4
+      canRender && !gatePreImpact && currentVitals.atlsClass === 4
         ? this.computeAtlsClass4Severity(currentVitals)
         : 0;
 
@@ -2224,7 +2570,7 @@ export class OrificeBleedingEngine {
 
     // 3. Advance live post-impact trickle growth & stab withdrawal surge
     let anyGrowthChanged = Math.abs(this.currentShockFactor - prevShock) > 0.001;
-    if (simDt > 0 && !this.headDetached) {
+    if (simDt > 0 && canRender) {
       for (let i = 0; i < this.events.length; i++) {
         const ev = this.events[i];
         const gate = this.getEventReplayGate(ev);
@@ -2251,8 +2597,8 @@ export class OrificeBleedingEngine {
       this.recomputeAllOrificeVisuals(false);
     }
 
-    // 4. Periodic chin/jawline overhang gravity drips & respiratory/cardiac pulse modulation
-    if (simDt > 0 && !this.headDetached) {
+    // 4a. Standing vertical chin/jaw overhang gravity drips (STOPPED automatically on torso_waist / neck_head)
+    if (simDt > 0 && !this.stopStandingVerticalDrips && canRender) {
       this.bodyRoot.computeWorldMatrix(false);
       const bodyWorld = this.bodyRoot.getWorldMatrix();
 
@@ -2291,6 +2637,84 @@ export class OrificeBleedingEngine {
               0.0028,
               null
             );
+          }
+        }
+      }
+    }
+
+    // 4b. Fallen upper-torso / severed-head landing: subtle side-of-cheek gravity trickle + head-side floor pool
+    if (this.attachedSeveredNode && !this.attachedSeveredNode.isDisposed()) {
+      const mouthRig = this.orificeRigs.get('mouth_center');
+      if (mouthRig) {
+        this.bodyRoot.computeWorldMatrix(false);
+        const bodyWorld = this.bodyRoot.getWorldMatrix();
+        Vector3.TransformCoordinatesToRef(mouthRig.anchorLocal, bodyWorld, this.scratchWorldPos);
+        const mouthY = this.scratchWorldPos.y;
+
+        if (!this.severedLandedSettled) {
+          const isLowEnough = this.severedPartLanded ? mouthY <= 0.32 : mouthY <= 0.24;
+          if (isLowEnough) {
+            const dy = Math.abs(mouthY - this.prevMouthWorldY);
+            if (dy < 0.003 || instant) {
+              this.settleStableSec += instant ? 0.5 : dt;
+            } else {
+              this.settleStableSec = 0;
+            }
+            if (this.settleStableSec >= 0.14) {
+              this.severedLandedSettled = true;
+              // Determine which cheek side faces the floor using world gravity in bodyRoot local space
+              bodyWorld.invertToRef(this.scratchInvMat);
+              Vector3.TransformNormalToRef(GRAVITY_DOWN, this.scratchInvMat, this.scratchLocalDown);
+              this.fallenCheekSide = this.scratchLocalDown.x < 0 ? 'left' : 'right';
+
+              // Spawn small glossy dark-crimson head-side floor blood pool beside resting fallen head
+              if (!this.headSideFloorPool) {
+                const sideSign = this.fallenCheekSide === 'left' ? -1 : 1;
+                this.scratchDir.set(sideSign, 0, 0);
+                Vector3.TransformNormalToRef(this.scratchDir, bodyWorld, this.scratchSideWorld);
+                const sideHorizLen = Math.hypot(this.scratchSideWorld.x, this.scratchSideWorld.z);
+                const offX = sideHorizLen > 1e-4 ? (this.scratchSideWorld.x / sideHorizLen) * 0.055 : 0.04;
+                const offZ = sideHorizLen > 1e-4 ? (this.scratchSideWorld.z / sideHorizLen) * 0.055 : 0.04;
+
+                const pool = MeshBuilder.CreateDisc(
+                  `orifice_head_side_pool_${++this.eventSeq}`,
+                  { radius: 0.115, tessellation: 24 },
+                  this.scene
+                );
+                pool.rotation.x = Math.PI / 2;
+                pool.position.set(
+                  this.scratchWorldPos.x + offX,
+                  0.0033,
+                  this.scratchWorldPos.z + offZ
+                );
+                pool.material = this.matHeadFloorPool;
+                pool.isPickable = false;
+                pool.isVisible = false;
+                pool.metadata = { isBloodVisual: true, isOrificeBloodVisual: true };
+                pool.parent = this.worldRoot;
+                this.headSideFloorPool = pool;
+              }
+            }
+          }
+          this.prevMouthWorldY = mouthY;
+        }
+
+        if (this.severedLandedSettled) {
+          let changed = false;
+          if (this.fallenCheekProgress < 1) {
+            this.fallenCheekProgress = instant
+              ? 1
+              : Math.min(1, this.fallenCheekProgress + (simDt > 0 ? simDt : dt) * 0.65);
+            changed = true;
+          }
+          if (this.headSidePoolScale < 1) {
+            this.headSidePoolScale = instant
+              ? 1
+              : Math.min(1, this.headSidePoolScale + (simDt > 0 ? simDt : dt) * 0.48);
+            changed = true;
+          }
+          if (changed || instant) {
+            this.syncFallenCheekAndPoolVisuals();
           }
         }
       }
@@ -2355,6 +2779,7 @@ export class OrificeBleedingEngine {
     if (!this.bound) return;
 
     const timeLapseT01 = Math.pow(Math.min(1, this.timeLapseMinutes / 30), 0.62);
+    const canRender = this.canRenderFacialBlood();
 
     for (const id of ALL_ORIFICE_IDS) {
       let bestReveal = 0;
@@ -2362,8 +2787,8 @@ export class OrificeBleedingEngine {
       let bestKind: OrificeBloodKind = 'arterial';
       let bestKindScore = 0;
 
-      if (!this.headDetached) {
-        // 1. Accumulate trauma-specific events (Firearm, Stab, Slash)
+      if (canRender) {
+        // 1. Accumulate trauma-specific events (Firearm, Stab, Slash, Torso Bisection)
         for (let i = 0; i < this.events.length; i++) {
           const ev = this.events[i];
           const contrib = ev.contributions[id];
@@ -2487,7 +2912,7 @@ export class OrificeBleedingEngine {
     rig.lastAppliedIntensity = intensity01;
     rig.lastAppliedKind = kind;
 
-    const visible = reveal01 > 0.012 && !this.headDetached;
+    const visible = reveal01 > 0.012 && this.canRenderFacialBlood();
     const mats = this.getMaterialsForKind(kind);
 
     // 1. Orifice opening pool / meniscus disc
@@ -2519,9 +2944,11 @@ export class OrificeBleedingEngine {
     }
 
     // 3. Surface-hugging trickle ribbons (progressive zero-raycast subMeshes[0].indexCount reveal)
-    this.applyRibbonReveal(rig.primaryRibbon, visible, reveal01, mats.streak);
+    // On fallen severed head, cap standing vertical chin-down streaks slightly shorter so cheek gravity dominates
+    const streakReveal = this.stopStandingVerticalDrips ? Math.min(reveal01, 0.58) : reveal01;
+    this.applyRibbonReveal(rig.primaryRibbon, visible, streakReveal, mats.streak);
     const allowSat = visible && this.graphicsMode === 'high' && intensity01 >= 0.58;
-    this.applyRibbonReveal(rig.satelliteRibbon, allowSat, reveal01, mats.streak);
+    this.applyRibbonReveal(rig.satelliteRibbon, allowSat, streakReveal, mats.streak);
   }
 
   private applyRibbonReveal(
@@ -2722,6 +3149,7 @@ export class OrificeBleedingEngine {
    * and per-orifice reveal/intensity states (useful for HUD badges, reports, or debugging).
    */
   getStateSnapshot(): OrificeBleedingStateSnapshot {
+    const canRender = this.canRenderFacialBlood();
     const channels: OrificeChannelState[] = [];
     for (const id of ALL_ORIFICE_IDS) {
       const reveal01 = this.channelReveal.get(id) ?? 0;
@@ -2729,7 +3157,7 @@ export class OrificeBleedingEngine {
       const bloodKind = this.channelKind.get(id) ?? 'arterial';
       channels.push({
         id,
-        active: reveal01 > 0.012 && !this.headDetached,
+        active: reveal01 > 0.012 && canRender,
         reveal01,
         intensity01,
         bloodKind,
@@ -2741,7 +3169,7 @@ export class OrificeBleedingEngine {
       { severity: number; bloodKind: OrificeBloodKind; orifices: Set<FacialOrificeId> }
     >();
 
-    if (!this.headDetached) {
+    if (canRender) {
       for (const ev of this.events) {
         const gate = this.getEventReplayGate(ev);
         if (gate <= 0.01) continue;
@@ -2813,13 +3241,29 @@ export class OrificeBleedingEngine {
   // ==========================================================================
 
   /**
-   * Resets all trauma events, ATLS Class IV oozing, airborne droplets, and orifice visuals
-   * cleanly to baseline while preserving character-bound rigs, shared materials, and cached textures.
+   * Resets all trauma events, ATLS Class IV oozing, airborne droplets, head-side blood pool,
+   * and re-parents `bodyRoot` cleanly back to `subjectRig` while preserving character-bound rigs,
+   * shared materials, and cached textures.
    */
   reset(): void {
+    // Re-parent bodyRoot back to subjectRig FIRST so subsequent severedNode disposal never destroys orifice rigs
+    this.restoreBodyRootToSubjectRig();
+    this.disposeHeadSideFloorPool();
+
     this.events.length = 0;
     this.clearAirborneDroplets();
     this.headDetached = false;
+    this.attachedSeveredNode = null;
+    this.attachedSeverZone = null;
+    this.stopStandingVerticalDrips = false;
+    this.severedPartLanded = false;
+    this.severedLandedSettled = false;
+    this.fallenCheekProgress = 0;
+    this.headSidePoolScale = 0;
+    this.bisectionEventId = null;
+    this.prevMouthWorldY = 0;
+    this.settleStableSec = 0;
+
     this.timeLapseMinutes = 0;
     this.currentShockFactor = 0;
     this.atlsClass4Active = false;
@@ -2834,10 +3278,26 @@ export class OrificeBleedingEngine {
     for (const rig of this.orificeRigs.values()) {
       rig.dripTimerSec = 0;
     }
+    this.syncFallenCheekAndPoolVisuals();
     this.recomputeAllOrificeVisuals(true);
   }
 
   private disposeOrificeRigs(): void {
+    this.restoreBodyRootToSubjectRig();
+    this.disposeHeadSideFloorPool();
+
+    if (this.cheekTrickleLeft && !this.cheekTrickleLeft.mesh.isDisposed()) {
+      this.cheekTrickleLeft.mesh.material = null;
+      this.cheekTrickleLeft.mesh.dispose(false, false);
+    }
+    this.cheekTrickleLeft = null;
+
+    if (this.cheekTrickleRight && !this.cheekTrickleRight.mesh.isDisposed()) {
+      this.cheekTrickleRight.mesh.material = null;
+      this.cheekTrickleRight.mesh.dispose(false, false);
+    }
+    this.cheekTrickleRight = null;
+
     for (const rig of this.orificeRigs.values()) {
       if (!rig.poolDisc.isDisposed()) {
         rig.poolDisc.material = null;
@@ -2879,6 +3339,7 @@ export class OrificeBleedingEngine {
     this.matPoolVenousGi.dispose(false, false);
     this.matPoolCoagulopathic.dispose(false, false);
     this.matFrothOverlay.dispose(false, false);
+    this.matHeadFloorPool.dispose(false, false);
 
     this.matDropFrothy.dispose(false, false);
     this.matDropArterial.dispose(false, false);
