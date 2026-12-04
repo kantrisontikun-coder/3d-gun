@@ -60,15 +60,25 @@ export interface StabPunctureEvent {
   readonly zOffsetSlot: number;
 }
 
+export interface StabWithdrawStartEvent {
+  readonly woundId: string;
+  readonly result: StabSimulationResult;
+  readonly isImmediate: boolean;
+  readonly isLatestReplay: boolean;
+}
+
 export interface StabControllerCallbacks {
   readonly onAimChanged?: (hasTarget: boolean) => void;
   readonly onStabPuncture?: (event: StabPunctureEvent) => void;
   readonly onStabExitPuncture?: (event: StabPunctureEvent) => void;
+  readonly onStabWithdrawStart?: (event: StabWithdrawStartEvent) => void;
   readonly onStabEmbeddedChanged?: (woundId: string, isEmbedded: boolean) => void;
   readonly onStabCompleted?: (report: StabTraumaReport) => void;
   readonly onAnimationStateChanged?: (isAnimating: boolean) => void;
   readonly onAutoXRayRequest?: () => void;
   readonly onReplayStateChanged?: (state: ReplayScrubberState) => void;
+  readonly onLiveProgress?: (progress01: number) => void;
+  readonly withRestPose?: <T>(fn: () => T) => T;
 }
 
 /** Max pointer travel (px) for a mobile/desktop tap to place the stab aim target */
@@ -925,7 +935,12 @@ export class StabController {
       return false;
     }
 
-    const rawHits = this.scene.multiPickWithRay(pickRay, isOuterBodySkinMesh) ?? [];
+    const rawHits =
+      (this.callbacks.withRestPose
+        ? this.callbacks.withRestPose(() =>
+            this.scene.multiPickWithRay(pickRay, isOuterBodySkinMesh)
+          )
+        : this.scene.multiPickWithRay(pickRay, isOuterBodySkinMesh)) ?? [];
     const sortedSkinHits = rawHits
       .filter(
         (h): h is PickingInfo =>
@@ -1141,19 +1156,24 @@ export class StabController {
     const rollRad = (this.rollAngleDeg * Math.PI) / 180;
     const preset = getBladePreset(this.presetId);
 
+    const runAtRest = <T>(fn: () => T): T =>
+      this.callbacks.withRestPose ? this.callbacks.withRestPose(fn) : fn();
+
     const previewStabNum = this.stabCounter + 1;
-    const result = simulateStab({
-      scene: this.scene,
-      organsRig: this.organsRig,
-      entryPoint: aim.entryPoint.clone(),
-      entryNormal: aim.surfaceNormal.clone(),
-      entryMesh: aim.pickedMesh,
-      direction: aim.thrustDir.clone(),
-      rollAngleRad: rollRad,
-      thrustForceN: this.thrustForceN,
-      preset,
-      stabNumber: previewStabNum,
-    });
+    const result = runAtRest(() =>
+      simulateStab({
+        scene: this.scene,
+        organsRig: this.organsRig,
+        entryPoint: aim.entryPoint.clone(),
+        entryNormal: aim.surfaceNormal.clone(),
+        entryMesh: aim.pickedMesh,
+        direction: aim.thrustDir.clone(),
+        rollAngleRad: rollRad,
+        thrustForceN: this.thrustForceN,
+        preset,
+        stabNumber: previewStabNum,
+      })
+    );
 
     // Strict entry coordinate assertion: NEVER spawn an entry wound at an unrelated or drifted coordinate (> 0.5 cm)
     if (!result || Vector3.Distance(result.entryPoint, aim.entryPoint) > 0.005) {
@@ -1180,97 +1200,101 @@ export class StabController {
     this.isAnimating = true;
     this.callbacks.onAnimationStateChanged?.(true);
 
-    // Build active solid 3D blade with blood stain overlay support and orient at impact pose
-    const blade = buildBladeAssembly(this.scene, preset, false, `stab_active_${slot.sequenceNumber}`);
-    alignNodeToBladeBasis(blade.root, result.entryPoint, result.basis);
-    blade.root.computeWorldMatrix(true);
-    const bladeImpactWorldMatrix = blade.root.getWorldMatrix().clone();
+    // Path A (withdrawAfterImpact === true): immediately mark withdrawn -> 2.0x hemorrhage from start!
+    // Path B (withdrawAfterImpact === false): stay embedded -> 1.0x hemorrhage until manual withdraw!
+    const immediateWithdraw = this.withdrawAfterImpact;
 
-    // Build X-Ray wound channel (revealed progressively during thrust)
-    const channel = buildWoundChannelMesh(
-      this.scene,
-      preset,
-      result.entryPoint,
-      result.basis,
-      result.channelLengthCm,
-      this.xrayEnabled,
-      `stab_channel_${slot.sequenceNumber}`
-    );
-    if (channel) {
-      channel.scaling.z = 0.01;
-    }
+    // Build blade, wound channel, CreateDecal meshes & parent to subjectRig strictly at exact restPose
+    const committed = runAtRest(() => {
+      // Build active solid 3D blade with blood stain overlay support and orient at impact pose
+      const builtBlade = buildBladeAssembly(this.scene, preset, false, `stab_active_${slot.sequenceNumber}`);
+      alignNodeToBladeBasis(builtBlade.root, result.entryPoint, result.basis);
+      builtBlade.root.computeWorldMatrix(true);
+      const bladeImpactWorldMatrix = builtBlade.root.getWorldMatrix().clone();
 
-    // Determine 3-tier depth cues (bone / organ hit) from actual penetration results
-    const hasBoneHit =
-      result.boneStop ||
-      result.report.penetratedStructures.some(
-        (s) => s.organId === 'ribcage' || s.organId === 'spine' || s.tissueClass === 'bone'
+      // Build X-Ray wound channel (revealed progressively during thrust)
+      const builtChannel = buildWoundChannelMesh(
+        this.scene,
+        preset,
+        result.entryPoint,
+        result.basis,
+        result.channelLengthCm,
+        this.xrayEnabled,
+        `stab_channel_${slot.sequenceNumber}`
       );
-    const hasOrganHit = result.report.penetratedStructures.some(
-      (s) => s.organId !== null && s.organId !== 'ribcage' && s.organId !== 'spine'
-    );
+      if (builtChannel) {
+        builtChannel.scaling.z = 0.01;
+      }
 
-    // Pre-create entry & validated exit decals oriented directly from the blade's ACTUAL world-space +Y
-    const entryDecal = createWoundDecalMesh({
-      scene: this.scene,
-      sourceMesh: result.entryMesh,
-      position: result.entryPoint,
-      worldNormal: result.entryNormal,
-      basis: result.basis,
-      bladeWorldMatrix: bladeImpactWorldMatrix,
-      slitWidthCm: result.report.entrySlitWidthCm,
-      depthCm: result.actualDepthCm,
-      hasBoneHit,
-      hasOrganHit,
-      edgeType: preset.edgeType,
-      hiltBruise: result.hiltBruise,
-      isExit: false,
-      name: `stab_decal_entry_${slot.sequenceNumber}`,
-      zOffset: slot.zOffset,
-    });
-    if (entryDecal) {
-      entryDecal.isVisible = false;
-      entryDecal.visibility = 0;
-    }
+      // Determine 3-tier depth cues (bone / organ hit) from actual penetration results
+      const hasBoneHit =
+        result.boneStop ||
+        result.report.penetratedStructures.some(
+          (s) => s.organId === 'ribcage' || s.organId === 'spine' || s.tissueClass === 'bone'
+        );
+      const hasOrganHit = result.report.penetratedStructures.some(
+        (s) => s.organId !== null && s.organId !== 'ribcage' && s.organId !== 'spine'
+      );
 
-    let exitDecal: Mesh | null = null;
-    if (this.isValidatedExitWound(result) && result.exitPoint && result.exitNormal && result.exitMesh) {
-      exitDecal = createWoundDecalMesh({
+      // Pre-create entry & validated exit decals oriented directly from the blade's ACTUAL world-space +Y
+      const builtEntryDecal = createWoundDecalMesh({
         scene: this.scene,
-        sourceMesh: result.exitMesh,
-        position: result.exitPoint,
-        worldNormal: result.exitNormal,
+        sourceMesh: result.entryMesh,
+        position: result.entryPoint,
+        worldNormal: result.entryNormal,
         basis: result.basis,
         bladeWorldMatrix: bladeImpactWorldMatrix,
-        slitWidthCm: result.report.exitSlitWidthCm ?? result.report.entrySlitWidthCm * 0.75,
+        slitWidthCm: result.report.entrySlitWidthCm,
         depthCm: result.actualDepthCm,
         hasBoneHit,
         hasOrganHit,
         edgeType: preset.edgeType,
-        hiltBruise: false,
-        isExit: true,
-        name: `stab_decal_exit_${slot.sequenceNumber}`,
+        hiltBruise: result.hiltBruise,
+        isExit: false,
+        name: `stab_decal_entry_${slot.sequenceNumber}`,
         zOffset: slot.zOffset,
       });
-      if (exitDecal) {
-        exitDecal.isVisible = false;
-        exitDecal.visibility = 0;
+      if (builtEntryDecal) {
+        builtEntryDecal.isVisible = false;
+        builtEntryDecal.visibility = 0;
       }
-    }
 
-    // Path A (withdrawAfterImpact === true): immediately mark withdrawn -> 2.0x hemorrhage from start!
-    // Path B (withdrawAfterImpact === false): stay embedded -> 1.0x hemorrhage until manual withdraw!
-    const immediateWithdraw = this.withdrawAfterImpact;
-    const committed = new CommittedStabWound({
-      scene: this.scene,
-      parentRig: this.subjectRig,
-      woundId,
-      result,
-      blade,
-      woundChannel: channel,
-      entryDecal,
-      exitDecal,
-      isEmbedded: !immediateWithdraw,
+      let builtExitDecal: Mesh | null = null;
+      if (this.isValidatedExitWound(result) && result.exitPoint && result.exitNormal && result.exitMesh) {
+        builtExitDecal = createWoundDecalMesh({
+          scene: this.scene,
+          sourceMesh: result.exitMesh,
+          position: result.exitPoint,
+          worldNormal: result.exitNormal,
+          basis: result.basis,
+          bladeWorldMatrix: bladeImpactWorldMatrix,
+          slitWidthCm: result.report.exitSlitWidthCm ?? result.report.entrySlitWidthCm * 0.75,
+          depthCm: result.actualDepthCm,
+          hasBoneHit,
+          hasOrganHit,
+          edgeType: preset.edgeType,
+          hiltBruise: false,
+          isExit: true,
+          name: `stab_decal_exit_${slot.sequenceNumber}`,
+          zOffset: slot.zOffset,
+        });
+        if (builtExitDecal) {
+          builtExitDecal.isVisible = false;
+          builtExitDecal.visibility = 0;
+        }
+      }
+
+      return new CommittedStabWound({
+        scene: this.scene,
+        parentRig: this.subjectRig,
+        woundId,
+        result,
+        blade: builtBlade,
+        woundChannel: builtChannel,
+        entryDecal: builtEntryDecal,
+        exitDecal: builtExitDecal,
+        isEmbedded: !immediateWithdraw,
+      });
     });
     this.committedWounds.push(committed);
     this.latestCommitted = committed;
@@ -1388,6 +1412,7 @@ export class StabController {
     const recoilDuration = result.boneStop ? BONE_RECOIL_DURATION_SEC : 0;
     const holdBeforeWithdraw = immediateWithdraw ? 0.18 : 0;
     const withdrawDuration = immediateWithdraw ? 0.38 : 0;
+    const penEndT = immediateWithdraw ? 0.7 : 0.75;
 
     let elapsed = 0;
     let entryShown = false;
@@ -1465,6 +1490,12 @@ export class StabController {
       withdrawalTriggered = true;
       wound.isEmbedded = false;
       wound.withdrawn = true;
+      this.callbacks.onStabWithdrawStart?.({
+        woundId: wound.woundId,
+        result,
+        isImmediate: true,
+        isLatestReplay: true,
+      });
     };
 
     const finalize = () => {
@@ -1497,6 +1528,7 @@ export class StabController {
         blade.setVisible(true);
         placeAtEmbedDepth(targetVisualEmbedWorld);
       }
+      this.callbacks.onLiveProgress?.(1);
       wound.clearActiveAnimation();
       this.isAnimating = false;
       this.callbacks.onAnimationStateChanged?.(false);
@@ -1511,6 +1543,7 @@ export class StabController {
     };
 
     placeAtEmbedDepth(-THRUST_PULLBACK_WORLD);
+    this.callbacks.onLiveProgress?.(0);
     meleeAudioEngine.playSwing(result.preset.id, result.report.thrustForceN * 0.72);
 
     const observer = this.scene.onBeforeRenderObservable.add(() => {
@@ -1522,6 +1555,7 @@ export class StabController {
         const eased = t * t;
         const depth = -THRUST_PULLBACK_WORLD * (1 - eased);
         placeAtEmbedDepth(depth);
+        this.callbacks.onLiveProgress?.(t * 0.25);
         return;
       }
 
@@ -1553,6 +1587,7 @@ export class StabController {
           exitShown = true;
           emitExitPunctureOnce();
         }
+        this.callbacks.onLiveProgress?.(0.25 + u * (penEndT - 0.25));
         return;
       }
 
@@ -1589,6 +1624,7 @@ export class StabController {
         const bounceBack = -0.0045 * decay * Math.sin((recoilT / recoilDuration) * Math.PI * 2.5);
         const lateralVib = 0.0018 * decay * Math.sin(recoilT * 310);
         placeAtEmbedDepth(Math.max(0, targetVisualEmbedWorld + bounceBack), lateralVib);
+        this.callbacks.onLiveProgress?.(penEndT);
         return;
       }
 
@@ -1597,6 +1633,7 @@ export class StabController {
       if (immediateWithdraw) {
         if (postT < holdBeforeWithdraw) {
           placeAtEmbedDepth(targetVisualEmbedWorld);
+          this.callbacks.onLiveProgress?.(penEndT);
           return;
         }
         triggerWithdrawalAudioOnce(true);
@@ -1606,6 +1643,7 @@ export class StabController {
           const eased = u * u * (3 - 2 * u);
           const depth = targetVisualEmbedWorld * (1 - eased) - THRUST_PULLBACK_WORLD * 1.15 * eased;
           placeAtEmbedDepth(depth);
+          this.callbacks.onLiveProgress?.(penEndT + u * (1.0 - penEndT));
           return;
         }
       }
@@ -1627,6 +1665,12 @@ export class StabController {
 
     // Upgrade hemorrhage 1.0x -> 2.0x, spawn extraction blood burst & refresh ATLS badge + forensic report
     this.callbacks.onStabEmbeddedChanged?.(wound.woundId, false);
+    this.callbacks.onStabWithdrawStart?.({
+      woundId: wound.woundId,
+      result: wound.result,
+      isImmediate: false,
+      isLatestReplay: this.replayWound === wound,
+    });
     meleeAudioEngine.playBladeWithdraw(wound.result.actualDepthCm);
     if (wound.result.report.isArterialHit) {
       meleeAudioEngine.playArterialSpurt(0.88);
@@ -1655,6 +1699,7 @@ export class StabController {
     const finalize = () => {
       // Hide withdrawn blade cleanly (never leaves a floating knife or re-embeds)
       wound.blade.setVisible(false);
+      this.callbacks.onLiveProgress?.(1);
       wound.clearActiveAnimation();
       this.isAnimating = false;
       this.callbacks.onAnimationStateChanged?.(false);
@@ -1673,6 +1718,7 @@ export class StabController {
         depth
       );
       alignNodeToBladeBasis(wound.blade.root, hiltPos, wound.result.basis);
+      this.callbacks.onLiveProgress?.(0.7 + u * 0.3);
 
       if (u >= 1) {
         finalize();

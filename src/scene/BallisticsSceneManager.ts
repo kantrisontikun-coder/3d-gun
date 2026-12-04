@@ -24,6 +24,7 @@ import {
 import { getDefaultAmmoForWeapon, resolveWeaponSpec } from '../data/ammoTypes';
 import { WEAPONS } from '../data/weapons';
 import { DismembermentController } from '../dismembermentEngine';
+import { ImpactRecoilController } from '../impactRecoilController';
 import { CumulativeVitalsSimulator } from '../medical/vitalsSimulator';
 import { type MeleeAudioEngine, meleeAudioEngine } from '../meleeAudioEngine';
 import { OrganPhysicsController } from '../organPhysics';
@@ -157,6 +158,7 @@ export class BallisticsSceneManager {
   public readonly vitals: CumulativeVitalsSimulator;
   public readonly traumaRegistry: TraumaRegistry;
   public readonly subjectRig: TransformNode;
+  public readonly impactRecoil: ImpactRecoilController;
 
   private readonly canvas: HTMLCanvasElement;
   private readonly callbacks: BallisticsSceneCallbacks;
@@ -194,15 +196,7 @@ export class BallisticsSceneManager {
   private autoXRayOnShot = true;
   private meleeSlowMoSpeed: SlowMoSpeed = 'ultra';
 
-  // Phase 4: Safe Unified Kinetic Impact Recoil & Shudder on subjectRig
-  private readonly recoilPos = Vector3.Zero();
-  private readonly recoilVel = Vector3.Zero();
-  private recoilRotX = 0;
-  private recoilRotZ = 0;
-  private recoilRotVelX = 0;
-  private recoilRotVelZ = 0;
-  private shudderTimer = 0;
-  private shudderAmp = 0;
+  // Pending firearm organ-shockwave trigger synchronized with u >= 0.35
   private pendingImpactRecoil: { report: ShotReport; dir: Vector3; fired: boolean } | null = null;
 
   // Organ physics physiological trauma tracking across Firearm, Stab & Slash
@@ -219,6 +213,7 @@ export class BallisticsSceneManager {
   private readonly scratchRigRotDelta = Vector3.Zero();
   private readonly scratchImpactPoint = Vector3.Zero();
   private readonly scratchImpactDir = Vector3.Zero();
+  private readonly scratchSlashDir = Vector3.Zero();
 
   // Cached cumulative trauma report & throttle stamp
   private latestCumulativeReport: CumulativeTraumaReport = analyzeCumulativeTrauma([]);
@@ -267,6 +262,7 @@ export class BallisticsSceneManager {
     this.scene.environmentTexture = createProceduralStudioEnvironment(this.scene);
     this.scene.environmentIntensity = 1.05;
     this.subjectRig = new TransformNode('subject_unified_rig', this.scene);
+    this.impactRecoil = new ImpactRecoilController(this.subjectRig);
     this.scene.clearColor = new Color4(0.043, 0.067, 0.086, 1.0);
     this.scene.imageProcessingConfiguration.toneMappingEnabled = true;
     this.scene.imageProcessingConfiguration.toneMappingType =
@@ -564,20 +560,22 @@ export class BallisticsSceneManager {
         onAimChanged: (hasTarget) => this.callbacks.onStabAimChanged?.(hasTarget),
         onStabPuncture: (ev) => {
           this.vitals.recordStab(ev.result.report, ev.woundId, ev.isEmbedded);
-          this.bloodSystem?.recordStabBlood({
-            woundId: ev.woundId,
-            entryPoint: ev.result.entryPoint,
-            entryNormal: ev.result.entryNormal,
-            entryMeshName: ev.result.entryMesh.name,
-            entryMesh: ev.result.entryMesh,
-            exitPoint: null,
-            exitNormal: null,
-            exitMeshName: null,
-            isArterial: ev.result.report.isArterialHit,
-            isEmbedded: ev.isEmbedded,
-            depthCm: ev.result.actualDepthCm,
-            hiltBruise: ev.result.hiltBruise,
-            zOffsetSlot: ev.zOffsetSlot,
+          this.impactRecoil.withRestPose(() => {
+            this.bloodSystem?.recordStabBlood({
+              woundId: ev.woundId,
+              entryPoint: ev.result.entryPoint,
+              entryNormal: ev.result.entryNormal,
+              entryMeshName: ev.result.entryMesh.name,
+              entryMesh: ev.result.entryMesh,
+              exitPoint: null,
+              exitNormal: null,
+              exitMeshName: null,
+              isArterial: ev.result.report.isArterialHit,
+              isEmbedded: ev.isEmbedded,
+              depthCm: ev.result.actualDepthCm,
+              hiltBruise: ev.result.hiltBruise,
+              zOffsetSlot: ev.zOffsetSlot,
+            });
           });
           this.orificeBleeding?.recordStabTrauma(ev.woundId, ev.result, ev.isEmbedded);
 
@@ -596,6 +594,25 @@ export class BallisticsSceneManager {
             point: ev.result.entryPoint.clone(),
             dir: ev.result.basis.forward.clone(),
           });
+
+          // Shared Impact Recoil: tight inward puncture jolt + micro-shiver at exact contactT (0.25)
+          if (!this.dismembermentController?.hasActiveDismemberment()) {
+            const forceNorm = Math.min(1, ev.result.report.thrustForceN / 320);
+            const depthNorm = Math.min(1, ev.result.actualDepthCm / 15);
+            const stabIntensity = Math.max(
+              0.32,
+              Math.min(1.0, 0.24 + forceNorm * 0.42 + depthNorm * 0.34)
+            );
+            this.impactRecoil.clearImpulses('timeline');
+            this.impactRecoil.triggerImpact({
+              style: 'stab',
+              direction: ev.result.basis.forward,
+              intensity: stabIntensity,
+              startT: 0.25,
+              durationT: 0.36,
+              hitPoint: ev.result.entryPoint,
+            });
+          }
 
           let stabRightLung = false;
           let stabLeftLung = false;
@@ -651,17 +668,38 @@ export class BallisticsSceneManager {
         },
         onStabExitPuncture: (ev) => {
           if (!ev.result.exitPoint || !ev.result.exitNormal) return;
-          this.bloodSystem?.recordStabExitBlood({
-            woundId: ev.woundId,
-            exitPoint: ev.result.exitPoint,
-            exitNormal: ev.result.exitNormal,
-            exitMeshName: ev.result.exitMesh?.name ?? ev.result.entryMesh.name,
-            exitMesh: ev.result.exitMesh ?? null,
-            isArterial: ev.result.report.isArterialHit,
-            isEmbedded: ev.isEmbedded,
-            depthCm: ev.result.actualDepthCm,
-            zOffsetSlot: ev.zOffsetSlot,
+          this.impactRecoil.withRestPose(() => {
+            this.bloodSystem?.recordStabExitBlood({
+              woundId: ev.woundId,
+              exitPoint: ev.result.exitPoint!,
+              exitNormal: ev.result.exitNormal!,
+              exitMeshName: ev.result.exitMesh?.name ?? ev.result.entryMesh.name,
+              exitMesh: ev.result.exitMesh ?? null,
+              isArterial: ev.result.report.isArterialHit,
+              isEmbedded: ev.isEmbedded,
+              depthCm: ev.result.actualDepthCm,
+              zOffsetSlot: ev.zOffsetSlot,
+            });
           });
+        },
+        onStabWithdrawStart: (ev) => {
+          // Shared Impact Recoil: sharp reverse tug along pull-out vector (immediate or delayed)
+          if (!this.dismembermentController?.hasActiveDismemberment()) {
+            if (!ev.isImmediate && !ev.isLatestReplay) {
+              this.impactRecoil.clearImpulses('timeline');
+            }
+            this.scratchImpactDir.copyFrom(ev.result.basis.forward).scaleInPlace(-1);
+            const depthNorm = Math.min(1, ev.result.actualDepthCm / 14);
+            const extractIntensity = Math.max(0.3, Math.min(0.95, 0.32 + depthNorm * 0.55));
+            this.impactRecoil.triggerImpact({
+              style: 'extract',
+              direction: this.scratchImpactDir,
+              intensity: extractIntensity,
+              startT: 0.7,
+              durationT: 0.26,
+              hitPoint: ev.result.entryPoint,
+            });
+          }
         },
         onStabEmbeddedChanged: (woundId, isEmbedded) => {
           this.vitals.setStabEmbedded(woundId, isEmbedded);
@@ -696,12 +734,17 @@ export class BallisticsSceneManager {
           }
         },
         onReplayStateChanged: (state) => {
+          this.impactRecoil.onScrub(state.progress);
           this.visceralPhysics?.onScrub(state.progress, 'stab', state.playing);
           this.orificeBleeding?.syncReplayProgress('stab', state.progress, state.playing, state.speed);
           if (this.simulatorMode === 'stab') {
             this.callbacks.onScrubberChanged?.(state);
           }
         },
+        onLiveProgress: (progress01) => {
+          this.impactRecoil.onScrub(progress01);
+        },
+        withRestPose: (fn) => this.impactRecoil.withRestPose(fn),
       },
       this.traumaRegistry,
       this.bloodSystem
@@ -741,6 +784,45 @@ export class BallisticsSceneManager {
       () => this.character?.worldBounds ?? null,
       {
         onStateChanged: (state) => this.callbacks.onSlashStateChanged?.(state),
+        onSlashContact: (ev) => {
+          // Dismemberment Guard: skip root motion if already dismembered; clamp to pre-severance if this slash will sever
+          if (this.dismembermentController?.hasActiveDismemberment()) return;
+          const res = ev.result;
+          const tangents = res.tangents;
+          if (tangents.length > 0) {
+            const midTan = tangents[Math.floor(tangents.length * 0.5)];
+            this.scratchSlashDir.set(
+              midTan.x + res.cutDir.x * 0.35,
+              midTan.y + res.cutDir.y * 0.35,
+              midTan.z + res.cutDir.z * 0.35
+            );
+          } else {
+            this.scratchSlashDir.copyFrom(res.cutDir);
+          }
+          const midPt =
+            res.arcPoints.length > 0
+              ? res.arcPoints[Math.floor(res.arcPoints.length * 0.5)]
+              : null;
+          const forceNorm = Math.min(1, res.report.swingForceN / 600);
+          const depthNorm = Math.min(1, res.maxDepthCm / 8.5);
+          const baseIntensity = Math.max(
+            0.3,
+            Math.min(1.0, 0.24 + forceNorm * 0.44 + depthNorm * 0.32)
+          );
+          this.impactRecoil.clearImpulses('timeline');
+          this.impactRecoil.triggerImpact({
+            style: 'slash',
+            direction: this.scratchSlashDir,
+            intensity: ev.willSever ? baseIntensity * 0.55 : baseIntensity,
+            startT: ev.slashStartT,
+            // Clamp pre-severance contact window (0.25 -> 0.44) strictly before cleave at t = 0.475
+            durationT: ev.willSever ? 0.19 : 0.5,
+            hitPoint: midPt,
+          });
+        },
+        onBeforeSever: () => {
+          this.impactRecoil.commitLatestToFinal();
+        },
         onSeverExecuted: (ev) => {
           const { severResult, slashResult } = ev;
           this.vitals.recordDismemberment(severResult.zone);
@@ -778,12 +860,8 @@ export class BallisticsSceneManager {
             isCatastrophicCore ? 28 : 20
           );
 
-          // Strong physical knockback recoil on subjectRig from the severing cleave
-          const horiz = new Vector3(slashResult.cutDir.x, 0, slashResult.cutDir.z);
-          if (horiz.lengthSquared() > 1e-4) {
-            horiz.normalize();
-            this.recoilVel.addInPlace(horiz.scale(isCatastrophicCore ? 0.36 : 0.22));
-          }
+          // Dismemberment Guard: freeze & skip post-sever root motion so it never fights severedUpperNode fall physics
+          this.impactRecoil.setDismembered(true);
 
           if (severResult.zone === 'torso_waist') {
             this.heartFatalTrauma = true;
@@ -825,19 +903,21 @@ export class BallisticsSceneManager {
         onSlashCommitted: (ev) => {
           this.vitals.recordSlash(ev.result.report);
           if (!ev.severResult) {
-            this.bloodSystem?.recordSlashBlood({
-              woundId: ev.woundId,
-              arcPoints:
-                ev.wrappedContourPoints && ev.wrappedContourPoints.length >= 2
-                  ? ev.wrappedContourPoints
-                  : ev.result.arcPoints,
-              arcNormals:
-                ev.wrappedContourNormals && ev.wrappedContourNormals.length >= 2
-                  ? ev.wrappedContourNormals
-                  : ev.result.arcNormals,
-              isArterial: ev.result.hasMajorVesselOrHeartHit,
-              maxDepthCm: ev.result.maxDepthCm,
-              zOffsetSlot: ev.zOffsetSlot,
+            this.impactRecoil.withRestPose(() => {
+              this.bloodSystem?.recordSlashBlood({
+                woundId: ev.woundId,
+                arcPoints:
+                  ev.wrappedContourPoints && ev.wrappedContourPoints.length >= 2
+                    ? ev.wrappedContourPoints
+                    : ev.result.arcPoints,
+                arcNormals:
+                  ev.wrappedContourNormals && ev.wrappedContourNormals.length >= 2
+                    ? ev.wrappedContourNormals
+                    : ev.result.arcNormals,
+                isArterial: ev.result.hasMajorVesselOrHeartHit,
+                maxDepthCm: ev.result.maxDepthCm,
+                zOffsetSlot: ev.zOffsetSlot,
+              });
             });
           }
           this.orificeBleeding?.recordSlashTrauma(ev.woundId, ev.result, Boolean(ev.severResult));
@@ -931,12 +1011,17 @@ export class BallisticsSceneManager {
           }
         },
         onReplayStateChanged: (state) => {
+          this.impactRecoil.onScrub(state.progress);
           this.visceralPhysics?.onScrub(state.progress, 'slash', state.playing);
           this.orificeBleeding?.syncReplayProgress('slash', state.progress, state.playing, state.speed);
           if (this.simulatorMode === 'slash') {
             this.callbacks.onScrubberChanged?.(state);
           }
         },
+        onLiveProgress: (progress01) => {
+          this.impactRecoil.onScrub(progress01);
+        },
+        withRestPose: (fn) => this.impactRecoil.withRestPose(fn),
       },
       this.traumaRegistry,
       this.bloodSystem,
@@ -993,6 +1078,7 @@ export class BallisticsSceneManager {
       this.character.worldBounds,
       this.organsRig
     );
+    this.impactRecoil.reset();
     this.visceralPhysics?.setCharacterBounds(this.character.worldBounds);
     this.bloodSystem?.bindCharacterSkinMeshes(this.character.meshes);
     this.orificeBleeding?.bindCharacter(
@@ -1006,7 +1092,10 @@ export class BallisticsSceneManager {
     this.callbacks.onCharacterChanged?.(charId);
   }
 
-  private triggerSubjectRecoil(report: ShotReport, rayDir: Vector3): void {
+  private triggerFirearmImpactRecoil(report: ShotReport, rayDir: Vector3): void {
+    // Dismemberment Guard: skip post-sever root motion if character is already dismembered
+    if (this.dismembermentController?.hasActiveDismemberment()) return;
+
     // Momentum in N*s (mass_kg * velocity_m_s * effective pellets)
     const effectivePellets = Math.min(report.pelletsHitCount || 1, 10);
     const momentumNs =
@@ -1016,73 +1105,25 @@ export class BallisticsSceneManager {
     // Normalized impulse: 9mm ~0.35, 5.56 ~0.48, 7.62 ~0.82, 12G Buck/Slug ~1.0
     const impulse = Math.max(0.28, Math.min(1.0, momentumNs / 11.5));
 
-    const horiz = new Vector3(rayDir.x, 0, rayDir.z);
-    if (horiz.lengthSquared() < 1e-4) {
-      horiz.set(0, 0, -1);
-    } else {
-      horiz.normalize();
+    let hitPoint: Vector3 | null = null;
+    if (report.primaryHitWorldPos) {
+      this.scratchImpactPoint.set(
+        report.primaryHitWorldPos.x,
+        report.primaryHitWorldPos.y,
+        report.primaryHitWorldPos.z
+      );
+      hitPoint = this.scratchImpactPoint;
     }
 
-    // Spring-damped knockback velocity on subjectRig (moves character + organs + body-attached decals together!)
-    const pushSpeed = 0.08 + impulse * 0.22;
-    this.recoilVel.addInPlace(horiz.scale(pushSpeed));
-
-    // Subtle upper-body tilt away from impact direction (clamped cleanly so feet stay near floor)
-    const hitY = report.primaryHitWorldPos?.y ?? 1.1;
-    const heightLeverage = Math.max(0.35, Math.min(1.15, (hitY - 0.55) / 0.85));
-    const tiltStrength = (0.18 + impulse * 0.44) * heightLeverage;
-    this.recoilRotVelX += horiz.z * tiltStrength;
-    this.recoilRotVelZ -= horiz.x * tiltStrength;
-
-    // Brief high-frequency kinetic micro-shudder
-    this.shudderTimer = 0.24 + impulse * 0.14;
-    this.shudderAmp = 0.0022 + impulse * 0.0045;
-  }
-
-  private resetSubjectRecoil(): void {
-    this.recoilPos.set(0, 0, 0);
-    this.recoilVel.set(0, 0, 0);
-    this.recoilRotX = 0;
-    this.recoilRotZ = 0;
-    this.recoilRotVelX = 0;
-    this.recoilRotVelZ = 0;
-    this.shudderTimer = 0;
-    this.shudderAmp = 0;
-    this.subjectRig.position.set(0, 0, 0);
-    this.subjectRig.rotation.set(0, 0, 0);
-  }
-
-  private updateSubjectRecoil(dt: number): void {
-    const stiffness = 135;
-    const damping = 18;
-
-    // Translational spring back to (0, 0, 0)
-    const ax = -stiffness * this.recoilPos.x - damping * this.recoilVel.x;
-    const az = -stiffness * this.recoilPos.z - damping * this.recoilVel.z;
-    this.recoilVel.x += ax * dt;
-    this.recoilVel.z += az * dt;
-    this.recoilPos.x = Math.max(-0.032, Math.min(0.032, this.recoilPos.x + this.recoilVel.x * dt));
-    this.recoilPos.z = Math.max(-0.032, Math.min(0.032, this.recoilPos.z + this.recoilVel.z * dt));
-
-    // Rotational spring back to (0, 0)
-    const arx = -stiffness * this.recoilRotX - damping * this.recoilRotVelX;
-    const arz = -stiffness * this.recoilRotZ - damping * this.recoilRotVelZ;
-    this.recoilRotVelX += arx * dt;
-    this.recoilRotVelZ += arz * dt;
-    this.recoilRotX = Math.max(-0.06, Math.min(0.06, this.recoilRotX + this.recoilRotVelX * dt));
-    this.recoilRotZ = Math.max(-0.06, Math.min(0.06, this.recoilRotZ + this.recoilRotVelZ * dt));
-
-    let sx = 0;
-    let sz = 0;
-    if (this.shudderTimer > 0) {
-      this.shudderTimer = Math.max(0, this.shudderTimer - dt);
-      const decay = this.shudderTimer / 0.35;
-      sx = Math.sin(this.elapsedTotalSec * 78) * this.shudderAmp * decay;
-      sz = Math.cos(this.elapsedTotalSec * 64) * this.shudderAmp * decay;
-    }
-
-    this.subjectRig.position.set(this.recoilPos.x + sx, 0, this.recoilPos.z + sz);
-    this.subjectRig.rotation.set(this.recoilRotX, 0, this.recoilRotZ);
+    this.impactRecoil.clearImpulses('timeline');
+    this.impactRecoil.triggerImpact({
+      style: 'bullet',
+      direction: rayDir,
+      intensity: impulse,
+      startT: 0.35,
+      durationT: 0.52,
+      hitPoint,
+    });
   }
 
   private readonly organPhysStateScratch: {
@@ -1171,9 +1212,7 @@ export class BallisticsSceneManager {
         this.emitTimeLapseState();
       }
 
-      this.prevRigPos.copyFrom(this.subjectRig.position);
-      this.prevRigRot.copyFrom(this.subjectRig.rotation);
-      this.updateSubjectRecoil(dt);
+      this.impactRecoil.update(dt);
 
       const liveVitals = this.vitals.computeAtContinuousMinutes(this.timeLapseMinutes);
       this.weaponRig?.update(this.camera, dt, this.camera.target);
@@ -1195,6 +1234,8 @@ export class BallisticsSceneManager {
             physDt
           );
         }
+        this.prevRigPos.copyFrom(this.subjectRig.position);
+        this.prevRigRot.copyFrom(this.subjectRig.rotation);
         this.syncOrganPhysicsState(liveVitals);
         this.organPhysics.update(physDt);
       }
@@ -1237,10 +1278,11 @@ export class BallisticsSceneManager {
   // --- Simulator Mode (Firearm vs Stab vs Standalone Slash Mode) ---
   setSimulatorMode(mode: SimulatorMode): void {
     if (this.simulatorMode === mode) return;
-    // Interrupt guard: snap any paused/scrubbed latest viscera & orifice state to resting u = 1.0 before switching modes
+    // Interrupt guard: snap any paused/scrubbed latest viscera, orifice & impact recoil state to resting u = 1.0 before switching modes
     this.visceralPhysics?.commitLatestToFinal();
     this.orificeBleeding?.commitLatestToFinal();
     this.ballistics?.commitLatestShotToFinal();
+    this.impactRecoil.commitLatestToFinal();
     const prevMode = this.simulatorMode;
     this.simulatorMode = mode;
 
@@ -1345,7 +1387,9 @@ export class BallisticsSceneManager {
     const ray = this.scene.createPickingRay(x, y, null, this.camera, false);
     const weapon = this.getEffectiveWeaponSpec();
 
-    const report = this.ballistics.fireRay(ray, weapon, this.firingDistanceMeters, muzzleOrigin);
+    const report = this.impactRecoil.withRestPose(() =>
+      this.ballistics!.fireRay(ray, weapon, this.firingDistanceMeters, muzzleOrigin)
+    );
     if (!report) {
       this.debugState.lastHitSummary = 'ยิงพลาดเป้าหมายตัวละคร';
       this.callbacks.onDebugUpdated?.({ ...this.debugState });
@@ -1364,7 +1408,9 @@ export class BallisticsSceneManager {
     // Record cumulative trauma, 3D Blood Simulation & Living Anatomy pathology
     // (Blood sites, back/forward spatter, GI/fracture marks & subject recoil wait until bullet actually hits u >= 0.35 / exits u >= 0.85!)
     this.vitals.recordShot(report);
-    this.bloodSystem?.recordShotBlood(report);
+    this.impactRecoil.withRestPose(() => {
+      this.bloodSystem?.recordShotBlood(report);
+    });
     this.orificeBleeding?.recordFirearmTrauma(report);
     this.livingAnatomy?.recordShotPathology(report);
     this.visceralPhysics?.handleFirearmShot(report);
@@ -1384,6 +1430,7 @@ export class BallisticsSceneManager {
       }
     }
 
+    this.triggerFirearmImpactRecoil(report, ray.direction);
     this.pendingImpactRecoil = { report, dir: ray.direction.clone(), fired: false };
     this.syncImpactProgress(0, true, this.ballistics?.getSlowMoSpeed());
     this.emitTimeLapseState();
@@ -1424,11 +1471,11 @@ export class BallisticsSceneManager {
     this.orificeBleeding?.syncReplayProgress('firearm', u01, playing, speed);
     this.livingAnatomy?.syncLatestShotProgress(u01);
     this.visceralPhysics?.onScrub(u01, 'firearm', true);
+    this.impactRecoil.onScrub(u01);
     if (this.pendingImpactRecoil) {
       if (u01 >= 0.35 && !this.pendingImpactRecoil.fired) {
         this.pendingImpactRecoil.fired = true;
         const { report, dir } = this.pendingImpactRecoil;
-        this.triggerSubjectRecoil(report, dir);
         if (this.organPhysics && report.primaryHitWorldPos) {
           this.scratchImpactPoint.set(
             report.primaryHitWorldPos.x,
@@ -1579,11 +1626,13 @@ export class BallisticsSceneManager {
     if (this.simulatorMode === 'stab') {
       this.stabController?.setReplayProgress(u01);
       this.visceralPhysics?.onScrub(u01, 'stab', true);
+      this.impactRecoil.onScrub(u01);
       return;
     }
     if (this.simulatorMode === 'slash') {
       this.slashController?.setReplayProgress(u01);
       this.visceralPhysics?.onScrub(u01, 'slash', true);
+      this.impactRecoil.onScrub(u01);
       return;
     }
     this.ballistics?.setPlaybackProgress(u01);
@@ -1692,7 +1741,9 @@ export class BallisticsSceneManager {
     this.livingAnatomy?.reset();
     this.organPhysics?.reset();
     this.character?.setSkinPallor(0);
-    this.resetSubjectRecoil();
+    this.impactRecoil.reset();
+    this.prevRigPos.copyFrom(this.subjectRig.position);
+    this.prevRigRot.copyFrom(this.subjectRig.rotation);
     this.weaponRig?.clearShells();
     this.vitals.reset();
     this.timeLapseMinutes = 0;
@@ -1942,6 +1993,7 @@ export class BallisticsSceneManager {
     this.visceralPhysics = null;
     this.bloodSystem?.dispose();
     this.bloodSystem = null;
+    this.impactRecoil.dispose();
     this.character?.dispose();
     this.character = null;
     this.stabImpulseMap.clear();
