@@ -9,6 +9,7 @@ import {
   Scene,
   TransformNode,
   Vector3,
+  VertexBuffer,
 } from '@babylonjs/core';
 import type {
   DismembermentController,
@@ -29,25 +30,28 @@ import type { ShotReport, SimulatorMode } from './types';
 const BAKE_STEPS = 84; // 84 fixed substeps @ 60Hz = 1.40s full spill/tumble/coil motion
 const BAKE_DT = 1 / 60;
 const GRAVITY_Y = -9.81;
-const VERLET_ITERATIONS = 3;
-const RIGID_RESTITUTION = 0.18;
+const VERLET_ITERATIONS = 5;
+const RIGID_RESTITUTION = 0.16;
 
-const MAX_BOWEL_OMENTUM_LOOPS = 4;
+const MAX_BOWEL_OMENTUM_LOOPS = 7; // Fits 3–4 lower chains + 2 upper-torso chains cleanly
 const MAX_TENDON_STRANDS = 6;
 const MAX_RIGID_CHUNKS = 12;
 
-const DEFAULT_SEVER_SLASH_START_T = 0.50;
+const DEFAULT_SEVER_SLASH_START_T = 0.52;
 const DEFAULT_FIREARM_START_T = 0.50;
 const DEFAULT_STAB_WITHDRAW_START_T = 0.72;
 
 const LIVE_SPILL_DURATION_SEC = 1.25;
 const MANUAL_WITHDRAW_DURATION_SEC = 0.70;
 
-const BOWEL_NODES_BISECTION = 15;
-const BOWEL_NODES_EVISCERATION = 14;
-const OMENTUM_NODES = 7;
+const BOWEL_NODES_BISECTION = 22; // 20–24 nodes for organic curvature & 3D floor coiling
+const BOWEL_NODES_UPPER_DRAPE = 12;
+const BOWEL_NODES_EVISCERATION = 16;
+const OMENTUM_NODES = 8;
 const TENDON_NODES = 6;
-const ARTERIAL_ARC_NODES = 10;
+const ARTERIAL_ARC_NODES = 12;
+
+const COLLIDER_CLEARANCE_MARGIN = 0.035; // Clears belt, shorts, and outer skin with ZERO clipping
 
 // Thai forensic findings (deduplicated into CumulativeTraumaAnalyzer)
 const FINDING_TORSO_BISECTION_TH =
@@ -85,6 +89,10 @@ export interface VisceralDismembermentTrigger {
   readonly woundId: string;
   readonly severResult: SeverExecutionResult;
   readonly slashResult: SlashSimulationResult;
+  readonly cutY?: number;
+  readonly swingForceN?: number;
+  readonly slashDir?: Vector3;
+  readonly severedUpperNode?: TransformNode | null;
 }
 
 export interface VisceralSlashTrigger {
@@ -111,10 +119,36 @@ interface AnalyticCapsule {
   bx: number;
   by: number;
   bz: number;
-  radius: number;
+  radiusTop: number;
+  radiusBottom: number;
+}
+
+interface EllipticalPelvisShell {
+  cx: number;
+  cz: number;
+  minY: number;
+  maxY: number;
+  rx: number;
+  rz: number;
 }
 
 type VerletCategory = 'bowel_omentum' | 'tendon';
+
+interface BakedMesenteryRibbon {
+  readonly nodeCount: number;
+  readonly framesLeft: Float32Array; // (BAKE_STEPS + 1) * nodeCount * 3
+  readonly framesRight: Float32Array; // (BAKE_STEPS + 1) * nodeCount * 3
+  readonly leftScratch: Vector3[];
+  readonly rightScratch: Vector3[];
+  readonly pathArrayScratch: [Vector3[], Vector3[]];
+  readonly mesh: Mesh;
+  readonly ribbonUpdateOpts: {
+    pathArray: Vector3[][];
+    instance: Mesh;
+  };
+  lastAppliedU: number;
+  disposed: boolean;
+}
 
 interface BakedVerletChain {
   readonly id: string;
@@ -131,9 +165,20 @@ interface BakedVerletChain {
     radiusFunction: (index: number, distance: number) => number;
     instance: Mesh;
   };
+  readonly mesenteryRibbon: BakedMesenteryRibbon | null;
   readonly anchorWorldY: number;
   readonly isAbdominalEvisceration: boolean;
+  readonly parentedToSeveredNode: boolean;
   lastAppliedU: number;
+  disposed: boolean;
+}
+
+interface BakedSkidTrail {
+  readonly mesh: Mesh;
+  readonly segmentCount: number;
+  readonly indicesPerSeg: number;
+  readonly startU: number;
+  readonly endU: number;
   disposed: boolean;
 }
 
@@ -144,12 +189,14 @@ interface BakedRigidBody {
   readonly quatFrames: Float32Array; // length = (BAKE_STEPS + 1) * 4
   readonly impactProgress: number; // normalized [0..1] first floor hit time
   readonly floorStain: Mesh | null;
+  readonly skidTrail: BakedSkidTrail | null;
   lastAppliedU: number;
   disposed: boolean;
 }
 
 interface BakedArterialArc {
   readonly nodeCount: number;
+  readonly baseRadius: number;
   readonly frames: Float32Array; // length = (BAKE_STEPS + 1) * nodeCount * 3
   readonly pathScratch: Vector3[];
   readonly mesh: Mesh;
@@ -201,6 +248,10 @@ interface PendingAbdominalStab {
 
 interface MaterialCache {
   readonly matIntestine: PBRMaterial;
+  readonly matLiver: PBRMaterial;
+  readonly matLiverCutFace: PBRMaterial;
+  readonly matStomach: PBRMaterial;
+  readonly matSpleen: PBRMaterial;
   readonly matVisceralOrgan: PBRMaterial;
   readonly matOmentum: PBRMaterial;
   readonly matBoneCartilage: PBRMaterial;
@@ -208,6 +259,7 @@ interface MaterialCache {
   readonly matLungLobe: PBRMaterial;
   readonly matBrainTissue: PBRMaterial;
   readonly matArterialArc: PBRMaterial;
+  readonly matSkidTrail: PBRMaterial;
   readonly matFallbackStain: PBRMaterial;
   readonly textures: DynamicTexture[];
 }
@@ -229,6 +281,25 @@ function detSigned(seed: number): number {
   return detHash(seed) * 2 - 1;
 }
 
+function interleaveDoubleSideRibbonIndices(mesh: Mesh, segmentCount: number): number {
+  const raw = mesh.getIndices();
+  if (!raw || segmentCount <= 0) return 6;
+  const expected = segmentCount * 12;
+  if (raw.length === expected) {
+    const half = segmentCount * 6;
+    const out = new Uint32Array(expected);
+    for (let s = 0; s < segmentCount; s++) {
+      for (let k = 0; k < 6; k++) {
+        out[s * 12 + k] = raw[s * 6 + k];
+        out[s * 12 + 6 + k] = raw[half + s * 6 + k];
+      }
+    }
+    mesh.setIndices(out);
+    return 12;
+  }
+  return 6;
+}
+
 function buildOrthonormalBasis(
   normal: Vector3,
   outRight: Vector3,
@@ -238,7 +309,6 @@ function buildOrthonormalBasis(
   const refY = Math.abs(normal.y) > 0.88 ? 0 : 1;
   const refZ = 0;
 
-  // outRight = normalize(cross(ref, normal))
   let rx = refY * normal.z - refZ * normal.y;
   let ry = refZ * normal.x - refX * normal.z;
   let rz = refX * normal.y - refY * normal.x;
@@ -254,7 +324,6 @@ function buildOrthonormalBasis(
   }
   outRight.set(rx, ry, rz);
 
-  // outForward = normalize(cross(normal, outRight))
   let fx = normal.y * rz - normal.z * ry;
   let fy = normal.z * rx - normal.x * rz;
   let fz = normal.x * ry - normal.y * rx;
@@ -271,10 +340,71 @@ function buildOrthonormalBasis(
   outForward.set(fx, fy, fz);
 }
 
+/**
+ * Analytic Collider 1: Elliptical Pelvis/Hip Shell with generous skin/belt/shorts margin.
+ * Applies surface sliding friction to `prev` on contact so intestines glide over hips without clipping.
+ */
+function pushPointOutOfPelvisEllipsoid(
+  pos: Float32Array,
+  prev: Float32Array | null,
+  idx3: number,
+  effectiveMargin: number,
+  shell: EllipticalPelvisShell,
+  fallbackDirX: number,
+  fallbackDirZ: number
+): boolean {
+  const py = pos[idx3 + 1];
+  const capMargin = effectiveMargin * 0.75;
+  if (py < shell.minY - capMargin || py > shell.maxY + capMargin) return false;
+
+  // Smooth rounded taper at top/bottom ends of pelvis shell
+  let endScale = 1.0;
+  if (py < shell.minY) {
+    const t = clamp((shell.minY - py) / Math.max(1e-4, capMargin), 0, 1);
+    endScale = Math.sqrt(Math.max(0.04, 1 - t * t));
+  } else if (py > shell.maxY) {
+    const t = clamp((py - shell.maxY) / Math.max(1e-4, capMargin), 0, 1);
+    endScale = Math.sqrt(Math.max(0.04, 1 - t * t));
+  }
+
+  const rx = (shell.rx + effectiveMargin) * endScale;
+  const rz = (shell.rz + effectiveMargin) * endScale;
+  const dx = pos[idx3] - shell.cx;
+  const dz = pos[idx3 + 2] - shell.cz;
+
+  const nxNorm = dx / rx;
+  const nzNorm = dz / rz;
+  const q = nxNorm * nxNorm + nzNorm * nzNorm;
+  if (q >= 1.0) return false;
+
+  if (q > 1e-6) {
+    const invSqrtQ = 1.0 / Math.sqrt(q);
+    pos[idx3] = shell.cx + dx * invSqrtQ;
+    pos[idx3 + 2] = shell.cz + dz * invSqrtQ;
+  } else {
+    const fLen = Math.hypot(fallbackDirX, fallbackDirZ) || 1;
+    pos[idx3] = shell.cx + (fallbackDirX / fLen) * rx;
+    pos[idx3 + 2] = shell.cz + (fallbackDirZ / fLen) * rz;
+  }
+
+  // Tangential surface sliding friction prevents jitter/bouncing while draping smoothly over hips
+  if (prev) {
+    prev[idx3] += (pos[idx3] - prev[idx3]) * 0.26;
+    prev[idx3 + 1] += (pos[idx3 + 1] - prev[idx3 + 1]) * 0.14;
+    prev[idx3 + 2] += (pos[idx3 + 2] - prev[idx3 + 2]) * 0.26;
+  }
+  return true;
+}
+
+/**
+ * Analytic Colliders 2 & 3: Tapered Leg Capsules (thigh -> shin) + Torso Capsule.
+ * Includes generous margin + tangential surface sliding friction on contact.
+ */
 function pushPointOutOfCapsule(
   pos: Float32Array,
+  prev: Float32Array | null,
   idx3: number,
-  nodeRadius: number,
+  effectiveMargin: number,
   cap: AnalyticCapsule,
   fallbackDirX: number,
   fallbackDirZ: number
@@ -299,7 +429,8 @@ function pushPointOutOfCapsule(
   const dx = px - cx;
   const dy = py - cy;
   const dz = pz - cz;
-  const minDist = cap.radius + nodeRadius;
+  const localRadius = cap.radiusTop + (cap.radiusBottom - cap.radiusTop) * t;
+  const minDist = localRadius + effectiveMargin;
   const distSq = dx * dx + dy * dy + dz * dz;
 
   if (distSq >= minDist * minDist) return false;
@@ -316,6 +447,13 @@ function pushPointOutOfCapsule(
     pos[idx3 + 1] = cy;
     pos[idx3 + 2] = cz + (fallbackDirZ / fLen) * minDist;
   }
+
+  // Apply surface sliding friction on thigh/shin contact
+  if (prev) {
+    prev[idx3] += (pos[idx3] - prev[idx3]) * 0.24;
+    prev[idx3 + 1] += (pos[idx3 + 1] - prev[idx3 + 1]) * 0.12;
+    prev[idx3 + 2] += (pos[idx3 + 2] - prev[idx3 + 2]) * 0.24;
+  }
   return true;
 }
 
@@ -326,7 +464,8 @@ function pushPointOutOfCapsule(
 function createMaterialCache(scene: Scene): MaterialCache {
   const textures: DynamicTexture[] = [];
 
-  // 1. Wet glistening pink-red segmented intestine (haustra ridges + clearcoat)
+  // 1. True anatomical intestine: fleshy pinkish-beige / pale salmon-tan (#d89a94–#c9837e)
+  //    with dark crimson blood settled in haustra folds and faint capillary veins
   const texIntestine = new DynamicTexture(
     'visceral_tex_intestine',
     { width: 256, height: 256 },
@@ -334,61 +473,75 @@ function createMaterialCache(scene: Scene): MaterialCache {
     true
   );
   textures.push(texIntestine);
-  const ctxI = texIntestine.getContext();
+  const ctxI = texIntestine.getContext() as unknown as CanvasRenderingContext2D;
   const gradI = ctxI.createLinearGradient(0, 0, 0, 256);
-  gradI.addColorStop(0, '#b54149');
-  gradI.addColorStop(0.5, '#cf6269');
-  gradI.addColorStop(1, '#9d2d36');
+  gradI.addColorStop(0.0, '#c9837e');
+  gradI.addColorStop(0.5, '#d89a94');
+  gradI.addColorStop(1.0, '#c27b76');
   ctxI.fillStyle = gradI;
   ctxI.fillRect(0, 0, 256, 256);
 
-  // Rhythmic haustra / plica transverse segmentation bands
-  const bands = 16;
+  // Subtle rhythmic haustra / plica transverse folds with dark crimson blood settled in creases
+  const bands = 14;
   const bandW = 256 / bands;
   for (let b = 0; b < bands; b++) {
     const x0 = b * bandW;
     const ridgeGrad = ctxI.createLinearGradient(x0, 0, x0 + bandW, 0);
-    ridgeGrad.addColorStop(0.0, 'rgba(84, 14, 22, 0.55)');
-    ridgeGrad.addColorStop(0.28, 'rgba(228, 138, 142, 0.36)');
-    ridgeGrad.addColorStop(0.55, 'rgba(242, 168, 172, 0.42)');
-    ridgeGrad.addColorStop(0.84, 'rgba(130, 32, 42, 0.25)');
-    ridgeGrad.addColorStop(1.0, 'rgba(72, 12, 18, 0.58)');
+    ridgeGrad.addColorStop(0.0, 'rgba(66, 6, 10, 0.72)');
+    ridgeGrad.addColorStop(0.16, 'rgba(130, 38, 40, 0.32)');
+    ridgeGrad.addColorStop(0.46, 'rgba(232, 182, 174, 0.32)');
+    ridgeGrad.addColorStop(0.76, 'rgba(208, 146, 138, 0.16)');
+    ridgeGrad.addColorStop(0.92, 'rgba(98, 18, 22, 0.45)');
+    ridgeGrad.addColorStop(1.0, 'rgba(60, 5, 8, 0.76)');
     ctxI.fillStyle = ridgeGrad;
     ctxI.fillRect(x0, 0, bandW, 256);
   }
-  // Fine branching dark crimson mesenteric capillaries
-  ctxI.strokeStyle = 'rgba(110, 12, 18, 0.42)';
-  ctxI.lineWidth = 1.4;
-  for (let v = 0; v < 28; v++) {
+  // Faint branching mesenteric capillary veins across serosa
+  ctxI.strokeStyle = 'rgba(104, 14, 20, 0.36)';
+  ctxI.lineWidth = 1.15;
+  for (let v = 0; v < 34; v++) {
     const sx = detHash(v * 3.1) * 256;
     const sy = detHash(v * 5.7) * 256;
     ctxI.beginPath();
     ctxI.moveTo(sx, sy);
     ctxI.quadraticCurveTo(
-      sx + detSigned(v * 7.3) * 24,
-      sy + detSigned(v * 9.1) * 28,
-      sx + detSigned(v * 11.9) * 42,
-      sy + detSigned(v * 13.7) * 44
+      sx + detSigned(v * 7.3) * 22,
+      sy + detSigned(v * 9.1) * 26,
+      sx + detSigned(v * 11.9) * 38,
+      sy + detSigned(v * 13.7) * 40
     );
     ctxI.stroke();
   }
+  // Scattered dark-crimson blood smudges settled along bowel folds
+  for (let s = 0; s < 14; s++) {
+    const cx = detHash(s * 13.3 + 4) * 256;
+    const cy = detHash(s * 17.7 + 9) * 256;
+    const r = 8 + detHash(s * 23.1) * 16;
+    const sg = ctxI.createRadialGradient(cx, cy, 1, cx, cy, r);
+    sg.addColorStop(0.0, 'rgba(72, 6, 10, 0.56)');
+    sg.addColorStop(1.0, 'rgba(72, 6, 10, 0.0)');
+    ctxI.fillStyle = sg;
+    ctxI.beginPath();
+    ctxI.arc(cx, cy, r, 0, Math.PI * 2);
+    ctxI.fill();
+  }
   texIntestine.update();
-  texIntestine.uScale = 3.5;
+  texIntestine.uScale = 3.2;
   texIntestine.vScale = 1.0;
 
   const matIntestine = new PBRMaterial('visceral_mat_intestine', scene);
   matIntestine.albedoTexture = texIntestine;
-  matIntestine.albedoColor = new Color3(0.95, 0.78, 0.78);
-  matIntestine.emissiveColor = new Color3(0.055, 0.012, 0.014);
-  matIntestine.metallic = 0.04;
-  matIntestine.roughness = 0.20;
+  matIntestine.albedoColor = new Color3(0.96, 0.90, 0.88);
+  matIntestine.emissiveColor = Color3.Black();
+  matIntestine.metallic = 0.02;
+  matIntestine.roughness = 0.18;
   matIntestine.backFaceCulling = false;
   matIntestine.clearCoat.isEnabled = true;
-  matIntestine.clearCoat.intensity = 0.94;
-  matIntestine.clearCoat.roughness = 0.07;
+  matIntestine.clearCoat.intensity = 1.0;
+  matIntestine.clearCoat.roughness = 0.08;
   matIntestine.clearCoat.indexOfRefraction = 1.48;
 
-  // 2. Glossy dark reddish-brown visceral organs (stomach / liver / spleen)
+  // 2a. Sculpted Liver material: deep wet brownish-maroon (#470d11, mirror clearcoat)
   const texOrgan = new DynamicTexture(
     'visceral_tex_organ',
     { width: 128, height: 128 },
@@ -396,17 +549,17 @@ function createMaterialCache(scene: Scene): MaterialCache {
     true
   );
   textures.push(texOrgan);
-  const ctxO = texOrgan.getContext();
-  ctxO.fillStyle = '#5c171c';
+  const ctxO = texOrgan.getContext() as unknown as CanvasRenderingContext2D;
+  ctxO.fillStyle = '#470d11';
   ctxO.fillRect(0, 0, 128, 128);
-  for (let i = 0; i < 42; i++) {
+  for (let i = 0; i < 44; i++) {
     const cx = detHash(i * 4.3 + 10) * 128;
     const cy = detHash(i * 6.1 + 20) * 128;
-    const r = 8 + detHash(i * 8.9) * 20;
+    const r = 7 + detHash(i * 8.9) * 18;
     const g = ctxO.createRadialGradient(cx, cy, 1, cx, cy, r);
     const bright = i % 3 === 0;
-    g.addColorStop(0, bright ? 'rgba(136, 38, 42, 0.44)' : 'rgba(54, 10, 14, 0.45)');
-    g.addColorStop(1, 'rgba(92, 23, 28, 0)');
+    g.addColorStop(0, bright ? 'rgba(104, 24, 26, 0.44)' : 'rgba(38, 5, 8, 0.52)');
+    g.addColorStop(1, 'rgba(71, 13, 17, 0)');
     ctxO.fillStyle = g;
     ctxO.beginPath();
     ctxO.arc(cx, cy, r, 0, Math.PI * 2);
@@ -414,18 +567,94 @@ function createMaterialCache(scene: Scene): MaterialCache {
   }
   texOrgan.update();
 
+  const matLiver = new PBRMaterial('visceral_mat_liver', scene);
+  matLiver.albedoTexture = texOrgan;
+  matLiver.albedoColor = new Color3(0.92, 0.82, 0.80);
+  matLiver.emissiveColor = Color3.Black();
+  matLiver.metallic = 0.02;
+  matLiver.roughness = 0.14;
+  matLiver.clearCoat.isEnabled = true;
+  matLiver.clearCoat.intensity = 1.0;
+  matLiver.clearCoat.roughness = 0.06;
+  matLiver.clearCoat.indexOfRefraction = 1.5;
+
+  const matLiverCutFace = new PBRMaterial('visceral_mat_liver_cut', scene);
+  matLiverCutFace.albedoColor = new Color3(0.28, 0.016, 0.024);
+  matLiverCutFace.emissiveColor = Color3.Black();
+  matLiverCutFace.metallic = 0.0;
+  matLiverCutFace.roughness = 0.10;
+  matLiverCutFace.clearCoat.isEnabled = true;
+  matLiverCutFace.clearCoat.intensity = 1.0;
+  matLiverCutFace.clearCoat.roughness = 0.05;
+
+  // 2b. Sculpted Stomach material: fleshy pinkish-red (#b85d63, serosa capillaries, clearcoat)
+  const texStomach = new DynamicTexture(
+    'visceral_tex_stomach',
+    { width: 128, height: 128 },
+    scene,
+    true
+  );
+  textures.push(texStomach);
+  const ctxS = texStomach.getContext() as unknown as CanvasRenderingContext2D;
+  ctxS.fillStyle = '#b85d63';
+  ctxS.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 24; i++) {
+    const y0 = (i / 24) * 128;
+    ctxS.strokeStyle = i % 2 === 0 ? 'rgba(138, 38, 46, 0.34)' : 'rgba(222, 146, 148, 0.28)';
+    ctxS.lineWidth = 2.0;
+    ctxS.beginPath();
+    ctxS.moveTo(0, y0);
+    ctxS.quadraticCurveTo(64, y0 + detSigned(i * 4.7) * 8, 128, y0);
+    ctxS.stroke();
+  }
+  ctxS.strokeStyle = 'rgba(116, 14, 22, 0.40)';
+  ctxS.lineWidth = 1.0;
+  for (let v = 0; v < 18; v++) {
+    const sx = detHash(v * 5.3) * 128;
+    const sy = detHash(v * 7.1) * 128;
+    ctxS.beginPath();
+    ctxS.moveTo(sx, sy);
+    ctxS.lineTo(sx + detSigned(v * 9.7) * 26, sy + detSigned(v * 11.3) * 26);
+    ctxS.stroke();
+  }
+  texStomach.update();
+
+  const matStomach = new PBRMaterial('visceral_mat_stomach', scene);
+  matStomach.albedoTexture = texStomach;
+  matStomach.albedoColor = new Color3(0.96, 0.88, 0.88);
+  matStomach.emissiveColor = Color3.Black();
+  matStomach.metallic = 0.02;
+  matStomach.roughness = 0.16;
+  matStomach.clearCoat.isEnabled = true;
+  matStomach.clearCoat.intensity = 1.0;
+  matStomach.clearCoat.roughness = 0.07;
+  matStomach.clearCoat.indexOfRefraction = 1.48;
+
+  // 2c. Sculpted Spleen material: deep wet purplish-crimson (#3a0a18, clearcoat)
+  const matSpleen = new PBRMaterial('visceral_mat_spleen', scene);
+  matSpleen.albedoTexture = texOrgan;
+  matSpleen.albedoColor = new Color3(0.66, 0.34, 0.56);
+  matSpleen.emissiveColor = Color3.Black();
+  matSpleen.metallic = 0.02;
+  matSpleen.roughness = 0.14;
+  matSpleen.clearCoat.isEnabled = true;
+  matSpleen.clearCoat.intensity = 1.0;
+  matSpleen.clearCoat.roughness = 0.06;
+  matSpleen.clearCoat.indexOfRefraction = 1.5;
+
+  // Generic dark visceral tissue chunk material (for gunshot exit fragments)
   const matVisceralOrgan = new PBRMaterial('visceral_mat_organ', scene);
   matVisceralOrgan.albedoTexture = texOrgan;
-  matVisceralOrgan.albedoColor = new Color3(0.92, 0.80, 0.80);
-  matVisceralOrgan.emissiveColor = new Color3(0.04, 0.008, 0.009);
-  matVisceralOrgan.metallic = 0.05;
-  matVisceralOrgan.roughness = 0.19;
+  matVisceralOrgan.albedoColor = new Color3(0.86, 0.72, 0.72);
+  matVisceralOrgan.emissiveColor = Color3.Black();
+  matVisceralOrgan.metallic = 0.02;
+  matVisceralOrgan.roughness = 0.16;
   matVisceralOrgan.clearCoat.isEnabled = true;
-  matVisceralOrgan.clearCoat.intensity = 0.96;
+  matVisceralOrgan.clearCoat.intensity = 0.98;
   matVisceralOrgan.clearCoat.roughness = 0.06;
   matVisceralOrgan.clearCoat.indexOfRefraction = 1.5;
 
-  // 3. Translucent pale-yellow bloody omentum / fatty mesentery
+  // 3. Pale-yellow bloody omentum / mesentery tissue ribbon (zero emissive, wet clearcoat)
   const texOmentum = new DynamicTexture(
     'visceral_tex_omentum',
     { width: 128, height: 128 },
@@ -433,27 +662,27 @@ function createMaterialCache(scene: Scene): MaterialCache {
     true
   );
   textures.push(texOmentum);
-  const ctxM = texOmentum.getContext();
-  ctxM.fillStyle = '#dec47b';
+  const ctxM = texOmentum.getContext() as unknown as CanvasRenderingContext2D;
+  ctxM.fillStyle = '#e2cb85';
   ctxM.fillRect(0, 0, 128, 128);
-  // Lobulated adipose globules
+  // Lobulated pale-yellow adipose globules
   for (let i = 0; i < 48; i++) {
     const cx = detHash(i * 3.7 + 50) * 128;
     const cy = detHash(i * 5.9 + 60) * 128;
-    const r = 5 + detHash(i * 9.3) * 11;
-    ctxM.fillStyle = i % 2 === 0 ? 'rgba(244, 224, 152, 0.65)' : 'rgba(204, 168, 92, 0.45)';
+    const r = 5 + detHash(i * 9.3) * 10;
+    ctxM.fillStyle = i % 2 === 0 ? 'rgba(248, 232, 168, 0.72)' : 'rgba(206, 174, 102, 0.48)';
     ctxM.beginPath();
     ctxM.arc(cx, cy, r, 0, Math.PI * 2);
     ctxM.fill();
   }
-  // Bloody vascular smears across the omentum
-  for (let i = 0; i < 18; i++) {
+  // Dark crimson vascular streaks across mesentery
+  for (let i = 0; i < 20; i++) {
     const cx = detHash(i * 11.3 + 80) * 128;
     const cy = detHash(i * 13.1 + 90) * 128;
-    const r = 6 + detHash(i * 15.7) * 16;
+    const r = 5 + detHash(i * 15.7) * 15;
     const g = ctxM.createRadialGradient(cx, cy, 1, cx, cy, r);
-    g.addColorStop(0, 'rgba(138, 18, 24, 0.72)');
-    g.addColorStop(1, 'rgba(138, 18, 24, 0)');
+    g.addColorStop(0, 'rgba(96, 8, 14, 0.78)');
+    g.addColorStop(1, 'rgba(96, 8, 14, 0)');
     ctxM.fillStyle = g;
     ctxM.beginPath();
     ctxM.arc(cx, cy, r, 0, Math.PI * 2);
@@ -463,15 +692,16 @@ function createMaterialCache(scene: Scene): MaterialCache {
 
   const matOmentum = new PBRMaterial('visceral_mat_omentum', scene);
   matOmentum.albedoTexture = texOmentum;
-  matOmentum.albedoColor = new Color3(0.98, 0.93, 0.80);
-  matOmentum.emissiveColor = new Color3(0.04, 0.028, 0.012);
-  matOmentum.alpha = 0.91;
-  matOmentum.metallic = 0.02;
-  matOmentum.roughness = 0.26;
+  matOmentum.albedoColor = new Color3(0.96, 0.91, 0.80);
+  matOmentum.emissiveColor = Color3.Black();
+  matOmentum.alpha = 0.90;
+  matOmentum.metallic = 0.0;
+  matOmentum.roughness = 0.22;
   matOmentum.backFaceCulling = false;
+  matOmentum.twoSidedLighting = true;
   matOmentum.clearCoat.isEnabled = true;
-  matOmentum.clearCoat.intensity = 0.80;
-  matOmentum.clearCoat.roughness = 0.12;
+  matOmentum.clearCoat.intensity = 0.92;
+  matOmentum.clearCoat.roughness = 0.09;
 
   // 4. Pale off-white bone & tracheal cartilage rings
   const texBone = new DynamicTexture(
@@ -481,19 +711,18 @@ function createMaterialCache(scene: Scene): MaterialCache {
     true
   );
   textures.push(texBone);
-  const ctxB = texBone.getContext();
+  const ctxB = texBone.getContext() as unknown as CanvasRenderingContext2D;
   ctxB.fillStyle = '#e9e2d2';
   ctxB.fillRect(0, 0, 128, 128);
-  // Subtle periosteal/cartilage striation + bloody margin hint
   for (let y = 0; y < 128; y += 8) {
     ctxB.fillStyle = y % 16 === 0 ? 'rgba(195, 184, 164, 0.35)' : 'rgba(252, 248, 238, 0.30)';
     ctxB.fillRect(0, y, 128, 4);
   }
   const bGrad = ctxB.createLinearGradient(0, 0, 0, 128);
-  bGrad.addColorStop(0, 'rgba(155, 30, 34, 0.32)');
-  bGrad.addColorStop(0.24, 'rgba(155, 30, 34, 0)');
-  bGrad.addColorStop(0.76, 'rgba(155, 30, 34, 0)');
-  bGrad.addColorStop(1, 'rgba(140, 24, 28, 0.38)');
+  bGrad.addColorStop(0, 'rgba(110, 14, 18, 0.38)');
+  bGrad.addColorStop(0.24, 'rgba(110, 14, 18, 0)');
+  bGrad.addColorStop(0.76, 'rgba(110, 14, 18, 0)');
+  bGrad.addColorStop(1, 'rgba(98, 10, 14, 0.42)');
   ctxB.fillStyle = bGrad;
   ctxB.fillRect(0, 0, 128, 128);
   texBone.update();
@@ -501,69 +730,120 @@ function createMaterialCache(scene: Scene): MaterialCache {
   const matBoneCartilage = new PBRMaterial('visceral_mat_bone_cartilage', scene);
   matBoneCartilage.albedoTexture = texBone;
   matBoneCartilage.albedoColor = new Color3(0.96, 0.94, 0.89);
-  matBoneCartilage.emissiveColor = new Color3(0.03, 0.025, 0.022);
+  matBoneCartilage.emissiveColor = Color3.Black();
   matBoneCartilage.metallic = 0.02;
-  matBoneCartilage.roughness = 0.40;
+  matBoneCartilage.roughness = 0.38;
   matBoneCartilage.clearCoat.isEnabled = true;
-  matBoneCartilage.clearCoat.intensity = 0.42;
-  matBoneCartilage.clearCoat.roughness = 0.24;
+  matBoneCartilage.clearCoat.intensity = 0.45;
+  matBoneCartilage.clearCoat.roughness = 0.22;
 
   // 5. Dark crimson tendon / vessel strands
   const matTendonVessel = new PBRMaterial('visceral_mat_tendon_vessel', scene);
-  matTendonVessel.albedoColor = new Color3(0.36, 0.045, 0.06);
-  matTendonVessel.emissiveColor = new Color3(0.045, 0.006, 0.008);
-  matTendonVessel.metallic = 0.05;
-  matTendonVessel.roughness = 0.22;
+  matTendonVessel.albedoColor = new Color3(0.26, 0.02, 0.03);
+  matTendonVessel.emissiveColor = Color3.Black();
+  matTendonVessel.metallic = 0.02;
+  matTendonVessel.roughness = 0.16;
   matTendonVessel.backFaceCulling = false;
   matTendonVessel.clearCoat.isEnabled = true;
-  matTendonVessel.clearCoat.intensity = 0.88;
-  matTendonVessel.clearCoat.roughness = 0.09;
+  matTendonVessel.clearCoat.intensity = 0.95;
+  matTendonVessel.clearCoat.roughness = 0.07;
 
   // 6. Glossy crimson lung lobe (Case 5 chest slash)
   const matLungLobe = new PBRMaterial('visceral_mat_lung_lobe', scene);
-  matLungLobe.albedoColor = new Color3(0.64, 0.14, 0.18);
-  matLungLobe.emissiveColor = new Color3(0.06, 0.012, 0.015);
-  matLungLobe.metallic = 0.04;
-  matLungLobe.roughness = 0.22;
+  matLungLobe.albedoColor = new Color3(0.56, 0.10, 0.14);
+  matLungLobe.emissiveColor = Color3.Black();
+  matLungLobe.metallic = 0.02;
+  matLungLobe.roughness = 0.18;
   matLungLobe.clearCoat.isEnabled = true;
-  matLungLobe.clearCoat.intensity = 0.92;
-  matLungLobe.clearCoat.roughness = 0.08;
+  matLungLobe.clearCoat.intensity = 0.96;
+  matLungLobe.clearCoat.roughness = 0.07;
 
   // 7. Pale pinkish-grey bloody brain parenchyma (Case 8 cranial exit/slash)
   const matBrainTissue = new PBRMaterial('visceral_mat_brain_tissue', scene);
-  matBrainTissue.albedoColor = new Color3(0.76, 0.54, 0.53);
-  matBrainTissue.emissiveColor = new Color3(0.05, 0.018, 0.018);
-  matBrainTissue.metallic = 0.03;
-  matBrainTissue.roughness = 0.25;
+  matBrainTissue.albedoColor = new Color3(0.76, 0.56, 0.55);
+  matBrainTissue.emissiveColor = Color3.Black();
+  matBrainTissue.metallic = 0.02;
+  matBrainTissue.roughness = 0.22;
   matBrainTissue.clearCoat.isEnabled = true;
-  matBrainTissue.clearCoat.intensity = 0.85;
-  matBrainTissue.clearCoat.roughness = 0.11;
+  matBrainTissue.clearCoat.intensity = 0.88;
+  matBrainTissue.clearCoat.roughness = 0.10;
 
-  // 8. Bright crimson arterial spray arc (Case 7 neck)
+  // 8. Dark oxygenated crimson pulsatile arterial spurt arc (zero emissive, mirror wet)
   const matArterialArc = new PBRMaterial('visceral_mat_arterial_arc', scene);
-  matArterialArc.albedoColor = new Color3(0.66, 0.035, 0.045);
-  matArterialArc.emissiveColor = new Color3(0.14, 0.01, 0.012);
-  matArterialArc.alpha = 0.85;
-  matArterialArc.metallic = 0.04;
-  matArterialArc.roughness = 0.12;
+  matArterialArc.albedoColor = new Color3(0.32, 0.016, 0.022);
+  matArterialArc.emissiveColor = Color3.Black();
+  matArterialArc.alpha = 0.92;
+  matArterialArc.metallic = 0.0;
+  matArterialArc.roughness = 0.08;
   matArterialArc.backFaceCulling = false;
   matArterialArc.clearCoat.isEnabled = true;
-  matArterialArc.clearCoat.intensity = 0.95;
-  matArterialArc.clearCoat.roughness = 0.05;
+  matArterialArc.clearCoat.intensity = 1.0;
+  matArterialArc.clearCoat.roughness = 0.04;
 
-  // 9. Fallback floor stain material (only used if bloodSystem is null)
+  // 9. Glossy dark-crimson floor organ skid-trail mask & material (zero emissive, liquid clearcoat)
+  const texSkid = new DynamicTexture(
+    'visceral_tex_skid_trail',
+    { width: 64, height: 128 },
+    scene,
+    true
+  );
+  texSkid.hasAlpha = true;
+  textures.push(texSkid);
+  const ctxSk = texSkid.getContext() as unknown as CanvasRenderingContext2D;
+  ctxSk.clearRect(0, 0, 64, 128);
+  const skGradX = ctxSk.createLinearGradient(0, 0, 64, 0);
+  skGradX.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
+  skGradX.addColorStop(0.18, 'rgba(230, 222, 222, 0.72)');
+  skGradX.addColorStop(0.50, 'rgba(196, 188, 188, 0.96)');
+  skGradX.addColorStop(0.82, 'rgba(230, 222, 222, 0.72)');
+  skGradX.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctxSk.fillStyle = skGradX;
+  ctxSk.fillRect(0, 0, 64, 128);
+  ctxSk.globalCompositeOperation = 'destination-in';
+  const skGradY = ctxSk.createLinearGradient(0, 0, 0, 128);
+  skGradY.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
+  skGradY.addColorStop(0.08, 'rgba(255, 255, 255, 0.96)');
+  skGradY.addColorStop(0.88, 'rgba(255, 255, 255, 0.92)');
+  skGradY.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+  ctxSk.fillStyle = skGradY;
+  ctxSk.fillRect(0, 0, 64, 128);
+  ctxSk.globalCompositeOperation = 'source-over';
+  texSkid.update();
+
+  const matSkidTrail = new PBRMaterial('visceral_mat_skid_trail', scene);
+  matSkidTrail.albedoTexture = texSkid;
+  matSkidTrail.useAlphaFromAlbedoTexture = true;
+  matSkidTrail.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
+  matSkidTrail.albedoColor = new Color3(0.21, 0.010, 0.016);
+  matSkidTrail.emissiveColor = Color3.Black();
+  matSkidTrail.alpha = 0.95;
+  matSkidTrail.metallic = 0.0;
+  matSkidTrail.roughness = 0.08;
+  matSkidTrail.clearCoat.isEnabled = true;
+  matSkidTrail.clearCoat.intensity = 1.0;
+  matSkidTrail.clearCoat.roughness = 0.04;
+  matSkidTrail.clearCoat.indexOfRefraction = 1.48;
+  matSkidTrail.backFaceCulling = false;
+  matSkidTrail.zOffset = -1.8;
+
+  // 10. Fallback floor stain material (only used if bloodSystem is null; zero emissive, clearcoat)
   const matFallbackStain = new PBRMaterial('visceral_mat_fallback_stain', scene);
-  matFallbackStain.albedoColor = new Color3(0.32, 0.02, 0.025);
-  matFallbackStain.emissiveColor = new Color3(0.03, 0.002, 0.002);
-  matFallbackStain.alpha = 0.88;
-  matFallbackStain.metallic = 0.06;
-  matFallbackStain.roughness = 0.12;
+  matFallbackStain.albedoColor = new Color3(0.20, 0.009, 0.015);
+  matFallbackStain.emissiveColor = Color3.Black();
+  matFallbackStain.alpha = 0.95;
+  matFallbackStain.metallic = 0.0;
+  matFallbackStain.roughness = 0.08;
   matFallbackStain.clearCoat.isEnabled = true;
-  matFallbackStain.clearCoat.intensity = 0.95;
-  matFallbackStain.clearCoat.roughness = 0.05;
+  matFallbackStain.clearCoat.intensity = 1.0;
+  matFallbackStain.clearCoat.roughness = 0.04;
+  matFallbackStain.clearCoat.indexOfRefraction = 1.48;
 
   return {
     matIntestine,
+    matLiver,
+    matLiverCutFace,
+    matStomach,
+    matSpleen,
     matVisceralOrgan,
     matOmentum,
     matBoneCartilage,
@@ -571,6 +851,7 @@ function createMaterialCache(scene: Scene): MaterialCache {
     matLungLobe,
     matBrainTissue,
     matArterialArc,
+    matSkidTrail,
     matFallbackStain,
     textures,
   };
@@ -593,7 +874,15 @@ export class VisceralPhysicsEngine {
   private readonly mats: MaterialCache;
 
   private characterBounds: ModelWorldBounds;
-  private pelvisCapsules: AnalyticCapsule[] = [];
+  private pelvisShell: EllipticalPelvisShell = {
+    cx: 0,
+    cz: 0,
+    minY: 0.72,
+    maxY: 0.95,
+    rx: 0.14,
+    rz: 0.10,
+  };
+  private legCapsules: AnalyticCapsule[] = [];
   private torsoCapsule: AnalyticCapsule | null = null;
 
   private readonly groups: VisceralGroup[] = [];
@@ -652,7 +941,7 @@ export class VisceralPhysicsEngine {
     this.rebuildAnalyticCapsules();
   }
 
-  /** Updates pelvis/thigh/torso analytic collision capsules when the character model swaps. */
+  /** Updates 3-part elliptical pelvis + left/right leg + torso colliders when the character model swaps. */
   public setCharacterBounds(bounds: ModelWorldBounds): void {
     this.characterBounds = {
       min: bounds.min.clone(),
@@ -667,7 +956,7 @@ export class VisceralPhysicsEngine {
   }
 
   // ==========================================================================
-  // Analytic Pelvis / Thigh / Torso Capsules (Computed from Character Bounds)
+  // 3-Part Analytic Colliders: Elliptical Pelvis/Hip Shell + Left/Right Legs
   // ==========================================================================
 
   private rebuildAnalyticCapsules(): void {
@@ -679,40 +968,46 @@ export class VisceralPhysicsEngine {
     const cz = (this.characterBounds.min.z + this.characterBounds.max.z) * 0.5;
     const scale = height / 1.62;
 
-    const pelvisRadius = clamp(Math.min(width * 0.21, depth * 0.44), 0.068 * scale, 0.125 * scale);
-    const thighOffset = clamp(width * 0.135, 0.065 * scale, 0.105 * scale);
-    const thighRadius = clamp(pelvisRadius * 0.60, 0.048 * scale, 0.075 * scale);
+    // 1) Elliptical pelvis / hip shell (wider laterally across hips/shorts, curved front-to-back)
+    const pelvisRx = clamp(width * 0.27, 0.105 * scale, 0.175 * scale);
+    const pelvisRz = clamp(depth * 0.45, 0.082 * scale, 0.135 * scale);
+    this.pelvisShell = {
+      cx,
+      cz,
+      minY: minY + height * 0.44,
+      maxY: minY + height * 0.59,
+      rx: pelvisRx,
+      rz: pelvisRz,
+    };
 
-    this.pelvisCapsules = [
-      // Lower belly / pelvis core
-      {
-        ax: cx,
-        ay: minY + height * 0.47,
-        az: cz,
-        bx: cx,
-        by: minY + height * 0.58,
-        bz: cz,
-        radius: pelvisRadius,
-      },
-      // Left thigh
+    // 2 & 3) Distinct Left & Right leg tapered capsules (thigh -> shin/ankle)
+    const thighOffset = clamp(width * 0.155, 0.072 * scale, 0.112 * scale);
+    const ankleOffset = thighOffset * 0.96;
+    const thighRadius = clamp(pelvisRx * 0.46, 0.052 * scale, 0.078 * scale);
+    const shinRadius = clamp(thighRadius * 0.68, 0.036 * scale, 0.056 * scale);
+
+    this.legCapsules = [
+      // Left leg capsule (thigh -> shin)
       {
         ax: cx - thighOffset,
-        ay: minY + height * 0.49,
+        ay: minY + height * 0.48,
         az: cz,
-        bx: cx - thighOffset * 0.94,
-        by: minY + height * 0.25,
+        bx: cx - ankleOffset,
+        by: minY + height * 0.06,
         bz: cz,
-        radius: thighRadius,
+        radiusTop: thighRadius,
+        radiusBottom: shinRadius,
       },
-      // Right thigh
+      // Right leg capsule (thigh -> shin)
       {
         ax: cx + thighOffset,
-        ay: minY + height * 0.49,
+        ay: minY + height * 0.48,
         az: cz,
-        bx: cx + thighOffset * 0.94,
-        by: minY + height * 0.25,
+        bx: cx + ankleOffset,
+        by: minY + height * 0.06,
         bz: cz,
-        radius: thighRadius,
+        radiusTop: thighRadius,
+        radiusBottom: shinRadius,
       },
     ];
 
@@ -724,7 +1019,8 @@ export class VisceralPhysicsEngine {
       bx: cx,
       by: minY + height * 0.78,
       bz: cz,
-      radius: pelvisRadius * 0.95,
+      radiusTop: pelvisRz * 1.05,
+      radiusBottom: pelvisRz * 1.12,
     };
   }
 
@@ -744,7 +1040,7 @@ export class VisceralPhysicsEngine {
 
   /**
    * Immediately snaps the previous latest visceral group to its final `u = 1.0` resting frame
-   * (with all floor stains visible and torso bisection organ hiding locked in) so starting a new
+   * (with all floor stains/skids visible and torso bisection organ hiding locked in) so starting a new
    * attack or switching modes while Slow-Mo is paused at `t < 1.0` NEVER loses committed viscera.
    */
   public commitLatestToFinal(): void {
@@ -786,18 +1082,32 @@ export class VisceralPhysicsEngine {
     const stumpCapMesh = liveStump?.stumpCapMesh ?? severResult.stumpCapMesh;
     const stumpRadius = this.measureStumpRadius(stumpCapMesh, zone);
 
+    const cutY = trigger.cutY ?? severResult.cutPlanePoint.y ?? stumpPos.y;
+    const swingForceN = trigger.swingForceN ?? slashResult.report.swingForceN ?? 1000;
+    const slashDir = (trigger.slashDir ?? slashResult.cutDir).clone();
+    const severedUpperNode = trigger.severedUpperNode ?? severResult.severedPartRoot ?? null;
+
     if (zone === 'torso_waist') {
-      this.spawnTorsoBisection(stumpPos, stumpNormal, stumpRadius, slashResult.cutDir);
+      this.spawnTorsoBisection(
+        stumpPos,
+        stumpNormal,
+        stumpRadius,
+        slashDir,
+        cutY,
+        swingForceN,
+        severedUpperNode,
+        severResult.severedPartCenterOfMass
+      );
       return;
     }
 
     if (zone === 'neck_head') {
-      this.spawnNeckSever(stumpPos, stumpNormal, stumpRadius, slashResult.cutDir);
+      this.spawnNeckSever(stumpPos, stumpNormal, stumpRadius, slashDir);
       return;
     }
 
     // Case 6: Limb Severing (left_arm, right_arm, left_leg, right_leg)
-    this.spawnLimbSever(zone, stumpPos, stumpNormal, stumpRadius);
+    this.spawnLimbSever(zone, stumpPos, stumpNormal, stumpRadius, slashDir);
   }
 
   /**
@@ -1168,11 +1478,15 @@ export class VisceralPhysicsEngine {
     const k1 = Math.min(BAKE_STEPS, k0 + 1);
     const alpha = frameF - k0;
 
-    // 1. Update Verlet chains in-place (constant path.length, updatable tube)
+    // 1. Update Verlet chains + tucked mesentery ribbons in-place (ZERO per-frame allocations)
     for (let ci = 0; ci < group.verletChains.length; ci++) {
       const chain = group.verletChains[ci];
       if (chain.disposed || chain.mesh.isDisposed()) continue;
       chain.mesh.isVisible = visible;
+      const mes = chain.mesenteryRibbon;
+      if (mes && !mes.disposed && !mes.mesh.isDisposed()) {
+        mes.mesh.isVisible = visible;
+      }
       if (!visible) continue;
       if (Math.abs(u - chain.lastAppliedU) < 1e-5) continue;
       chain.lastAppliedU = u;
@@ -1193,15 +1507,53 @@ export class VisceralPhysicsEngine {
       }
 
       MeshBuilder.CreateTube(chain.mesh.name, chain.tubeUpdateOpts);
+
+      if (mes && !mes.disposed && !mes.mesh.isDisposed()) {
+        mes.lastAppliedU = u;
+        const mn = mes.nodeCount;
+        const mBase0 = k0 * mn * 3;
+        const mBase1 = k1 * mn * 3;
+        const fl = mes.framesLeft;
+        const fr = mes.framesRight;
+        for (let i = 0; i < mn; i++) {
+          const i0 = mBase0 + i * 3;
+          const i1 = mBase1 + i * 3;
+          mes.leftScratch[i].set(
+            fl[i0] + (fl[i1] - fl[i0]) * alpha,
+            fl[i0 + 1] + (fl[i1 + 1] - fl[i0 + 1]) * alpha,
+            fl[i0 + 2] + (fl[i1 + 2] - fl[i0 + 2]) * alpha
+          );
+          mes.rightScratch[i].set(
+            fr[i0] + (fr[i1] - fr[i0]) * alpha,
+            fr[i0 + 1] + (fr[i1 + 1] - fr[i0 + 1]) * alpha,
+            fr[i0 + 2] + (fr[i1 + 2] - fr[i0 + 2]) * alpha
+          );
+        }
+        MeshBuilder.CreateRibbon(mes.mesh.name, mes.ribbonUpdateOpts);
+      }
     }
 
-    // 2. Update rigid-body organs / tissue chunks + floor stain timing
+    // 2. Update rigid-body organs / tissue chunks + floor stain & progressive skid-trail reveal
     for (let ri = 0; ri < group.rigidBodies.length; ri++) {
       const body = group.rigidBodies[ri];
       if (body.disposed || body.mesh.isDisposed()) continue;
       body.mesh.isVisible = visible;
+      body.mesh.setEnabled(visible);
       if (body.floorStain && !body.floorStain.isDisposed()) {
         body.floorStain.isVisible = visible && u >= body.impactProgress;
+      }
+      const skid = body.skidTrail;
+      if (skid && !skid.disposed && !skid.mesh.isDisposed() && skid.mesh.subMeshes.length > 0) {
+        if (!visible || u < skid.startU) {
+          skid.mesh.isVisible = false;
+          skid.mesh.subMeshes[0].indexCount = 0;
+        } else {
+          skid.mesh.isVisible = true;
+          const span = Math.max(0.01, skid.endU - skid.startU);
+          const frac = clamp((u - skid.startU) / span, 0, 1);
+          const segs = Math.max(1, Math.min(skid.segmentCount, Math.ceil(frac * skid.segmentCount)));
+          skid.mesh.subMeshes[0].indexCount = segs * skid.indicesPerSeg;
+        }
       }
       if (!visible) continue;
       if (Math.abs(u - body.lastAppliedU) < 1e-5) continue;
@@ -1227,7 +1579,7 @@ export class VisceralPhysicsEngine {
       }
     }
 
-    // 3. Update brief parabolic arterial spray arc(s) (Case 7 neck)
+    // 3. Update pre-baked pulsatile arterial spurt arc(s) (torso_waist, neck_head, limbs)
     for (let ai = 0; ai < group.arterialArcs.length; ai++) {
       const arc = group.arterialArcs[ai];
       if (arc.disposed || arc.mesh.isDisposed()) continue;
@@ -1235,10 +1587,11 @@ export class VisceralPhysicsEngine {
       arc.mesh.isVisible = arcActive;
       if (!arcActive) continue;
 
-      // Smooth fade-in and fade-out envelope across u in (0.01..0.94)
-      const fadeIn = clamp((u - 0.01) / 0.10, 0, 1);
-      const fadeOut = clamp((0.94 - u) / 0.34, 0, 1);
-      arc.mesh.visibility = fadeIn * fadeOut;
+      // Pulsatile systolic visibility & thickness modulation decaying with pressure drop
+      const fadeIn = clamp((u - 0.01) / 0.08, 0, 1);
+      const fadeOut = clamp((0.94 - u) / 0.30, 0, 1);
+      const pulse = 0.55 + 0.45 * Math.pow(Math.max(0, Math.sin(u * Math.PI * 5.0)), 2);
+      arc.mesh.visibility = fadeIn * fadeOut * (0.65 + 0.35 * pulse);
 
       if (Math.abs(u - arc.lastAppliedU) < 1e-5) continue;
       arc.lastAppliedU = u;
@@ -1256,6 +1609,7 @@ export class VisceralPhysicsEngine {
           buf[i0 + 2] + (buf[i1 + 2] - buf[i0 + 2]) * alpha
         );
       }
+      arc.tubeUpdateOpts.radius = arc.baseRadius * (0.65 + 0.45 * pulse) * (1 - u * 0.42);
       MeshBuilder.CreateTube(arc.mesh.name, arc.tubeUpdateOpts);
     }
 
@@ -1271,12 +1625,24 @@ export class VisceralPhysicsEngine {
   // Case Implementations (1 through 8)
   // ==========================================================================
 
-  /** Case 1: Torso Bisection (`torso_waist` severed) */
+  /**
+   * Case 1: Dual-Half Torso Bisection (`torso_waist` severed).
+   * - ZERO upward red pegs: all lower loops emerge smoothly from outer anterior/antero-lateral rim
+   *   (`0.92–0.98 * stumpRadius`) and bend downward over the lip with 3-part leg/hip collision.
+   * - Upper falling torso (`severedUpperNode`): 1–2 upper bowel/omentum loops parented directly
+   *   to `severedUpperNode` in local space so they tumble & land with the upper torso.
+   * - `cutY`-aware organ selection (subcostal vs umbilical vs low pelvic).
+   * - `swingForceN` & `slashDir` velocity impulse scaling + glossy floor blood skid trails.
+   */
   private spawnTorsoBisection(
     stumpPos: Vector3,
     stumpNormal: Vector3,
     stumpRadius: number,
-    cutDir: Vector3
+    slashDir: Vector3,
+    cutY: number,
+    swingForceN: number,
+    severedUpperNode: TransformNode | null,
+    severedComWorld: Vector3
   ): void {
     // Clean up any earlier abdominal slash evisceration / stab omentum & upper-body props above severed waist
     this.disposePriorAbdominalEvisceration(stumpPos.y);
@@ -1284,119 +1650,297 @@ export class VisceralPhysicsEngine {
 
     const scale = this.getHeightScale();
     buildOrthonormalBasis(stumpNormal, this.scratchRight, this.scratchForward);
-    // Ensure forward biases toward front (+Z) or slash direction so viscera spill visibly forward
+    // Ensure forward biases toward front (+Z) so viscera spill visibly over the anterior lip
     if (this.scratchForward.z < 0) {
       this.scratchForward.scaleInPlace(-1);
       this.scratchRight.scaleInPlace(-1);
     }
 
-    const group = this.createGroup('slash', DEFAULT_SEVER_SLASH_START_T, true, false, LIVE_SPILL_DURATION_SEC);
-    const rimR = clamp(stumpRadius * 0.62, 0.045 * scale, 0.095 * scale);
+    // Horizontal blade direction & Swing Force scaling (~750 N = gentle spill; 1200–1500 N = tangential launch)
+    const slashHoriz = new Vector3(slashDir.x, 0, slashDir.z);
+    if (slashHoriz.lengthSquared() < 1e-4) {
+      slashHoriz.set(this.scratchForward.x, 0, this.scratchForward.z);
+    }
+    if (slashHoriz.lengthSquared() > 1e-6) {
+      slashHoriz.normalize();
+    } else {
+      slashHoriz.set(0, 0, 1);
+    }
+    const forceT = clamp((swingForceN - 700) / 800, 0, 1); // 750N -> 0.06, 1200N -> 0.625, 1500N -> 1.0
 
-    // 3 Verlet intestine chains (15 nodes each) anchored to standing waist stump edge -> spill & coil on floorY
-    const chainAngles = [-0.45, 0.08, 0.55];
-    const chainLengths = [0.54 * scale, 0.64 * scale, 0.50 * scale];
-    for (let c = 0; c < chainAngles.length; c++) {
-      const ang = chainAngles[c];
-      const cosA = Math.cos(ang);
-      const sinA = Math.sin(ang);
+    // cutY-aware anatomical level classification
+    const cutNormY = this.getNormalizedHeight(cutY);
+    const cutLevel: 'subcostal' | 'umbilical' | 'pelvic' =
+      cutNormY >= 0.60 ? 'subcostal' : cutNormY >= 0.53 ? 'umbilical' : 'pelvic';
+
+    const group = this.createGroup(
+      'slash',
+      DEFAULT_SEVER_SLASH_START_T,
+      true,
+      false,
+      LIVE_SPILL_DURATION_SEC
+    );
+
+    // Measure generous outer anterior/antero-lateral rim radius (0.92–0.98 * stumpRadius, clearing pelvis shell)
+    const outerRimBase = Math.max(
+      stumpRadius * 0.95,
+      this.pelvisShell.rz + COLLIDER_CLEARANCE_MARGIN * scale * 0.85
+    );
+
+    // ------------------------------------------------------------------------
+    // A. Lower Standing Stump: 2–3 coiled bowel loops on outer rim + 1–2 floor-piling lengths
+    // ------------------------------------------------------------------------
+    const lowerSpecs: ReadonlyArray<{
+      ang: number;
+      rimFactor: number;
+      length: number;
+      radius: number;
+      fwdSpeed: number;
+      addMesentery: boolean;
+      seed: number;
+    }> =
+      cutLevel === 'subcostal'
+        ? [
+            // Subcostal: liver/stomach/spleen dominate; 2 draped rim loops + 1 floor coil
+            { ang: -0.42, rimFactor: 0.94, length: 0.62 * scale, radius: 0.0135 * scale, fwdSpeed: 0.48, addMesentery: true, seed: 101 },
+            { ang: 0.14, rimFactor: 0.96, length: 0.92 * scale, radius: 0.0148 * scale, fwdSpeed: 0.54, addMesentery: true, seed: 138 },
+            { ang: 0.58, rimFactor: 0.93, length: 0.56 * scale, radius: 0.0128 * scale, fwdSpeed: 0.44, addMesentery: false, seed: 175 },
+          ]
+        : [
+            // Umbilical & Low Pelvic: lush coiled intestines + mesentery dominate (3 draped + 1 long floor heap)
+            { ang: -0.56, rimFactor: 0.94, length: 0.72 * scale, radius: 0.0138 * scale, fwdSpeed: 0.50, addMesentery: true, seed: 101 },
+            { ang: -0.10, rimFactor: 0.97, length: 1.06 * scale, radius: 0.0152 * scale, fwdSpeed: 0.58, addMesentery: true, seed: 138 },
+            { ang: 0.32, rimFactor: 0.96, length: 0.96 * scale, radius: 0.0144 * scale, fwdSpeed: 0.52, addMesentery: true, seed: 175 },
+            { ang: 0.68, rimFactor: 0.93, length: 0.62 * scale, radius: 0.0130 * scale, fwdSpeed: 0.45, addMesentery: false, seed: 212 },
+          ];
+
+    // Accumulate resting floor coil nodes from earlier chains so subsequent lengths pile into a 3D layered heap!
+    const priorFloorCoils: number[] = [];
+
+    for (let c = 0; c < lowerSpecs.length; c++) {
+      const sp = lowerSpecs[c];
+      const cosA = Math.cos(sp.ang);
+      const sinA = Math.sin(sp.ang);
 
       const dirX = this.scratchForward.x * cosA + this.scratchRight.x * sinA;
-      const dirY = this.scratchForward.y * cosA + this.scratchRight.y * sinA;
       const dirZ = this.scratchForward.z * cosA + this.scratchRight.z * sinA;
+      const hLen = Math.hypot(dirX, dirZ) || 1;
+      const nx = dirX / hLen;
+      const nz = dirZ / hLen;
 
+      // Anchor on the outer anterior / antero-lateral rim, slightly below cut lip so NOTHING pokes upward!
+      const rimR = outerRimBase * sp.rimFactor;
       const anchor = new Vector3(
-        stumpPos.x + dirX * rimR,
-        stumpPos.y - stumpNormal.y * 0.012 + dirY * rimR,
-        stumpPos.z + dirZ * rimR
+        stumpPos.x + nx * rimR,
+        stumpPos.y - 0.010 * scale,
+        stumpPos.z + nz * rimR
       );
 
+      // Outward-and-downward emergence normal & velocity (scaled by swingForceN & slashDir)
+      const outDir = new Vector3(nx, -0.26, nz).normalize();
+      const tangentialKick = 0.16 + forceT * 0.58;
       const spillVel = new Vector3(
-        dirX * (0.72 + c * 0.10) + cutDir.x * 0.22,
-        0.18 + c * 0.05,
-        dirZ * (0.72 + c * 0.10) + cutDir.z * 0.22
+        nx * sp.fwdSpeed + slashHoriz.x * tangentialKick,
+        -0.18 - forceT * 0.08,
+        nz * sp.fwdSpeed + slashHoriz.z * tangentialKick
       );
 
-      const tubeRadius = (0.0135 + (c === 1 ? 0.0022 : 0)) * scale;
       const chain = this.bakeVerletChain({
         category: 'bowel_omentum',
         nodeCount: BOWEL_NODES_BISECTION,
         startAnchor: anchor,
         endAnchor: null,
-        totalLength: chainLengths[c],
-        radius: tubeRadius,
+        totalLength: sp.length,
+        radius: sp.radius,
         initialVelocity: spillVel,
-        outwardNormal: new Vector3(dirX, 0.15, dirZ).normalize(),
+        outwardNormal: outDir,
         material: this.mats.matIntestine,
         haustraRidges: true,
+        addMesenteryRibbon: sp.addMesentery,
+        mesenteryAnchorCenter: stumpPos,
         useTorsoCapsule: false,
+        clampMaxY: stumpPos.y + 0.002 * scale, // Strictly prevents ANY upward red peg above waist cap
+        priorFloorObstacles: priorFloorCoils,
         isAbdominalEvisceration: false,
-        seed: 100 + c * 37,
+        seed: sp.seed,
       });
       group.verletChains.push(chain);
+
+      // Record final-frame floor nodes of this chain so the next chain coils in 3D on top of it
+      const lastFrameBase = BAKE_STEPS * chain.nodeCount * 3;
+      const floorThresh = this.floorY + sp.radius * 4.5;
+      for (let ni = 4; ni < chain.nodeCount; ni += 2) {
+        const y = chain.frames[lastFrameBase + ni * 3 + 1];
+        if (y <= floorThresh) {
+          priorFloorCoils.push(
+            chain.frames[lastFrameBase + ni * 3],
+            y,
+            chain.frames[lastFrameBase + ni * 3 + 2],
+            sp.radius * 1.15
+          );
+        }
+      }
     }
 
-    // 3 Rigid-body visceral organs (stomach, liver, spleen) tumbling from waist onto floorY
-    const organSpecs: ReadonlyArray<{
-      kind: 'stomach' | 'liver' | 'spleen';
-      offsetRight: number;
-      offsetFwd: number;
-      velRight: number;
-      velFwd: number;
-      velUp: number;
-      radius: number;
-      stainRadius: number;
-    }> = [
-      {
-        kind: 'liver',
-        offsetRight: 0.048 * scale,
-        offsetFwd: 0.035 * scale,
-        velRight: 0.42,
-        velFwd: 0.68,
-        velUp: 0.35,
-        radius: 0.044 * scale,
-        stainRadius: 0.17 * scale,
-      },
-      {
-        kind: 'stomach',
-        offsetRight: -0.042 * scale,
-        offsetFwd: 0.042 * scale,
-        velRight: -0.34,
-        velFwd: 0.82,
-        velUp: 0.44,
-        radius: 0.038 * scale,
-        stainRadius: 0.15 * scale,
-      },
-      {
-        kind: 'spleen',
-        offsetRight: -0.068 * scale,
-        offsetFwd: 0.015 * scale,
-        velRight: -0.62,
-        velFwd: 0.54,
-        velUp: 0.28,
-        radius: 0.028 * scale,
-        stainRadius: 0.12 * scale,
-      },
-    ];
+    // ------------------------------------------------------------------------
+    // B. Upper Falling Torso (`severedUpperNode`): 1–2 bowel/omentum loops parented directly
+    //    to the upper torso's lower cut rim in local space (moves/falls seamlessly, NEVER floats!)
+    // ------------------------------------------------------------------------
+    if (severedUpperNode && !severedUpperNode.isDisposed()) {
+      severedUpperNode.computeWorldMatrix(true);
+      const upperLoopCount = cutLevel === 'subcostal' ? 1 : 2;
+      const upperAngles = upperLoopCount === 1 ? [0.05] : [-0.36, 0.34];
+      const upperRimR = clamp(stumpRadius * 0.88, 0.065 * scale, 0.135 * scale);
+
+      for (let uIdx = 0; uIdx < upperAngles.length; uIdx++) {
+        const ang = upperAngles[uIdx];
+        const cosA = Math.cos(ang);
+        const sinA = Math.sin(ang);
+        const nx = this.scratchForward.x * cosA + this.scratchRight.x * sinA;
+        const nz = this.scratchForward.z * cosA + this.scratchRight.z * sinA;
+        const nLen = Math.hypot(nx, nz) || 1;
+        const ux = nx / nLen;
+        const uz = nz / nLen;
+
+        // Express cut-rim anchor in `severedUpperNode` local space (exact at sever instant)
+        const worldRim = new Vector3(
+          stumpPos.x + ux * upperRimR,
+          stumpPos.y + 0.008 * scale,
+          stumpPos.z + uz * upperRimR
+        );
+        const localAnchor = worldRim.subtract(severedComWorld);
+        const localCenter = stumpPos.subtract(severedComWorld);
+        const localOutDir = new Vector3(ux * 0.42, -0.90, uz * 0.42).normalize();
+
+        const upperChain = this.bakeVerletChain({
+          category: 'bowel_omentum',
+          nodeCount: BOWEL_NODES_UPPER_DRAPE,
+          startAnchor: localAnchor,
+          endAnchor: null,
+          totalLength: (uIdx === 0 ? 0.23 : 0.18) * scale,
+          radius: (uIdx === 0 ? 0.0128 : 0.0108) * scale,
+          initialVelocity: new Vector3(ux * 0.25, -0.35, uz * 0.25),
+          outwardNormal: localOutDir,
+          material: uIdx === 1 && cutLevel === 'umbilical' ? this.mats.matOmentum : this.mats.matIntestine,
+          haustraRidges: !(uIdx === 1 && cutLevel === 'umbilical'),
+          addMesenteryRibbon: uIdx === 0,
+          mesenteryAnchorCenter: localCenter,
+          useTorsoCapsule: false,
+          parentNode: severedUpperNode,
+          isAbdominalEvisceration: false,
+          seed: 260 + uIdx * 43,
+        });
+        group.verletChains.push(upperChain);
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // C. cutY-Aware Sculpted Rigid-Body Organs + Swing Force Impulse + Floor Skid Trails
+    //    - High abdominal (subcostal): Liver, Stomach, Spleen dominate
+    //    - Mid-waist (umbilical): Lower sliced Liver + Stomach edge alongside intestines
+    //    - Low pelvic: NO liver/stomach/spleen (lower bowel loops only!)
+    // ------------------------------------------------------------------------
+    interface OrganSpawnSpec {
+      readonly kind: 'liver' | 'stomach' | 'spleen';
+      readonly sliced: boolean;
+      readonly offsetRight: number;
+      readonly offsetFwd: number;
+      readonly baseVelRight: number;
+      readonly baseVelFwd: number;
+      readonly baseVelUp: number;
+      readonly radius: number;
+      readonly stainRadius: number;
+    }
+
+    const organSpecs: OrganSpawnSpec[] = [];
+    if (cutLevel === 'subcostal') {
+      organSpecs.push(
+        {
+          kind: 'liver',
+          sliced: false,
+          offsetRight: 0.055 * scale,
+          offsetFwd: 0.045 * scale,
+          baseVelRight: 0.34,
+          baseVelFwd: 0.56,
+          baseVelUp: 0.22,
+          radius: 0.052 * scale,
+          stainRadius: 0.19 * scale,
+        },
+        {
+          kind: 'stomach',
+          sliced: false,
+          offsetRight: -0.038 * scale,
+          offsetFwd: 0.052 * scale,
+          baseVelRight: -0.26,
+          baseVelFwd: 0.66,
+          baseVelUp: 0.28,
+          radius: 0.045 * scale,
+          stainRadius: 0.17 * scale,
+        },
+        {
+          kind: 'spleen',
+          sliced: false,
+          offsetRight: -0.078 * scale,
+          offsetFwd: 0.022 * scale,
+          baseVelRight: -0.48,
+          baseVelFwd: 0.44,
+          baseVelUp: 0.18,
+          radius: 0.034 * scale,
+          stainRadius: 0.14 * scale,
+        }
+      );
+    } else if (cutLevel === 'umbilical') {
+      // Mid-waist umbilical cut: intestines dominate + lower sliced liver edge & stomach
+      organSpecs.push(
+        {
+          kind: 'liver',
+          sliced: true,
+          offsetRight: 0.052 * scale,
+          offsetFwd: 0.044 * scale,
+          baseVelRight: 0.30,
+          baseVelFwd: 0.52,
+          baseVelUp: 0.18,
+          radius: 0.046 * scale,
+          stainRadius: 0.17 * scale,
+        },
+        {
+          kind: 'stomach',
+          sliced: false,
+          offsetRight: -0.040 * scale,
+          offsetFwd: 0.048 * scale,
+          baseVelRight: -0.24,
+          baseVelFwd: 0.60,
+          baseVelUp: 0.22,
+          radius: 0.042 * scale,
+          stainRadius: 0.15 * scale,
+        }
+      );
+    }
+    // Low pelvic cut (`cutLevel === 'pelvic'`): organSpecs intentionally stays empty (bowel loops only!)
+
+    const forceSpeedMult = 0.62 + forceT * 1.18; // ~750N -> 0.69 gentle drop; 1200–1500N -> 1.36–1.80 tangential launch
+    const slashImpulseMag = 0.20 + forceT * 1.65;
 
     for (let i = 0; i < organSpecs.length; i++) {
       const spec = organSpecs[i];
       const spawnPos = new Vector3(
         stumpPos.x + this.scratchRight.x * spec.offsetRight + this.scratchForward.x * spec.offsetFwd,
-        stumpPos.y + stumpNormal.y * 0.018,
+        stumpPos.y + 0.010 * scale,
         stumpPos.z + this.scratchRight.z * spec.offsetRight + this.scratchForward.z * spec.offsetFwd
       );
       const vel = new Vector3(
-        this.scratchRight.x * spec.velRight + this.scratchForward.x * spec.velFwd + cutDir.x * 0.28,
-        spec.velUp,
-        this.scratchRight.z * spec.velRight + this.scratchForward.z * spec.velFwd + cutDir.z * 0.28
+        (this.scratchRight.x * spec.baseVelRight + this.scratchForward.x * spec.baseVelFwd) * forceSpeedMult +
+          slashHoriz.x * slashImpulseMag * (0.85 + i * 0.14),
+        spec.baseVelUp * (0.75 + forceT * 0.55),
+        (this.scratchRight.z * spec.baseVelRight + this.scratchForward.z * spec.baseVelFwd) * forceSpeedMult +
+          slashHoriz.z * slashImpulseMag * (0.85 + i * 0.14)
       );
       const angVel = new Vector3(
-        detSigned(210 + i * 19) * 5.2,
-        detSigned(211 + i * 23) * 4.5,
-        detSigned(212 + i * 29) * 5.6
+        detSigned(210 + i * 19) * (3.8 + forceT * 3.8),
+        detSigned(211 + i * 23) * (3.2 + forceT * 3.2),
+        detSigned(212 + i * 29) * (4.0 + forceT * 3.6)
       );
-      const organMesh = this.createVisceralOrganMesh(spec.kind, scale);
+      const organMesh = this.createVisceralOrganMesh(spec.kind, scale, spec.sliced);
       const rigid = this.bakeRigidBody({
         mesh: organMesh,
         startPos: spawnPos,
@@ -1405,9 +1949,25 @@ export class VisceralPhysicsEngine {
         radius: spec.radius,
         stainRadius: spec.stainRadius,
         usePelvisPushOut: true,
+        createSkidTrail: true,
       });
       group.rigidBodies.push(rigid);
     }
+
+    // ------------------------------------------------------------------------
+    // D. Pre-Baked Pulsatile Abdominal Aorta Arterial Spurt Arc
+    // ------------------------------------------------------------------------
+    const aortaOrigin = new Vector3(
+      stumpPos.x - this.scratchRight.x * (0.012 * scale) - this.scratchForward.x * (stumpRadius * 0.18),
+      stumpPos.y + 0.004 * scale,
+      stumpPos.z - this.scratchRight.z * (0.012 * scale) - this.scratchForward.z * (stumpRadius * 0.18)
+    );
+    const aortaVel = new Vector3(
+      this.scratchForward.x * 1.05 + slashHoriz.x * (0.35 + forceT * 0.45),
+      1.55,
+      this.scratchForward.z * 1.05 + slashHoriz.z * (0.35 + forceT * 0.45)
+    );
+    group.arterialArcs.push(this.bakeArterialSprayArc(aortaOrigin, aortaVel, 0.0052 * scale));
 
     // Hide duplicate static abdominal organs in organPhysics
     this.organPhysics?.setAbdominalOrgansHidden(true);
@@ -1692,7 +2252,8 @@ export class VisceralPhysicsEngine {
     zone: SeverableZoneId,
     stumpPos: Vector3,
     stumpNormal: Vector3,
-    stumpRadius: number
+    stumpRadius: number,
+    slashDir: Vector3
   ): void {
     const scale = this.getHeightScale();
     const isLeg = zone === 'left_leg' || zone === 'right_leg';
@@ -1763,6 +2324,18 @@ export class VisceralPhysicsEngine {
       });
       group.verletChains.push(chain);
     }
+
+    // Pulsatile femoral/brachial arterial spurt arc from major severed limb vessel
+    const arteryOrigin = stumpPos.add(stumpNormal.scale(0.006 * scale));
+    const spurtSpeed = isLeg ? 1.35 : 1.05;
+    const arteryVel = new Vector3(
+      stumpNormal.x * spurtSpeed + slashDir.x * 0.28,
+      Math.max(0.45, stumpNormal.y * spurtSpeed + 0.65),
+      stumpNormal.z * spurtSpeed + slashDir.z * 0.28
+    );
+    group.arterialArcs.push(
+      this.bakeArterialSprayArc(arteryOrigin, arteryVel, (isLeg ? 0.0044 : 0.0036) * scale)
+    );
 
     this.forensicFindings.add(FINDING_LIMB_SEVER_STUMP_TH);
     this.activateNewLatestGroup(group);
@@ -2040,7 +2613,12 @@ export class VisceralPhysicsEngine {
     outwardNormal: Vector3;
     material: PBRMaterial;
     haustraRidges: boolean;
+    addMesenteryRibbon?: boolean;
+    mesenteryAnchorCenter?: Vector3;
     useTorsoCapsule: boolean;
+    clampMaxY?: number;
+    priorFloorObstacles?: readonly number[];
+    parentNode?: TransformNode | null;
     isAbdominalEvisceration: boolean;
     seed: number;
   }): BakedVerletChain {
@@ -2048,9 +2626,12 @@ export class VisceralPhysicsEngine {
 
     const n = opts.nodeCount;
     const pinEnd = opts.endAnchor !== null;
+    const isLocalSevered = Boolean(opts.parentNode);
+    const scale = this.getHeightScale();
     const restLen = Math.max(0.006, opts.totalLength / (n - 1));
-    const minSelfDist = opts.radius * 2.15;
+    const minSelfDist = opts.radius * 2.25;
     const minSelfDistSq = minSelfDist * minSelfDist;
+    const effectiveColliderMargin = COLLIDER_CLEARANCE_MARGIN * scale + opts.radius;
 
     const pos = new Float32Array(n * 3);
     const prev = new Float32Array(n * 3);
@@ -2059,7 +2640,7 @@ export class VisceralPhysicsEngine {
     const outN = opts.outwardNormal;
     buildOrthonormalBasis(outN, this.scratchRight, this.scratchForward);
 
-    // Initialize frame 0 tucked neatly inside wound/stump rim (never coincident consecutive nodes!)
+    // Initialize frame 0 smoothly along emergence curve (never upward pegs, never coincident nodes)
     for (let i = 0; i < n; i++) {
       const f = i / (n - 1);
       const idx = i * 3;
@@ -2069,15 +2650,18 @@ export class VisceralPhysicsEngine {
         pos[idx + 1] = opts.startAnchor.y + (opts.endAnchor.y - opts.startAnchor.y) * f + outN.y * arch;
         pos[idx + 2] = opts.startAnchor.z + (opts.endAnchor.z - opts.startAnchor.z) * f + outN.z * arch;
       } else {
-        const initSpacing = 0.0045;
-        const curl = Math.sin(f * Math.PI * 2 + opts.seed) * 0.003;
+        const initSpacing = 0.0042 * scale;
+        const curl = Math.sin(f * Math.PI * 2.4 + opts.seed) * 0.004 * scale;
+        const droop = isLocalSevered ? -i * initSpacing * 0.85 : -i * initSpacing * 0.45;
         pos[idx] = opts.startAnchor.x + outN.x * (i * initSpacing) + this.scratchRight.x * curl;
-        pos[idx + 1] = opts.startAnchor.y + outN.y * (i * initSpacing);
+        pos[idx + 1] = opts.startAnchor.y + outN.y * (i * initSpacing * 0.35) + droop;
         pos[idx + 2] = opts.startAnchor.z + outN.z * (i * initSpacing) + this.scratchRight.z * curl;
+        if (opts.clampMaxY !== undefined && i >= 1 && pos[idx + 1] > opts.clampMaxY) {
+          pos[idx + 1] = opts.clampMaxY;
+        }
       }
-      // Initial velocity encoded into prev position (Verlet)
-      const velScale = pinEnd ? Math.sin(f * Math.PI) : f;
-      const lateralCurl = detSigned(opts.seed + i * 7.3) * 0.14;
+      const velScale = pinEnd ? Math.sin(f * Math.PI) : Math.pow(f, 0.85);
+      const lateralCurl = detSigned(opts.seed + i * 7.3) * 0.16;
       const vx = (opts.initialVelocity.x + this.scratchRight.x * lateralCurl) * velScale;
       const vy = opts.initialVelocity.y * velScale;
       const vz = (opts.initialVelocity.z + this.scratchRight.z * lateralCurl) * velScale;
@@ -2086,18 +2670,19 @@ export class VisceralPhysicsEngine {
       prev[idx + 2] = pos[idx + 2] - vz * BAKE_DT;
     }
 
-    // Record frame 0
     frames.set(pos, 0);
 
-    const damping = 0.965;
+    const damping = isLocalSevered ? 0.945 : 0.962;
     const gravStep = GRAVITY_Y * BAKE_DT * BAKE_DT;
     const floorLimit = this.floorY + opts.radius;
+    const bendStiffness = opts.category === 'bowel_omentum' ? 0.24 : 0.14;
+    const priorObs = opts.priorFloorObstacles;
 
-    // Run BAKE_STEPS fixed Verlet substeps
     for (let step = 1; step <= BAKE_STEPS; step++) {
-      // Smoothly expand target segment length over first 14 steps so viscera emerge smoothly out of the cut
+      // Smoothly deploy segment length over first 14 steps so viscera emerge smoothly out of the cut
       const deployFrac = clamp(step / 14, 0.22, 1.0);
       const curRestLen = restLen * deployFrac;
+      const bendTarget = curRestLen * 1.88; // 2-hop bending spring target (organic curves, zero sharp kinks)
 
       // 1. Verlet integration
       for (let i = 0; i < n; i++) {
@@ -2115,16 +2700,21 @@ export class VisceralPhysicsEngine {
         prev[idx + 1] = y;
         prev[idx + 2] = z;
 
-        // Brief outward push during initial emergence so bowel loops spill clear of the abdominal wall
-        const pushFactor = step <= 12 ? (1 - step / 13) * 0.0018 : 0;
-        pos[idx] = x + vx + outN.x * pushFactor;
+        // Gentle outward push during initial emergence so bowel loops spill clear over the cut lip
+        const pushFactor = step <= 12 ? (1 - step / 13) * 0.0016 : 0;
+        // Subtle deterministic swirl near floor encourages natural coiled heaps instead of straight lines
+        const nearFloorSwirl =
+          !isLocalSevered && y < floorLimit + 0.06 * scale ? 0.00055 * scale : 0;
+        const swirlAng = opts.seed + i * 0.65;
+
+        pos[idx] = x + vx + outN.x * pushFactor + Math.cos(swirlAng) * nearFloorSwirl;
         pos[idx + 1] = y + vy + gravStep + outN.y * pushFactor;
-        pos[idx + 2] = z + vz + outN.z * pushFactor;
+        pos[idx + 2] = z + vz + outN.z * pushFactor + Math.sin(swirlAng) * nearFloorSwirl;
       }
 
-      // 2. Constraint solver iterations (distance + capsule push-out + floor + self-repulsion)
+      // 2. Constraint solver iterations: distance + 2-hop bending + 3D self-repulsion + 3-part leg/hip colliders
       for (let iter = 0; iter < VERLET_ITERATIONS; iter++) {
-        // Distance constraints
+        // 2a. 1-hop stretch/compression distance constraints
         for (let i = 0; i < n - 1; i++) {
           const i0 = i * 3;
           const i1 = (i + 1) * 3;
@@ -2157,7 +2747,40 @@ export class VisceralPhysicsEngine {
           }
         }
 
-        // Gentle inter-node self-repulsion for natural organic floor coiling
+        // 2b. 2-hop bending constraints (soft spring between node i and i+2 prevents kinks & stiff icicles)
+        for (let i = 0; i < n - 2; i++) {
+          const i0 = i * 3;
+          const i2 = (i + 2) * 3;
+          const dx = pos[i2] - pos[i0];
+          const dy = pos[i2 + 1] - pos[i0 + 1];
+          const dz = pos[i2 + 2] - pos[i0 + 2];
+          const dist = Math.hypot(dx, dy, dz);
+          if (dist < 1e-6) continue;
+
+          const diff = ((dist - bendTarget) / dist) * bendStiffness;
+          const p0Pinned = i === 0;
+          const p2Pinned = pinEnd && i + 2 === n - 1;
+
+          if (!p0Pinned && !p2Pinned) {
+            const half = diff * 0.5;
+            pos[i0] += dx * half;
+            pos[i0 + 1] += dy * half;
+            pos[i0 + 2] += dz * half;
+            pos[i2] -= dx * half;
+            pos[i2 + 1] -= dy * half;
+            pos[i2 + 2] -= dz * half;
+          } else if (p0Pinned && !p2Pinned) {
+            pos[i2] -= dx * diff;
+            pos[i2 + 1] -= dy * diff;
+            pos[i2 + 2] -= dz * diff;
+          } else if (!p0Pinned && p2Pinned) {
+            pos[i0] += dx * diff;
+            pos[i0 + 1] += dy * diff;
+            pos[i0 + 2] += dz * diff;
+          }
+        }
+
+        // 2c. 3D inter-node self-repulsion + prior floor-coil piling (creates layered 3D intestinal heaps!)
         if (opts.category === 'bowel_omentum' && iter === 0) {
           for (let i = 1; i < n; i++) {
             const iPinned = pinEnd && i === n - 1;
@@ -2172,46 +2795,107 @@ export class VisceralPhysicsEngine {
               const dSq = dx * dx + dy * dy + dz * dz;
               if (dSq > 1e-8 && dSq < minSelfDistSq) {
                 const d = Math.sqrt(dSq);
-                const push = ((minSelfDist - d) / d) * 0.32;
+                const push = ((minSelfDist - d) / d) * 0.36;
+                // Encourage overlapping floor nodes to stack slightly in +Y (3D heap) instead of flattening
+                const nearFloor = !isLocalSevered && pos[j3 + 1] < floorLimit + opts.radius * 3.0;
+                const yLift = nearFloor ? opts.radius * 0.22 : 0;
                 if (!iPinned) {
                   pos[i3] -= dx * push;
-                  pos[i3 + 1] -= dy * push * 0.4;
+                  pos[i3 + 1] -= dy * push * 0.45;
                   pos[i3 + 2] -= dz * push;
                 }
                 if (!jPinned) {
                   pos[j3] += dx * push;
-                  pos[j3 + 1] += dy * push * 0.4;
+                  pos[j3 + 1] += dy * push * 0.45 + yLift;
                   pos[j3 + 2] += dz * push;
+                }
+              }
+            }
+
+            // Stack on top of / coil around earlier floor chains in the same bisection
+            if (!isLocalSevered && !iPinned && priorObs && priorObs.length >= 4) {
+              for (let o = 0; o < priorObs.length; o += 4) {
+                const ox = priorObs[o];
+                const oy = priorObs[o + 1];
+                const oz = priorObs[o + 2];
+                const minR = priorObs[o + 3] + opts.radius;
+                const dx = pos[i3] - ox;
+                const dy = pos[i3 + 1] - oy;
+                const dz = pos[i3 + 2] - oz;
+                const dSq = dx * dx + dy * dy + dz * dz;
+                if (dSq > 1e-8 && dSq < minR * minR) {
+                  const d = Math.sqrt(dSq);
+                  const push = ((minR - d) / d) * 0.48;
+                  pos[i3] += dx * push;
+                  pos[i3 + 1] += Math.max(0, dy * push) + (minR - d) * 0.35;
+                  pos[i3 + 2] += dz * push;
                 }
               }
             }
           }
         }
 
-        // Analytic pelvis/thigh/torso capsule push-out + floor collision with tangential friction
-        for (let i = 1; i < n; i++) {
-          if (pinEnd && i === n - 1) continue;
-          const idx = i * 3;
+        // 2d. 3-Part Analytic Colliders (Elliptical Pelvis + Left/Right Tapered Legs) + Floor + MaxY Clamp
+        if (!isLocalSevered) {
+          for (let i = 1; i < n; i++) {
+            if (pinEnd && i === n - 1) continue;
+            const idx = i * 3;
 
-          for (let c = 0; c < this.pelvisCapsules.length; c++) {
-            pushPointOutOfCapsule(pos, idx, opts.radius, this.pelvisCapsules[c], outN.x, outN.z);
-          }
-          if (opts.useTorsoCapsule && this.torsoCapsule) {
-            pushPointOutOfCapsule(pos, idx, opts.radius, this.torsoCapsule, outN.x, outN.z);
-          }
+            // Clamp below waist cut rim so NO red tube ever pokes upward above the stump cap
+            if (opts.clampMaxY !== undefined && pos[idx + 1] > opts.clampMaxY) {
+              pos[idx + 1] = opts.clampMaxY;
+            }
 
-          if (pos[idx + 1] < floorLimit) {
-            pos[idx + 1] = floorLimit;
-            // Tangential floor friction so coils settle cleanly without skating
-            prev[idx] = prev[idx] + (pos[idx] - prev[idx]) * 0.78;
-            prev[idx + 2] = prev[idx + 2] + (pos[idx + 2] - prev[idx + 2]) * 0.78;
-            if (prev[idx + 1] > floorLimit) {
-              prev[idx + 1] = floorLimit;
+            // 1) Elliptical pelvis/hip shell
+            pushPointOutOfPelvisEllipsoid(
+              pos,
+              prev,
+              idx,
+              effectiveColliderMargin,
+              this.pelvisShell,
+              outN.x,
+              outN.z
+            );
+
+            // 2 & 3) Left & right leg capsules (thigh -> shin)
+            for (let c = 0; c < this.legCapsules.length; c++) {
+              pushPointOutOfCapsule(
+                pos,
+                prev,
+                idx,
+                effectiveColliderMargin,
+                this.legCapsules[c],
+                outN.x,
+                outN.z
+              );
+            }
+
+            // Optional upper torso capsule (for non-severing abdominal slash / stab omentum)
+            if (opts.useTorsoCapsule && this.torsoCapsule) {
+              pushPointOutOfCapsule(
+                pos,
+                prev,
+                idx,
+                effectiveColliderMargin,
+                this.torsoCapsule,
+                outN.x,
+                outN.z
+              );
+            }
+
+            // Floor plane collision with tangential friction
+            if (pos[idx + 1] < floorLimit) {
+              pos[idx + 1] = floorLimit;
+              prev[idx] = prev[idx] + (pos[idx] - prev[idx]) * 0.78;
+              prev[idx + 2] = prev[idx + 2] + (pos[idx + 2] - prev[idx + 2]) * 0.78;
+              if (prev[idx + 1] > floorLimit) {
+                prev[idx + 1] = floorLimit;
+              }
             }
           }
         }
 
-        // Re-lock pinned anchors cleanly
+        // 2e. Re-lock pinned anchors cleanly
         pos[0] = opts.startAnchor.x;
         pos[1] = opts.startAnchor.y;
         pos[2] = opts.startAnchor.z;
@@ -2226,7 +2910,7 @@ export class VisceralPhysicsEngine {
       frames.set(pos, step * n * 3);
     }
 
-    // Build pre-allocated pathScratch & ONE updatable tube mesh
+    // Build pre-allocated pathScratch & ONE updatable tube mesh with deterministic haustra bulges
     const pathScratch: Vector3[] = [];
     for (let i = 0; i < n; i++) {
       pathScratch.push(new Vector3(frames[i * 3], frames[i * 3 + 1], frames[i * 3 + 2]));
@@ -2235,8 +2919,12 @@ export class VisceralPhysicsEngine {
     const baseRadius = opts.radius;
     const radiusFn = opts.haustraRidges
       ? (index: number, _dist: number): number => {
-          const tipTaper = index === 0 || index === n - 1 ? 0.76 : 1.0;
-          return baseRadius * tipTaper * (0.88 + 0.16 * Math.sin(index * 2.15 + opts.seed));
+          const tipTaper = index === 0 ? 0.82 : index === n - 1 ? 0.70 : 1.0;
+          const haustra =
+            0.86 +
+            0.18 * Math.sin(index * 1.95 + opts.seed) +
+            0.05 * Math.cos(index * 3.9 + opts.seed * 1.3);
+          return baseRadius * tipTaper * haustra;
         }
       : (index: number, _dist: number): number => {
           const taper = pinEnd
@@ -2252,7 +2940,7 @@ export class VisceralPhysicsEngine {
         path: pathScratch,
         radius: baseRadius,
         radiusFunction: radiusFn,
-        tessellation: 8,
+        tessellation: 9,
         cap: Mesh.CAP_ALL,
         updatable: true,
       },
@@ -2262,7 +2950,20 @@ export class VisceralPhysicsEngine {
     mesh.isPickable = false;
     mesh.isVisible = false;
     mesh.alwaysSelectAsActiveMesh = true;
-    mesh.parent = this.worldRoot;
+    mesh.parent = opts.parentNode ?? this.worldRoot;
+
+    // Optional thin pale-yellow bloody mesentery tissue ribbon tucked between bowel folds
+    let mesenteryRibbon: BakedMesenteryRibbon | null = null;
+    if (opts.addMesenteryRibbon && n >= 6) {
+      mesenteryRibbon = this.buildMesenteryRibbon(
+        frames,
+        n,
+        opts.mesenteryAnchorCenter ?? opts.startAnchor,
+        baseRadius,
+        opts.parentNode ?? this.worldRoot,
+        opts.seed
+      );
+    }
 
     const chain: BakedVerletChain = {
       id,
@@ -2279,8 +2980,10 @@ export class VisceralPhysicsEngine {
         radiusFunction: radiusFn,
         instance: mesh,
       },
+      mesenteryRibbon,
       anchorWorldY: opts.startAnchor.y,
       isAbdominalEvisceration: opts.isAbdominalEvisceration,
+      parentedToSeveredNode: isLocalSevered,
       lastAppliedU: -1,
       disposed: false,
     };
@@ -2293,6 +2996,103 @@ export class VisceralPhysicsEngine {
     return chain;
   }
 
+  /**
+   * Builds a pre-baked thin pale-yellow bloody mesentery tissue ribbon tucked smoothly along
+   * the inner curvature of a hanging bowel loop (shared cached `matOmentum`, ZERO per-frame allocs).
+   */
+  private buildMesenteryRibbon(
+    chainFrames: Float32Array,
+    chainNodeCount: number,
+    rootCenter: Vector3,
+    tubeRadius: number,
+    parent: TransformNode,
+    seed: number
+  ): BakedMesenteryRibbon {
+    // Use upper 70% of the bowel chain so mesentery tucks cleanly into hanging folds without clipping floor
+    const mn = Math.max(5, Math.min(chainNodeCount - 2, Math.floor(chainNodeCount * 0.72)));
+    const totalFloats = (BAKE_STEPS + 1) * mn * 3;
+    const framesLeft = new Float32Array(totalFloats);
+    const framesRight = new Float32Array(totalFloats);
+
+    for (let step = 0; step <= BAKE_STEPS; step++) {
+      const srcBase = step * chainNodeCount * 3;
+      const dstBase = step * mn * 3;
+
+      for (let i = 0; i < mn; i++) {
+        const si = srcBase + i * 3;
+        const di = dstBase + i * 3;
+        const px = chainFrames[si];
+        const py = chainFrames[si + 1];
+        const pz = chainFrames[si + 2];
+
+        // Pull inner mesentery margin slightly toward the mesenteric root & gently ruffled
+        const frac = i / Math.max(1, mn - 1);
+        const stripWidth = tubeRadius * (1.55 - frac * 0.75) * (0.82 + 0.25 * Math.sin(i * 1.4 + seed));
+        let tx = rootCenter.x - px;
+        let ty = (rootCenter.y - py) * 0.32;
+        let tz = rootCenter.z - pz;
+        const tLen = Math.hypot(tx, ty, tz);
+        if (tLen > 1e-5) {
+          tx /= tLen;
+          ty /= tLen;
+          tz /= tLen;
+        } else {
+          tx = 0;
+          ty = 0.2;
+          tz = -1;
+        }
+
+        // Left edge tucked into bowel wall, right edge extending softly into the mesenteric fold
+        framesLeft[di] = px + tx * (tubeRadius * 0.45);
+        framesLeft[di + 1] = py + ty * (tubeRadius * 0.45);
+        framesLeft[di + 2] = pz + tz * (tubeRadius * 0.45);
+
+        framesRight[di] = px + tx * (tubeRadius * 0.45 + stripWidth);
+        framesRight[di + 1] = py + ty * (tubeRadius * 0.45 + stripWidth);
+        framesRight[di + 2] = pz + tz * (tubeRadius * 0.45 + stripWidth);
+      }
+    }
+
+    const leftScratch: Vector3[] = [];
+    const rightScratch: Vector3[] = [];
+    for (let i = 0; i < mn; i++) {
+      leftScratch.push(new Vector3(framesLeft[i * 3], framesLeft[i * 3 + 1], framesLeft[i * 3 + 2]));
+      rightScratch.push(new Vector3(framesRight[i * 3], framesRight[i * 3 + 1], framesRight[i * 3 + 2]));
+    }
+    const pathArrayScratch: [Vector3[], Vector3[]] = [leftScratch, rightScratch];
+
+    const mesh = MeshBuilder.CreateRibbon(
+      `visceral_mesentery_${++this.uidCounter}`,
+      {
+        pathArray: pathArrayScratch,
+        sideOrientation: Mesh.DOUBLESIDE,
+        updatable: true,
+      },
+      this.scene
+    );
+    mesh.material = this.mats.matOmentum;
+    mesh.isPickable = false;
+    mesh.isVisible = false;
+    mesh.alwaysSelectAsActiveMesh = true;
+    mesh.parent = parent;
+
+    return {
+      nodeCount: mn,
+      framesLeft,
+      framesRight,
+      leftScratch,
+      rightScratch,
+      pathArrayScratch,
+      mesh,
+      ribbonUpdateOpts: {
+        pathArray: pathArrayScratch,
+        instance: mesh,
+      },
+      lastAppliedU: -1,
+      disposed: false,
+    };
+  }
+
   private bakeRigidBody(opts: {
     mesh: Mesh;
     startPos: Vector3;
@@ -2301,11 +3101,14 @@ export class VisceralPhysicsEngine {
     radius: number;
     stainRadius: number;
     usePelvisPushOut: boolean;
+    createSkidTrail?: boolean;
   }): BakedRigidBody {
     this.enforceRigidBudget(1);
 
     const posFrames = new Float32Array((BAKE_STEPS + 1) * 3);
     const quatFrames = new Float32Array((BAKE_STEPS + 1) * 4);
+    const scale = this.getHeightScale();
+    const effectiveColliderMargin = COLLIDER_CLEARANCE_MARGIN * scale * 0.65 + opts.radius;
 
     let px = opts.startPos.x;
     let py = opts.startPos.y;
@@ -2329,37 +3132,68 @@ export class VisceralPhysicsEngine {
     quatFrames[2] = qz;
     quatFrames[3] = qw;
 
-    let impactProgress = 1.01; // > 1 means never hit floor
+    let impactProgress = 1.01;
     let floorImpactX = px;
     let floorImpactZ = pz;
     let hitFloor = false;
+    let skidEndStep = 0;
+    const skidPts: Vector3[] = [];
 
-    const floorLimit = this.floorY + opts.radius;
+    const floorLimit = this.floorY + opts.radius * 0.72;
     const tmpPos = new Float32Array(3);
 
     for (let step = 1; step <= BAKE_STEPS; step++) {
       vy += GRAVITY_Y * BAKE_DT;
-      vx *= 0.992;
-      vz *= 0.992;
+      vx *= 0.994;
+      vz *= 0.994;
 
       px += vx * BAKE_DT;
       py += vy * BAKE_DT;
       pz += vz * BAKE_DT;
 
-      // Pelvis/thigh push-out so falling organs glance off legs naturally
+      // 3-Part Pelvis/Leg push-out so falling organs glance smoothly off legs without clipping
       if (opts.usePelvisPushOut && step < 48) {
         tmpPos[0] = px;
         tmpPos[1] = py;
         tmpPos[2] = pz;
-        for (let c = 0; c < this.pelvisCapsules.length; c++) {
-          if (pushPointOutOfCapsule(tmpPos, 0, opts.radius, this.pelvisCapsules[c], vx, vz)) {
+        if (
+          pushPointOutOfPelvisEllipsoid(
+            tmpPos,
+            null,
+            0,
+            effectiveColliderMargin,
+            this.pelvisShell,
+            vx,
+            vz
+          )
+        ) {
+          const dx = tmpPos[0] - px;
+          const dz = tmpPos[2] - pz;
+          px = tmpPos[0];
+          py = tmpPos[1];
+          pz = tmpPos[2];
+          vx += dx * 6.5;
+          vz += dz * 6.5;
+        }
+        for (let c = 0; c < this.legCapsules.length; c++) {
+          if (
+            pushPointOutOfCapsule(
+              tmpPos,
+              null,
+              0,
+              effectiveColliderMargin,
+              this.legCapsules[c],
+              vx,
+              vz
+            )
+          ) {
             const dx = tmpPos[0] - px;
             const dz = tmpPos[2] - pz;
             px = tmpPos[0];
             py = tmpPos[1];
             pz = tmpPos[2];
-            vx += dx * 8.0;
-            vz += dz * 8.0;
+            vx += dx * 6.5;
+            vz += dz * 6.5;
           }
         }
       }
@@ -2380,7 +3214,7 @@ export class VisceralPhysicsEngine {
       qz /= qLen;
       qw /= qLen;
 
-      // Floor collision with restitution ~0.18 + tangential friction
+      // Floor collision with wet organ sliding friction (allows tangential skidding at high swing force!)
       if (py < floorLimit) {
         py = floorLimit;
         if (!hitFloor) {
@@ -2388,16 +3222,31 @@ export class VisceralPhysicsEngine {
           impactProgress = step / BAKE_STEPS;
           floorImpactX = px;
           floorImpactZ = pz;
+          skidEndStep = step;
+          if (opts.createSkidTrail) {
+            skidPts.push(new Vector3(px, this.floorY, pz));
+          }
         }
         if (vy < 0) {
           vy = -vy * RIGID_RESTITUTION;
-          if (Math.abs(vy) < 0.16) vy = 0;
+          if (Math.abs(vy) < 0.14) vy = 0;
         }
-        vx *= 0.60;
-        vz *= 0.60;
-        wx *= 0.52;
-        wy *= 0.52;
-        wz *= 0.52;
+        // Wet floor drag lets high-force launches skid further along floorY leaving a dark blood smear
+        const slideDrag = opts.createSkidTrail ? 0.86 : 0.62;
+        vx *= slideDrag;
+        vz *= slideDrag;
+        wx *= 0.62;
+        wy *= 0.62;
+        wz *= 0.62;
+
+        if (opts.createSkidTrail && skidPts.length > 0) {
+          const lastPt = skidPts[skidPts.length - 1];
+          const moved = Math.hypot(px - lastPt.x, pz - lastPt.z);
+          if (moved >= 0.014 * scale) {
+            skidPts.push(new Vector3(px, this.floorY, pz));
+            skidEndStep = step;
+          }
+        }
       }
 
       const pIdx = step * 3;
@@ -2417,11 +3266,22 @@ export class VisceralPhysicsEngine {
     opts.mesh.position.copyFrom(opts.startPos);
     opts.mesh.isPickable = false;
     opts.mesh.isVisible = false;
+    opts.mesh.setEnabled(false);
 
     let floorStain: Mesh | null = null;
     if (hitFloor) {
       this.scratchWorldVec.set(floorImpactX, this.floorY, floorImpactZ);
       floorStain = this.createFloorStainMesh(this.scratchWorldVec, opts.stainRadius);
+    }
+
+    let skidTrail: BakedSkidTrail | null = null;
+    if (opts.createSkidTrail && hitFloor && skidPts.length >= 2) {
+      skidTrail = this.buildOrganSkidTrail(
+        skidPts,
+        opts.radius,
+        impactProgress,
+        Math.max(impactProgress + 0.02, skidEndStep / BAKE_STEPS)
+      );
     }
 
     const body: BakedRigidBody = {
@@ -2431,6 +3291,7 @@ export class VisceralPhysicsEngine {
       quatFrames,
       impactProgress,
       floorStain,
+      skidTrail,
       lastAppliedU: -1,
       disposed: false,
     };
@@ -2438,25 +3299,101 @@ export class VisceralPhysicsEngine {
     return body;
   }
 
-  private bakeArterialSprayArc(origin: Vector3, launchVel: Vector3): BakedArterialArc {
+  /**
+   * Builds a glossy dark-crimson floor blood skid trail ribbon tracing a skidding organ's exact path
+   * along `floorY`, progressively revealed via `subMeshes[0].indexCount` synchronized to Slow-Mo `u`.
+   */
+  private buildOrganSkidTrail(
+    pts: readonly Vector3[],
+    organRadius: number,
+    startU: number,
+    endU: number
+  ): BakedSkidTrail | null {
+    const n = pts.length;
+    if (n < 2) return null;
+
+    const staggerIdx = ++this.stainStaggerCounter;
+    const yFloor = this.floorY + 0.0034 + (staggerIdx % 20) * 0.00018;
+    const leftPath: Vector3[] = [];
+    const rightPath: Vector3[] = [];
+
+    for (let i = 0; i < n; i++) {
+      const u = i / (n - 1);
+      const prevPt = pts[Math.max(0, i - 1)];
+      const nextPt = pts[Math.min(n - 1, i + 1)];
+      let dx = nextPt.x - prevPt.x;
+      let dz = nextPt.z - prevPt.z;
+      const len = Math.hypot(dx, dz) || 1;
+      dx /= len;
+      dz /= len;
+
+      // Perpendicular horizontal side vector
+      const sx = -dz;
+      const sz = dx;
+      // Wider smear at initial impact -> gently tapering along skid path
+      const halfW = organRadius * (1.28 - 0.46 * u) * (0.90 + 0.14 * Math.sin(u * 9.0 + staggerIdx));
+      leftPath.push(new Vector3(pts[i].x + sx * halfW, yFloor, pts[i].z + sz * halfW));
+      rightPath.push(new Vector3(pts[i].x - sx * halfW, yFloor, pts[i].z - sz * halfW));
+    }
+
+    const mesh = MeshBuilder.CreateRibbon(
+      `visceral_skid_trail_${++this.uidCounter}`,
+      {
+        pathArray: [leftPath, rightPath],
+        sideOrientation: Mesh.DOUBLESIDE,
+      },
+      this.scene
+    );
+    const segmentCount = n - 1;
+    const indicesPerSeg = interleaveDoubleSideRibbonIndices(mesh, segmentCount);
+    mesh.material = this.mats.matSkidTrail;
+    mesh.isPickable = false;
+    mesh.isVisible = false;
+    mesh.metadata = { isBloodVisual: true, isVisceralSkidTrail: true };
+    mesh.parent = this.worldRoot;
+    if (mesh.subMeshes.length > 0) {
+      mesh.subMeshes[0].indexCount = 0;
+    }
+
+    return {
+      mesh,
+      segmentCount,
+      indicesPerSeg,
+      startU,
+      endU,
+      disposed: false,
+    };
+  }
+
+  /**
+   * Pre-bakes a lightweight pulsatile arterial spurt parabolic arc synced to tachycardic pulse cadence
+   * and decaying in reach as arterial blood pressure drops across the Slow-Mo timeline.
+   */
+  private bakeArterialSprayArc(
+    origin: Vector3,
+    launchVel: Vector3,
+    baseRadius = 0.0044
+  ): BakedArterialArc {
     const n = ARTERIAL_ARC_NODES;
     const frames = new Float32Array((BAKE_STEPS + 1) * n * 3);
 
     for (let step = 0; step <= BAKE_STEPS; step++) {
       const u = step / BAKE_STEPS;
-      // Arc grows outward over u in [0..0.38] and drops slightly as arterial pressure falls
-      const headTime = clamp(u * 0.42, 0.015, 0.34);
-      const pressureDrop = 1 - clamp((u - 0.35) / 0.65, 0, 0.65);
+      // Systolic pulse surges (~2.5 beats across 1.4s bake window) multiplied by pressure decay
+      const systolicPulse = 0.56 + 0.44 * Math.pow(Math.max(0, Math.sin(u * Math.PI * 5.0)), 2);
+      const pressureDecay = Math.exp(-u * 1.15);
+      const reachMult = systolicPulse * pressureDecay;
+      const headTime = clamp(u * 0.46, 0.015, 0.36);
       const base = step * n * 3;
 
       for (let i = 0; i < n; i++) {
         const segT = (i / (n - 1)) * headTime;
-        const x = origin.x + launchVel.x * pressureDrop * segT;
+        const x = origin.x + launchVel.x * reachMult * segT;
         const y = Math.max(
-          this.floorY + 0.008,
-          origin.y + launchVel.y * pressureDrop * segT + 0.5 * GRAVITY_Y * segT * segT
+          this.floorY + 0.006,
+          origin.y + launchVel.y * reachMult * segT + 0.5 * GRAVITY_Y * segT * segT
         );
-        const z = origin.z + launchVel.z * pressureDrop * segT;
+        const z = origin.z + launchVel.z * reachMult * segT;
         frames[base + i * 3] = x;
         frames[base + i * 3 + 1] = y;
         frames[base + i * 3 + 2] = z;
@@ -2472,7 +3409,7 @@ export class VisceralPhysicsEngine {
       `visceral_arterial_arc_${++this.uidCounter}`,
       {
         path: pathScratch,
-        radius: 0.0045,
+        radius: baseRadius,
         tessellation: 6,
         cap: Mesh.CAP_ALL,
         updatable: true,
@@ -2487,12 +3424,13 @@ export class VisceralPhysicsEngine {
 
     return {
       nodeCount: n,
+      baseRadius,
       frames,
       pathScratch,
       mesh,
       tubeUpdateOpts: {
         path: pathScratch,
-        radius: 0.0045,
+        radius: baseRadius,
         instance: mesh,
       },
       lastAppliedU: -1,
@@ -2501,48 +3439,141 @@ export class VisceralPhysicsEngine {
   }
 
   // ==========================================================================
-  // Procedural Organic Geometry Builders (Zero External Assets, Cached Mats)
+  // Sculpted Recognizable Procedural Organs (Scaled to Waist/Foot — NO Jellybeans!)
   // ==========================================================================
 
-  private createVisceralOrganMesh(kind: 'stomach' | 'liver' | 'spleen', scale: number): Mesh {
+  private createVisceralOrganMesh(
+    kind: 'stomach' | 'liver' | 'spleen',
+    scale: number,
+    sliced = false
+  ): Mesh {
     const id = `visceral_organ_${kind}_${++this.uidCounter}`;
+
     if (kind === 'liver') {
-      // Wedged bilobed hepatic ellipsoid
-      const m = MeshBuilder.CreateSphere(id, { diameter: 0.082 * scale, segments: 10 }, this.scene);
-      m.scaling.set(1.38, 0.72, 0.88);
-      m.bakeCurrentTransformIntoVertices();
-      m.material = this.mats.matVisceralOrgan;
+      // Sculpted asymmetric 2-lobed triangular wedge (thick rounded right lobe tapering to pointed left lobe
+      // + falciform ligament groove + concave visceral underside + flat fresh-cut crimson face when sliced)
+      const m = MeshBuilder.CreateSphere(id, { diameter: 0.10 * scale, segments: 14 }, this.scene);
+      const pos = m.getVerticesData(VertexBuffer.PositionKind);
+      if (pos) {
+        const r = 0.05 * scale;
+        for (let i = 0; i < pos.length; i += 3) {
+          const nx = pos[i] / r; // -1 (left lobe tip) .. +1 (thick right lobe)
+          const ny = pos[i + 1] / r;
+          const nz = pos[i + 2] / r;
+
+          // Asymmetric triangular wedge profile: thick on anatomical right (+X), flat & pointed on left (-X)
+          const lobeFactor = clamp((nx + 1.0) * 0.5, 0, 1); // 0 = left tip, 1 = right dome
+          const x = nx * 0.086 * scale; // ~17.2 cm total width (proportional to waist/foot size)
+          let y = ny * (0.014 + 0.044 * Math.pow(lobeFactor, 0.72)) * scale;
+          let z = nz * (0.022 + 0.036 * Math.pow(lobeFactor, 0.65)) * scale;
+
+          // Falciform ligament fissure groove separating right & left lobes around nx ≈ -0.18
+          const grooveDist = Math.abs(nx + 0.18);
+          if (grooveDist < 0.18 && (ny > -0.15 || nz > 0)) {
+            const gDepth = (1 - grooveDist / 0.18) * 0.0085 * scale;
+            y -= gDepth * Math.max(0, ny + 0.25);
+            z -= gDepth * Math.max(0, nz + 0.20);
+          }
+
+          // Concave visceral inferior surface + sharper anterior margin
+          if (ny < 0) {
+            y += Math.pow(1 - Math.abs(nx * 0.7), 1.4) * 0.011 * scale * Math.abs(ny);
+          }
+          if (nz > 0.35 && ny < 0.25) {
+            y *= 0.84;
+          }
+
+          // When sliced on mid-waist cut, flatten superior cut face cleanly
+          if (sliced && y > 0.014 * scale) {
+            y = 0.014 * scale;
+          }
+
+          pos[i] = x;
+          pos[i + 1] = y;
+          pos[i + 2] = z;
+        }
+        m.updateVerticesData(VertexBuffer.PositionKind, pos);
+        m.createNormals(false);
+        m.refreshBoundingInfo();
+      }
+      m.material = this.mats.matLiver;
+
+      if (sliced) {
+        const cutFace = MeshBuilder.CreateDisc(
+          `${id}_cut_face`,
+          { radius: 0.056 * scale, tessellation: 16 },
+          this.scene
+        );
+        cutFace.rotation.x = Math.PI / 2;
+        cutFace.scaling.set(1.18, 0.68, 1.0);
+        cutFace.position.set(0.012 * scale, 0.0148 * scale, 0);
+        cutFace.material = this.mats.matLiverCutFace;
+        cutFace.isPickable = false;
+        cutFace.parent = m;
+      }
       return m;
     }
+
     if (kind === 'stomach') {
-      // Curved J-shaped gastric pouch tube
-      const pts = [
-        new Vector3(-0.022 * scale, 0.026 * scale, 0),
-        new Vector3(-0.032 * scale, 0.002 * scale, 0.008 * scale),
-        new Vector3(-0.008 * scale, -0.024 * scale, 0.010 * scale),
-        new Vector3(0.026 * scale, -0.018 * scale, 0.002 * scale),
-        new Vector3(0.036 * scale, -0.004 * scale, -0.004 * scale),
+      // Unmistakable J-shaped curved gastric pouch (`CreateTube` with bulbous fundus, wide body, narrow pylorus)
+      const pts: Vector3[] = [
+        new Vector3(-0.018 * scale, 0.052 * scale, -0.004 * scale), // cardia inlet
+        new Vector3(-0.042 * scale, 0.046 * scale, 0.004 * scale), // superior fundus dome
+        new Vector3(-0.052 * scale, 0.022 * scale, 0.010 * scale), // upper greater curvature
+        new Vector3(-0.048 * scale, -0.008 * scale, 0.012 * scale), // mid greater curvature
+        new Vector3(-0.032 * scale, -0.034 * scale, 0.010 * scale), // lower body bend
+        new Vector3(-0.006 * scale, -0.046 * scale, 0.006 * scale), // J bottom curve
+        new Vector3(0.022 * scale, -0.040 * scale, 0.002 * scale), // pyloric antrum
+        new Vector3(0.042 * scale, -0.024 * scale, -0.003 * scale), // pyloric canal ascending
+        new Vector3(0.054 * scale, -0.008 * scale, -0.006 * scale), // duodenum cuff
       ];
-      const radii = [0.016, 0.026, 0.024, 0.018, 0.011];
+      const radii = [0.013, 0.030, 0.037, 0.036, 0.032, 0.026, 0.020, 0.014, 0.010];
       const m = MeshBuilder.CreateTube(
         id,
         {
           path: pts,
-          radius: 0.02 * scale,
+          radius: 0.024 * scale,
           radiusFunction: (idx: number) => radii[Math.min(idx, radii.length - 1)] * scale,
-          tessellation: 10,
+          tessellation: 12,
           cap: Mesh.CAP_ALL,
         },
         this.scene
       );
-      m.material = this.mats.matVisceralOrgan;
+      m.material = this.mats.matStomach;
       return m;
     }
-    // Spleen: compact oval bean
-    const m = MeshBuilder.CreateSphere(id, { diameter: 0.056 * scale, segments: 9 }, this.scene);
-    m.scaling.set(0.78, 1.22, 0.66);
-    m.bakeCurrentTransformIntoVertices();
-    m.material = this.mats.matVisceralOrgan;
+
+    // Spleen: curved crescent/bean with convex diaphragmatic back & concave medial hilum indentation
+    const m = MeshBuilder.CreateSphere(id, { diameter: 0.088 * scale, segments: 12 }, this.scene);
+    const pos = m.getVerticesData(VertexBuffer.PositionKind);
+    if (pos) {
+      const r = 0.044 * scale;
+      for (let i = 0; i < pos.length; i += 3) {
+        const nx = pos[i] / r;
+        const ny = pos[i + 1] / r;
+        const nz = pos[i + 2] / r;
+
+        // Crescent curve along Y-axis with concave medial hilum dimple on -X side
+        const bend = -(ny * ny) * 0.018 * scale;
+        let x = nx * 0.022 * scale + bend;
+        const y = ny * 0.052 * scale; // ~10.4 cm length
+        const z = nz * 0.032 * scale * (1 - 0.22 * ny * ny);
+
+        // Concave medial hilum indentation (anatomical bean shape)
+        if (nx < 0) {
+          const hilumFactor = Math.max(0, 1 - ny * ny * 1.4 - nz * nz * 1.2);
+          x += hilumFactor * 0.012 * scale;
+        }
+
+        pos[i] = x;
+        pos[i + 1] = y;
+        pos[i + 2] = z;
+      }
+      m.updateVerticesData(VertexBuffer.PositionKind, pos);
+      m.createNormals(false);
+      m.refreshBoundingInfo();
+    }
+    m.material = this.mats.matSpleen;
     return m;
   }
 
@@ -2792,6 +3823,13 @@ export class VisceralPhysicsEngine {
   private disposeVerletChain(chain: BakedVerletChain): void {
     if (chain.disposed) return;
     chain.disposed = true;
+    if (chain.mesenteryRibbon && !chain.mesenteryRibbon.disposed) {
+      chain.mesenteryRibbon.disposed = true;
+      if (!chain.mesenteryRibbon.mesh.isDisposed()) {
+        chain.mesenteryRibbon.mesh.material = null;
+        chain.mesenteryRibbon.mesh.dispose(false, false);
+      }
+    }
     if (!chain.mesh.isDisposed()) {
       chain.mesh.material = null;
       chain.mesh.dispose(false, false);
@@ -2802,12 +3840,25 @@ export class VisceralPhysicsEngine {
     if (body.disposed) return;
     body.disposed = true;
     if (!body.mesh.isDisposed()) {
+      const children = body.mesh.getChildMeshes(false);
+      for (let i = 0; i < children.length; i++) {
+        if (!children[i].isDisposed()) {
+          children[i].material = null;
+        }
+      }
       body.mesh.material = null;
       body.mesh.dispose(false, false);
     }
     if (body.floorStain && !body.floorStain.isDisposed()) {
       body.floorStain.material = null;
       body.floorStain.dispose(false, false);
+    }
+    if (body.skidTrail && !body.skidTrail.disposed) {
+      body.skidTrail.disposed = true;
+      if (!body.skidTrail.mesh.isDisposed()) {
+        body.skidTrail.mesh.material = null;
+        body.skidTrail.mesh.dispose(false, false);
+      }
     }
   }
 
@@ -2851,7 +3902,7 @@ export class VisceralPhysicsEngine {
     group.staticProps.length = 0;
   }
 
-  /** Completely disposes all spawned visceral meshes & floor stains and restores organPhysics abdominal organs. */
+  /** Completely disposes all spawned visceral meshes, mesentery ribbons, skid trails & floor stains and restores organPhysics abdominal organs. */
   public reset(): void {
     if (this.disposed) return;
 
@@ -2878,6 +3929,10 @@ export class VisceralPhysicsEngine {
     this.disposed = true;
 
     this.mats.matIntestine.dispose(false, false);
+    this.mats.matLiver.dispose(false, false);
+    this.mats.matLiverCutFace.dispose(false, false);
+    this.mats.matStomach.dispose(false, false);
+    this.mats.matSpleen.dispose(false, false);
     this.mats.matVisceralOrgan.dispose(false, false);
     this.mats.matOmentum.dispose(false, false);
     this.mats.matBoneCartilage.dispose(false, false);
@@ -2885,6 +3940,7 @@ export class VisceralPhysicsEngine {
     this.mats.matLungLobe.dispose(false, false);
     this.mats.matBrainTissue.dispose(false, false);
     this.mats.matArterialArc.dispose(false, false);
+    this.mats.matSkidTrail.dispose(false, false);
     this.mats.matFallbackStain.dispose(false, false);
     for (let i = 0; i < this.mats.textures.length; i++) {
       this.mats.textures[i].dispose();
