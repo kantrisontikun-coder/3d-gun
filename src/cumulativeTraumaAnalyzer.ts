@@ -65,6 +65,8 @@ export interface CumulativeTraumaOptions {
   readonly totalBloodLossMl?: number;
   /** Elapsed time window in minutes used when estimating bleeding from rates (default 1.5 min). */
   readonly elapsedMinutes?: number;
+  /** Optional deduplicated Thai forensic findings appended by auxiliary engines (e.g. VisceralPhysicsEngine). */
+  readonly additionalFindingsTh?: readonly string[];
 }
 
 export interface VitalsEstimate {
@@ -1290,6 +1292,16 @@ export function analyzeCumulativeTrauma(
   }
   if (wounds.length >= 3) {
     contributingFactorsTh.push(`ผลสะสมจากบาดแผลหลายตำแหน่งพร้อมกัน (${wounds.length} บาดแผล) เร่งภาวะช็อกเร็วขึ้น`);
+  }
+  if (options?.additionalFindingsTh && options.additionalFindingsTh.length > 0) {
+    const existing = new Set(contributingFactorsTh);
+    for (let i = 0; i < options.additionalFindingsTh.length; i++) {
+      const finding = options.additionalFindingsTh[i].trim();
+      if (finding.length > 0 && !existing.has(finding)) {
+        existing.add(finding);
+        contributingFactorsTh.push(finding);
+      }
+    }
   }
 
   // Determine lethality tier, incapacitation time, survival window, and survival probability
