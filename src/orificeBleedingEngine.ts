@@ -27,6 +27,7 @@ import type {
   SlowMoSpeed,
   VitalsSnapshot,
 } from './types';
+import { applyWetSurfaceOptics, getSharedBloodMaterials } from './bloodMaterialFactory';
 
 // ============================================================================
 // Public Types & Clinical Metadata
@@ -295,66 +296,6 @@ function interleaveDoubleSideIndices(mesh: Mesh, segmentCount: number): number {
 }
 
 /**
- * Cached 64x128 pure-white feathered ribbon alpha mask (<= 256x256).
- * Pure-white RGB guarantees PBR albedoColor tinting never double-darkens blood.
- */
-function createFacialStreakMaskTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture(
-    'tex_orifice_streak_mask',
-    { width: 64, height: 128 },
-    scene,
-    true
-  );
-  tex.hasAlpha = true;
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.clearRect(0, 0, 64, 128);
-
-  const gradX = ctx.createLinearGradient(0, 0, 64, 0);
-  gradX.addColorStop(0.0, 'rgba(255, 255, 255, 0.0)');
-  gradX.addColorStop(0.18, 'rgba(255, 255, 255, 0.86)');
-  gradX.addColorStop(0.38, 'rgba(255, 255, 255, 1.0)');
-  gradX.addColorStop(0.62, 'rgba(255, 255, 255, 1.0)');
-  gradX.addColorStop(0.82, 'rgba(255, 255, 255, 0.86)');
-  gradX.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-  ctx.fillStyle = gradX;
-  ctx.fillRect(0, 0, 64, 128);
-
-  ctx.globalCompositeOperation = 'destination-in';
-  const gradY = ctx.createLinearGradient(0, 0, 0, 128);
-  gradY.addColorStop(0.0, 'rgba(255, 255, 255, 0.65)');
-  gradY.addColorStop(0.05, 'rgba(255, 255, 255, 1.0)');
-  gradY.addColorStop(0.94, 'rgba(255, 255, 255, 1.0)');
-  gradY.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-  ctx.fillStyle = gradY;
-  ctx.fillRect(0, 0, 64, 128);
-  ctx.globalCompositeOperation = 'source-over';
-
-  tex.update();
-  return tex;
-}
-
-/** Cached 64x64 soft-edged orifice meniscus/well alpha mask (<= 256x256) */
-function createOrificePoolTexture(scene: Scene): DynamicTexture {
-  const tex = new DynamicTexture('tex_orifice_pool_mask', { width: 64, height: 64 }, scene, true);
-  tex.hasAlpha = true;
-  const ctx = tex.getContext() as unknown as CanvasRenderingContext2D;
-  ctx.clearRect(0, 0, 64, 64);
-
-  const g = ctx.createRadialGradient(32, 30, 3, 32, 32, 30);
-  g.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
-  g.addColorStop(0.52, 'rgba(255, 255, 255, 0.92)');
-  g.addColorStop(0.82, 'rgba(255, 255, 255, 0.45)');
-  g.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
-  ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.arc(32, 32, 30, 0, Math.PI * 2);
-  ctx.fill();
-
-  tex.update();
-  return tex;
-}
-
-/**
  * Cached 64x64 aerated pinkish-white micro-bubble froth texture (<= 256x256)
  * used over the lips/mouth during pulmonary hemoptysis to distinguish frothy
  * oxygenated airway blood from dark venous GI hematemesis.
@@ -368,7 +309,7 @@ function createFrothyHemoptysisTexture(scene: Scene): DynamicTexture {
   const base = ctx.createRadialGradient(32, 32, 4, 32, 32, 28);
   base.addColorStop(0.0, 'rgba(245, 170, 178, 0.72)');
   base.addColorStop(0.65, 'rgba(232, 132, 142, 0.48)');
-  base.addColorStop(1.0, 'rgba(220, 110, 120, 0.0)');
+  base.addColorStop(1.0, 'rgba(118, 8, 12, 0.0)');
   ctx.fillStyle = base;
   ctx.beginPath();
   ctx.arc(32, 32, 28, 0, Math.PI * 2);
@@ -394,7 +335,7 @@ function createFrothyHemoptysisTexture(scene: Scene): DynamicTexture {
     const bg = ctx.createRadialGradient(bx - br * 0.25, by - br * 0.25, 0.4, bx, by, br);
     bg.addColorStop(0.0, 'rgba(255, 244, 246, 0.95)');
     bg.addColorStop(0.6, 'rgba(255, 210, 216, 0.72)');
-    bg.addColorStop(1.0, 'rgba(230, 120, 132, 0.0)');
+    bg.addColorStop(1.0, 'rgba(118, 8, 12, 0.0)');
     ctx.fillStyle = bg;
     ctx.beginPath();
     ctx.arc(bx, by, br, 0, Math.PI * 2);
@@ -403,49 +344,6 @@ function createFrothyHemoptysisTexture(scene: Scene): DynamicTexture {
 
   tex.update();
   return tex;
-}
-
-function makeWetBloodRibbonMaterial(
-  name: string,
-  scene: Scene,
-  maskTex: DynamicTexture,
-  albedo: Color3,
-  emissive: Color3,
-  roughness: number
-): PBRMaterial {
-  const mat = new PBRMaterial(name, scene);
-  mat.albedoTexture = maskTex;
-  mat.useAlphaFromAlbedoTexture = true;
-  mat.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-  mat.albedoColor = albedo;
-  mat.emissiveColor = emissive;
-  mat.metallic = 0.0;
-  mat.roughness = roughness;
-  mat.clearCoat.isEnabled = true;
-  mat.clearCoat.intensity = 0.92;
-  mat.clearCoat.roughness = 0.07;
-  mat.backFaceCulling = false;
-  mat.twoSidedLighting = true;
-  mat.zOffset = -4.6;
-  return mat;
-}
-
-function makeWetBloodDropletMaterial(
-  name: string,
-  scene: Scene,
-  albedo: Color3,
-  emissive: Color3,
-  roughness: number
-): PBRMaterial {
-  const mat = new PBRMaterial(name, scene);
-  mat.albedoColor = albedo;
-  mat.emissiveColor = emissive;
-  mat.metallic = 0.0;
-  mat.roughness = roughness;
-  mat.clearCoat.isEnabled = true;
-  mat.clearCoat.intensity = 0.9;
-  mat.clearCoat.roughness = 0.08;
-  return mat;
 }
 
 function addOrificeContrib(
@@ -523,12 +421,10 @@ export class OrificeBleedingEngine {
   private readonly bodyRoot: TransformNode;
   private readonly worldRoot: TransformNode;
 
-  // Cached procedural textures (created once, <= 64x128, NEVER disposed on reset)
-  private readonly streakMaskTex: DynamicTexture;
-  private readonly poolMaskTex: DynamicTexture;
+  // Cached procedural froth texture (created once, <= 64x64, NEVER disposed on reset)
   private readonly frothTex: DynamicTexture;
 
-  // Shared PBR wet-blood materials (created once, NEVER disposed on reset)
+  // Shared PBR wet-blood materials from bloodMaterialFactory (owned by scene bundle; NEVER disposed here)
   private readonly matStreakFrothy: PBRMaterial;
   private readonly matStreakArterial: PBRMaterial;
   private readonly matStreakVenousGi: PBRMaterial;
@@ -614,162 +510,42 @@ export class OrificeBleedingEngine {
     // World-space falling chin drips, frothy cough droplets, and fallen head-side blood pool
     this.worldRoot = new TransformNode('orifice_bleeding_world_root', scene);
 
-    this.streakMaskTex = createFacialStreakMaskTexture(scene);
-    this.poolMaskTex = createOrificePoolTexture(scene);
     this.frothTex = createFrothyHemoptysisTexture(scene);
+    const bloodMats = getSharedBloodMaterials(scene);
 
-    // 1. Rich aerated pulmonary hemoptysis crimson (zero emissive, mirror-wet clearcoat)
-    this.matStreakFrothy = makeWetBloodRibbonMaterial(
-      'mat_orifice_streak_frothy',
-      scene,
-      this.streakMaskTex,
-      new Color3(0.36, 0.024, 0.036),
-      Color3.Black(),
-      0.08
-    );
-    this.matStreakFrothy.clearCoat.intensity = 1.0;
-    this.matStreakFrothy.clearCoat.roughness = 0.04;
-    this.matPoolFrothy = makeWetBloodRibbonMaterial(
-      'mat_orifice_pool_frothy',
-      scene,
-      this.poolMaskTex,
-      new Color3(0.36, 0.024, 0.036),
-      Color3.Black(),
-      0.08
-    );
-    this.matPoolFrothy.clearCoat.intensity = 1.0;
-    this.matPoolFrothy.clearCoat.roughness = 0.04;
-    this.matPoolFrothy.zOffset = -4.9;
+    // Volumetric 3D mouth/nose/ear/eye trails & drips use shared opaque arterial/venous PBR presets
+    this.matStreakFrothy = bloodMats.arterialOpaqueMat;
+    this.matStreakArterial = bloodMats.arterialOpaqueMat;
+    this.matStreakVenousGi = bloodMats.venousOpaqueMat;
+    this.matStreakCoagulopathic = bloodMats.venousOpaqueMat;
 
-    // 2. Deep dark arterial cranial/maxillofacial crimson (#480406, zero emissive)
-    this.matStreakArterial = makeWetBloodRibbonMaterial(
-      'mat_orifice_streak_arterial',
-      scene,
-      this.streakMaskTex,
-      new Color3(0.28, 0.016, 0.024),
-      Color3.Black(),
-      0.08
-    );
-    this.matStreakArterial.clearCoat.intensity = 1.0;
-    this.matStreakArterial.clearCoat.roughness = 0.04;
-    this.matPoolArterial = makeWetBloodRibbonMaterial(
-      'mat_orifice_pool_arterial',
-      scene,
-      this.poolMaskTex,
-      new Color3(0.28, 0.016, 0.024),
-      Color3.Black(),
-      0.08
-    );
-    this.matPoolArterial.clearCoat.intensity = 1.0;
-    this.matPoolArterial.clearCoat.roughness = 0.04;
-    this.matPoolArterial.zOffset = -4.9;
+    // Orifice meniscus wells & fallen head-side floor pool use shared Beer-Lambert pooledAlphaMat
+    this.matPoolFrothy = bloodMats.pooledAlphaMat;
+    this.matPoolArterial = bloodMats.pooledAlphaMat;
+    this.matPoolVenousGi = bloodMats.pooledAlphaMat;
+    this.matPoolCoagulopathic = bloodMats.pooledAlphaMat;
+    this.matHeadFloorPool = bloodMats.pooledAlphaMat;
 
-    // 3. Dark viscous upper-GI hematemesis burgundy-crimson (#2e0204, zero emissive)
-    this.matStreakVenousGi = makeWetBloodRibbonMaterial(
-      'mat_orifice_streak_venous_gi',
-      scene,
-      this.streakMaskTex,
-      new Color3(0.18, 0.008, 0.015),
-      Color3.Black(),
-      0.08
-    );
-    this.matStreakVenousGi.clearCoat.intensity = 1.0;
-    this.matStreakVenousGi.clearCoat.roughness = 0.04;
-    this.matPoolVenousGi = makeWetBloodRibbonMaterial(
-      'mat_orifice_pool_venous_gi',
-      scene,
-      this.poolMaskTex,
-      new Color3(0.18, 0.008, 0.015),
-      Color3.Black(),
-      0.08
-    );
-    this.matPoolVenousGi.clearCoat.intensity = 1.0;
-    this.matPoolVenousGi.clearCoat.roughness = 0.04;
-    this.matPoolVenousGi.zOffset = -4.9;
+    // Droplet sphere materials use shared opaque arterial/venous presets
+    this.matDropFrothy = bloodMats.arterialOpaqueMat;
+    this.matDropArterial = bloodMats.arterialOpaqueMat;
+    this.matDropVenousGi = bloodMats.venousOpaqueMat;
+    this.matDropCoagulopathic = bloodMats.venousOpaqueMat;
 
-    // 4. ATLS Class IV coagulopathic dark sluggish crimson ooze (#340306, zero emissive)
-    this.matStreakCoagulopathic = makeWetBloodRibbonMaterial(
-      'mat_orifice_streak_coag',
-      scene,
-      this.streakMaskTex,
-      new Color3(0.21, 0.011, 0.018),
-      Color3.Black(),
-      0.09
-    );
-    this.matStreakCoagulopathic.clearCoat.intensity = 1.0;
-    this.matStreakCoagulopathic.clearCoat.roughness = 0.05;
-    this.matPoolCoagulopathic = makeWetBloodRibbonMaterial(
-      'mat_orifice_pool_coag',
-      scene,
-      this.poolMaskTex,
-      new Color3(0.21, 0.011, 0.018),
-      Color3.Black(),
-      0.09
-    );
-    this.matPoolCoagulopathic.clearCoat.intensity = 1.0;
-    this.matPoolCoagulopathic.clearCoat.roughness = 0.05;
-    this.matPoolCoagulopathic.zOffset = -4.9;
-
-    // 5. Frothy hemoptysis oral micro-bubble foam overlay
+    // Frothy hemoptysis oral micro-bubble foam overlay (owned by this engine)
     this.matFrothOverlay = new PBRMaterial('mat_orifice_froth_overlay', scene);
     this.matFrothOverlay.albedoTexture = this.frothTex;
     this.matFrothOverlay.useAlphaFromAlbedoTexture = true;
     this.matFrothOverlay.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matFrothOverlay.albedoColor = new Color3(0.86, 0.56, 0.60);
-    this.matFrothOverlay.emissiveColor = Color3.Black();
-    this.matFrothOverlay.metallic = 0.0;
-    this.matFrothOverlay.roughness = 0.18;
-    this.matFrothOverlay.clearCoat.isEnabled = true;
-    this.matFrothOverlay.clearCoat.intensity = 0.90;
-    this.matFrothOverlay.clearCoat.roughness = 0.08;
+    this.matFrothOverlay.albedoColor = Color3.White();
+    applyWetSurfaceOptics(this.matFrothOverlay, scene, {
+      roughness: 0.16,
+      clearCoatIntensity: 0.85,
+      clearCoatRoughness: 0.06,
+    });
     this.matFrothOverlay.backFaceCulling = false;
+    this.matFrothOverlay.forceDepthWrite = false;
     this.matFrothOverlay.zOffset = -5.4;
-
-    // 5b. Fallen head-side dark-crimson floor blood pool (zero emissive, mirror-wet clearcoat)
-    this.matHeadFloorPool = new PBRMaterial('mat_orifice_head_floor_pool', scene);
-    this.matHeadFloorPool.albedoTexture = this.poolMaskTex;
-    this.matHeadFloorPool.useAlphaFromAlbedoTexture = true;
-    this.matHeadFloorPool.transparencyMode = PBRMaterial.PBRMATERIAL_ALPHABLEND;
-    this.matHeadFloorPool.albedoColor = new Color3(0.20, 0.009, 0.015);
-    this.matHeadFloorPool.emissiveColor = Color3.Black();
-    this.matHeadFloorPool.alpha = 0.95;
-    this.matHeadFloorPool.metallic = 0.0;
-    this.matHeadFloorPool.roughness = 0.08;
-    this.matHeadFloorPool.clearCoat.isEnabled = true;
-    this.matHeadFloorPool.clearCoat.intensity = 1.0;
-    this.matHeadFloorPool.clearCoat.roughness = 0.04;
-    this.matHeadFloorPool.clearCoat.indexOfRefraction = 1.48;
-    this.matHeadFloorPool.zOffset = -1.7;
-
-    // 6. Droplet sphere materials (zero emissive, mirror-wet clearcoat)
-    this.matDropFrothy = makeWetBloodDropletMaterial(
-      'mat_orifice_drop_frothy',
-      scene,
-      new Color3(0.38, 0.026, 0.038),
-      Color3.Black(),
-      0.08
-    );
-    this.matDropArterial = makeWetBloodDropletMaterial(
-      'mat_orifice_drop_arterial',
-      scene,
-      new Color3(0.28, 0.016, 0.024),
-      Color3.Black(),
-      0.08
-    );
-    this.matDropVenousGi = makeWetBloodDropletMaterial(
-      'mat_orifice_drop_venous_gi',
-      scene,
-      new Color3(0.18, 0.008, 0.015),
-      Color3.Black(),
-      0.08
-    );
-    this.matDropCoagulopathic = makeWetBloodDropletMaterial(
-      'mat_orifice_drop_coag',
-      scene,
-      new Color3(0.21, 0.011, 0.018),
-      Color3.Black(),
-      0.09
-    );
 
     for (const id of ALL_ORIFICE_IDS) {
       this.channelReveal.set(id, 0);
@@ -3323,31 +3099,15 @@ export class OrificeBleedingEngine {
     this.bound = false;
   }
 
-  /** Full teardown for scene disposal: frees all rigs, droplets, materials, textures, and roots. */
+  /** Full teardown for scene disposal: frees owned rigs, droplets, froth overlay, and roots without disposing shared factory materials. */
   dispose(): void {
     this.reset();
     this.disposeOrificeRigs();
     this.facialTraceMeshes.clear();
 
-    this.matStreakFrothy.dispose(false, false);
-    this.matStreakArterial.dispose(false, false);
-    this.matStreakVenousGi.dispose(false, false);
-    this.matStreakCoagulopathic.dispose(false, false);
-
-    this.matPoolFrothy.dispose(false, false);
-    this.matPoolArterial.dispose(false, false);
-    this.matPoolVenousGi.dispose(false, false);
-    this.matPoolCoagulopathic.dispose(false, false);
+    this.matFrothOverlay.reflectionTexture = null;
+    this.matFrothOverlay.albedoTexture = null;
     this.matFrothOverlay.dispose(false, false);
-    this.matHeadFloorPool.dispose(false, false);
-
-    this.matDropFrothy.dispose(false, false);
-    this.matDropArterial.dispose(false, false);
-    this.matDropVenousGi.dispose(false, false);
-    this.matDropCoagulopathic.dispose(false, false);
-
-    this.streakMaskTex.dispose();
-    this.poolMaskTex.dispose();
     this.frothTex.dispose();
 
     if (!this.bodyRoot.isDisposed()) this.bodyRoot.dispose(false, false);
