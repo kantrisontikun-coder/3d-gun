@@ -326,6 +326,8 @@ export class BallisticsEngine {
   private pinsVisible = true;
   private flashTimer = 0;
   private autoXRayTriggeredForLatest = false;
+  private xrayEnabled = false;
+  private readonly scratchLerpPos = new Vector3();
 
   // Shared materials (NEVER disposed on clearAllShots!)
   private readonly matBulletCopper: StandardMaterial;
@@ -560,6 +562,20 @@ export class BallisticsEngine {
       speed: this.slowMoSpeed,
       phaseLabelTh,
     };
+  }
+
+  setXRayMode(enabled: boolean): void {
+    this.xrayEnabled = enabled;
+    for (let i = 0; i < this.shotVisuals.length; i++) {
+      const sv = this.shotVisuals[i];
+      const showTempCavity = enabled && sv.progress >= 0.35 && sv.progress < 0.98;
+      for (let j = 0; j < sv.pellets.length; j++) {
+        const p = sv.pellets[j];
+        if (p.tempCavityMesh && !p.tempCavityMesh.isDisposed()) {
+          p.tempCavityMesh.isVisible = showTempCavity;
+        }
+      }
+    }
   }
 
   private emitScrubberState(): void {
@@ -1418,6 +1434,16 @@ export class BallisticsEngine {
     baseRay: Ray,
     muzzleOrigin?: Vector3
   ): void {
+    // Finalize any earlier in-progress shot so rapid multi-shots NEVER leave transient VFX frozen mid-flight
+    for (let i = 0; i < this.shotVisuals.length; i++) {
+      const prevSv = this.shotVisuals[i];
+      if (prevSv.playing || prevSv.progress < 1) {
+        prevSv.playing = false;
+        prevSv.progress = 1;
+        this.applyShotAtProgress(prevSv, 1, false);
+      }
+    }
+
     const shotRoot = new TransformNode(`shot_visual_${report.shotNumber}`, this.scene);
     shotRoot.parent = this.shotsRoot;
 
@@ -1570,17 +1596,18 @@ export class BallisticsEngine {
       alignUpAxis(entryMarker, eNorm);
 
       const entryBaseDiam = Math.max(
-        weapon.ammoId === 'shotgun_birdshot' ? 0.012 : 0.022,
-        (weapon.permanentCavityMm / 1000) * 2.4
+        weapon.ammoId === 'shotgun_birdshot' ? 0.012 : 0.018,
+        Math.min(0.026, (weapon.permanentCavityMm / 1000) * 2.2)
       );
-      const entryDecalSize =
+      const rawEntryDecalSize =
         rangeTier === 'contact'
-          ? entryBaseDiam * 1.95
+          ? entryBaseDiam * 1.65
           : rangeTier === 'close'
-            ? entryBaseDiam * 1.7
+            ? entryBaseDiam * 1.45
             : rangeTier === 'intermediate'
-              ? entryBaseDiam * 1.45
+              ? entryBaseDiam * 1.25
               : entryBaseDiam;
+      const entryDecalSize = Math.min(0.036, rawEntryDecalSize);
       if (isDetailed) {
         const entryDisc = MeshBuilder.CreateDisc(
           `entry_decal_${report.shotNumber}_${proj.pelletIndex}`,
@@ -1635,8 +1662,8 @@ export class BallisticsEngine {
         exitMarker.position.copyFrom(end).addInPlace(xNorm.scale(0.0038));
         alignUpAxis(exitMarker, xNorm);
 
-        // Scaled clearly larger than entry wound according to ballistic physics (1.3x–5.0x)!
-        const exitDiam = Math.min(0.13, entryBaseDiam * proj.exitToEntryRatio * 1.18);
+        // Anatomically bounded exit wound diameter (clearly larger than entry, capped <= 5.2 cm)
+        const exitDiam = Math.min(0.052, entryBaseDiam * Math.min(2.6, proj.exitToEntryRatio) * 1.12);
         const exitDisc = MeshBuilder.CreateDisc(
           `exit_decal_${report.shotNumber}_${proj.pelletIndex}`,
           { radius: exitDiam * 0.5, tessellation: 24 },
@@ -1818,9 +1845,9 @@ export class BallisticsEngine {
         }
       }
 
-      // 6. Real-Time Rifle / Slug Temporary Cavity Shockwave Mesh (body-attached!)
+      // 6. Real-Time Rifle / Slug Temporary Cavity Shockwave Mesh (X-Ray only & transient!)
       let tempCavityMesh: Mesh | null = null;
-      const tempCavityTargetRadius = report.ballistics.effectiveTempCavityCm / 100;
+      const tempCavityTargetRadius = Math.min(0.055, report.ballistics.effectiveTempCavityCm / 100);
       const tempCavityHalfLen = Math.max(0.032, channelLength * 0.48);
 
       if (report.ballistics.effectiveTempCavityCm >= 2.0 && isDetailed) {
@@ -2201,12 +2228,17 @@ export class BallisticsEngine {
         }
 
         if (p.tempCavityMesh) {
-          p.tempCavityMesh.isVisible = true;
-          const wavePulse = Math.sin(t * Math.PI) * 0.55 + t * 0.72;
-          const r = Math.max(0.004, p.tempCavityTargetRadius * wavePulse);
-          const halfLen = Math.max(0.012, p.channelLength * easedT * 0.48);
-          p.tempCavityMesh.position.copyFrom(Vector3.Lerp(p.entry, curPos, 0.54));
-          p.tempCavityMesh.scaling.set(r, halfLen, r);
+          const showCavity = this.xrayEnabled;
+          p.tempCavityMesh.isVisible = showCavity;
+          if (showCavity) {
+            const wavePulse = Math.sin(t * Math.PI) * 0.55 + t * 0.72;
+            const r = Math.max(0.004, p.tempCavityTargetRadius * wavePulse);
+            const halfLen = Math.max(0.012, p.channelLength * easedT * 0.48);
+            Vector3.LerpToRef(p.entry, curPos, 0.54, this.scratchLerpPos);
+            p.tempCavityMesh.position.copyFrom(this.scratchLerpPos);
+            p.tempCavityMesh.scaling.set(r, halfLen, r);
+            p.tempCavityMesh.visibility = 1.0;
+          }
         }
 
         p.exitMarker?.setEnabled(false);
@@ -2216,6 +2248,7 @@ export class BallisticsEngine {
       } else {
         // PHASE 3: Terminal Exit OR Embedded Retained Bullet
         const t = (u - 0.85) / 0.15;
+        const isSettled = u >= 0.99;
         if (p.machConeMesh) p.machConeMesh.isVisible = false;
         if (p.entryRippleMesh) p.entryRippleMesh.isVisible = false;
         if (p.exitTentMesh) p.exitTentMesh.isVisible = false;
@@ -2235,7 +2268,8 @@ export class BallisticsEngine {
           sh.shardMesh.position.copyFrom(sh.end);
           sh.trailMesh.isVisible = true;
           sh.trailMesh.scaling.set(1, sh.length, 1);
-          sh.trailMesh.position.copyFrom(Vector3.Lerp(sh.origin, sh.end, 0.5));
+          Vector3.LerpToRef(sh.origin, sh.end, 0.5, this.scratchLerpPos);
+          sh.trailMesh.position.copyFrom(this.scratchLerpPos);
         }
         for (const fl of p.snowstormMeshes) fl.isVisible = true;
 
@@ -2243,40 +2277,62 @@ export class BallisticsEngine {
 
         if (p.isThroughAndThrough) {
           p.exitMarker?.setEnabled(true);
-          const curBulletPos = Vector3.Lerp(p.end, p.exitOut, t);
-          p.bulletRoot.setEnabled(true);
-          p.bulletRoot.position.copyFrom(curBulletPos);
-          alignUpAxis(p.bulletRoot, p.seg2Dir);
-          if (p.isRifle) {
-            p.bulletRoot.rotate(p.seg2Dir, u * 45);
+          Vector3.LerpToRef(p.end, p.exitOut, t, this.scratchLerpPos);
+          p.bulletRoot.setEnabled(!isSettled);
+          if (!isSettled) {
+            p.bulletRoot.position.copyFrom(this.scratchLerpPos);
+            alignUpAxis(p.bulletRoot, p.seg2Dir);
+            if (p.isRifle) {
+              p.bulletRoot.rotate(p.seg2Dir, u * 45);
+            }
           }
 
           if (p.postExitTailMesh) {
-            const tailLen = Math.max(0.02, 0.32 * Math.min(1, 0.25 + t * 0.85));
-            p.postExitTailMesh.isVisible = true;
-            p.postExitTailMesh.scaling.set(1, tailLen, 1);
-            p.postExitTailMesh.position.copyFrom(p.end.add(p.seg2Dir.scale(tailLen * 0.5)));
+            p.postExitTailMesh.isVisible = !isSettled;
+            if (!isSettled) {
+              const tailLen = Math.max(0.02, 0.32 * Math.min(1, 0.25 + t * 0.85));
+              p.postExitTailMesh.scaling.set(1, tailLen, 1);
+              p.postExitTailMesh.position.set(
+                p.end.x + p.seg2Dir.x * tailLen * 0.5,
+                p.end.y + p.seg2Dir.y * tailLen * 0.5,
+                p.end.z + p.seg2Dir.z * tailLen * 0.5
+              );
+              p.postExitTailMesh.visibility = Math.max(0, 1 - t);
+            }
           }
 
           for (const dr of p.sprayDroplets) {
-            dr.mesh.isVisible = t > 0.02;
-            const travel = dr.speed * Math.pow(t, 0.72);
-            dr.mesh.position.copyFrom(p.end).addInPlace(dr.dir.scale(travel));
-            dr.mesh.position.y -= 0.045 * t * t;
-            const sc = Math.max(0.25, 1.15 - t * 0.75);
-            dr.mesh.scaling.setAll(sc);
+            const showDrop = t > 0.02 && !isSettled;
+            dr.mesh.isVisible = showDrop;
+            if (showDrop) {
+              const travel = dr.speed * Math.pow(t, 0.72);
+              dr.mesh.position.set(
+                p.end.x + dr.dir.x * travel,
+                p.end.y + dr.dir.y * travel - 0.045 * t * t,
+                p.end.z + dr.dir.z * travel
+              );
+              const sc = Math.max(0.25, 1.15 - t * 0.75);
+              dr.mesh.scaling.setAll(sc);
+              dr.mesh.visibility = Math.max(0, 1 - t);
+            }
           }
         } else {
           p.bulletRoot.setEnabled(false);
           p.retainedMarker?.setEnabled(true);
         }
 
+        // Temporary stretch cavity is strictly transient & X-Ray-only: fades out and hides cleanly at u >= 0.98
         if (p.tempCavityMesh) {
-          p.tempCavityMesh.isVisible = true;
-          const settle = 1.05 - 0.35 * t;
-          const r = p.tempCavityTargetRadius * settle;
-          p.tempCavityMesh.position.copyFrom(Vector3.Lerp(p.entry, p.end, 0.52));
-          p.tempCavityMesh.scaling.set(r, p.tempCavityHalfLen, r);
+          const showCavity = this.xrayEnabled && u < 0.98;
+          p.tempCavityMesh.isVisible = showCavity;
+          if (showCavity) {
+            const fade = Math.max(0, 1 - (u - 0.85) / 0.13);
+            const r = Math.max(0.004, p.tempCavityTargetRadius * (0.25 + 0.75 * fade));
+            Vector3.LerpToRef(p.entry, p.end, 0.52, this.scratchLerpPos);
+            p.tempCavityMesh.position.copyFrom(this.scratchLerpPos);
+            p.tempCavityMesh.scaling.set(r, p.tempCavityHalfLen, r);
+            p.tempCavityMesh.visibility = fade;
+          }
         }
       }
     }
@@ -2376,9 +2432,8 @@ export class BallisticsEngine {
     // Pulse damaged organs
     this.organsRig.updateDamagePulse(totalTimeSec);
 
-    // Subtle idle pulse on retained bullet beacon rings & temporary cavity envelopes
+    // Subtle idle pulse on retained bullet beacon rings (transient tempCavity stays hidden once settled!)
     const beaconPulse = 0.85 + 0.25 * Math.sin(totalTimeSec * 5.2);
-    const cavityBreathe = 0.68 + 0.06 * Math.sin(totalTimeSec * 2.4);
 
     let latestUpdated = false;
     const latest = this.getLatestVisual();
@@ -2394,17 +2449,13 @@ export class BallisticsEngine {
         }
         if (isLatest) latestUpdated = true;
       } else if (sv.progress >= 0.99) {
-        // Idle animations once settled
+        // Idle animations once settled: keep transient cavitation hidden cleanly
         for (const p of sv.pellets) {
           if (p.retainedBeacon && p.retainedMarker?.isEnabled()) {
             p.retainedBeacon.scaling.setAll(beaconPulse);
           }
           if (p.tempCavityMesh && p.tempCavityMesh.isVisible) {
-            p.tempCavityMesh.scaling.set(
-              p.tempCavityTargetRadius * cavityBreathe,
-              p.tempCavityHalfLen,
-              p.tempCavityTargetRadius * cavityBreathe
-            );
+            p.tempCavityMesh.isVisible = false;
           }
         }
       }
